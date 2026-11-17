@@ -40,7 +40,8 @@ export const TOKEN_MOVEMENT_DEFAULTS = {
     fall: true,
     vertical: true,
     verticalBlur: true,
-    verticalCameraZoom: true
+    verticalCameraZoom: true,
+    verticalTiles: false
 };
 /** Read a single token-movement setting safely, falling back to `true` when unregistered (e.g. headless tests). */
 export function getTokenMovementSetting(key) {
@@ -61,7 +62,8 @@ export function getTokenMovementSettings() {
         fall: getTokenMovementSetting('fall'),
         vertical: getTokenMovementSetting('vertical'),
         verticalBlur: getTokenMovementSetting('verticalBlur'),
-        verticalCameraZoom: getTokenMovementSetting('verticalCameraZoom')
+        verticalCameraZoom: getTokenMovementSetting('verticalCameraZoom'),
+        verticalTiles: getTokenMovementSetting('verticalTiles')
     };
 }
 const JUMP_ACTION_RE = /^(jump|leap|hop|vault|bound|прыж|прыжок)$/i;
@@ -2970,6 +2972,7 @@ const _activeJumpTokens = new Set();
 const _hoveringTokens = new Set();
 const _elevAnimatingTokens = new Set();
 const _perspectiveTokens = new Set();
+const _perspectiveTiles = new Set();
 const _dofFilteredObjects = new Set();
 let _hoverTickerAttached = false;
 let _lastHoverTickMs = 0;
@@ -3005,21 +3008,22 @@ function _getActiveObserverToken() {
         ? _primaryObserverToken
         : controlled[controlled.length - 1];
 }
-function _resolveBaseScale(token) {
-    if (token?._ssJumpState?.baseScaleX != null && token?._ssJumpState?.baseScaleY != null) {
-        return { x: token._ssJumpState.baseScaleX, y: token._ssJumpState.baseScaleY };
+function _resolveBaseScale(placeable) {
+    if (placeable?._ssJumpState?.baseScaleX != null && placeable?._ssJumpState?.baseScaleY != null) {
+        return { x: placeable._ssJumpState.baseScaleX, y: placeable._ssJumpState.baseScaleY };
     }
-    if (token?._ssPerspState?.baseScaleX != null && token?._ssPerspState?.baseScaleY != null) {
-        return { x: token._ssPerspState.baseScaleX, y: token._ssPerspState.baseScaleY };
+    const persp = placeable?._ssPerspState ?? placeable?._ssTilePerspState;
+    if (persp?.baseScaleX != null && persp?.baseScaleY != null) {
+        return { x: persp.baseScaleX, y: persp.baseScaleY };
     }
-    if (token?._ssBaseScaleX != null && token?._ssBaseScaleY != null) {
-        return { x: token._ssBaseScaleX, y: token._ssBaseScaleY };
+    if (placeable?._ssBaseScaleX != null && placeable?._ssBaseScaleY != null) {
+        return { x: placeable._ssBaseScaleX, y: placeable._ssBaseScaleY };
     }
-    const sx = token?.mesh?.scale?.x ?? 1;
-    const sy = token?.mesh?.scale?.y ?? 1;
-    if (token) {
-        token._ssBaseScaleX = sx;
-        token._ssBaseScaleY = sy;
+    const sx = placeable?.mesh?.scale?.x ?? 1;
+    const sy = placeable?.mesh?.scale?.y ?? 1;
+    if (placeable) {
+        placeable._ssBaseScaleX = sx;
+        placeable._ssBaseScaleY = sy;
     }
     return { x: sx, y: sy };
 }
@@ -4064,6 +4068,133 @@ function _clearStationaryPerspectiveForToken(token) {
     }
     catch { /* ignore */ }
 }
+function _isOverheadParallaxTile(tile, baseElev) {
+    const doc = tile?.document;
+    const mesh = tile?.mesh;
+    if (!tile || tile.destroyed || tile.isPreview || !doc || !mesh || mesh.destroyed)
+        return false;
+    if (doc.hidden || tile.visible === false)
+        return false;
+    const parallaxFlag = doc.flags?.showstopper?.parallax;
+    if (parallaxFlag === false)
+        return false;
+    const tileElev = Number(doc._source?.elevation ?? doc.elevation ?? 0);
+    if (!Number.isFinite(tileElev) || tileElev <= baseElev + 0.05)
+        return false;
+    const explicitOptIn = parallaxFlag === true;
+    const occMode = Number(doc.occlusion?.mode) || Number(doc.occlusion?.modes?.size) || 0;
+    if (!explicitOptIn && occMode <= 0)
+        return false;
+    const cv = globalThis.canvas;
+    const sceneW = Number(cv?.dimensions?.sceneWidth ?? cv?.scene?.width) || 0;
+    const sceneH = Number(cv?.dimensions?.sceneHeight ?? cv?.scene?.height) || 0;
+    if (!explicitOptIn && sceneW > 0 && sceneH > 0) {
+        const tw = Math.abs(Number(doc.width) || 0);
+        const th = Math.abs(Number(doc.height) || 0);
+        if (tw >= sceneW * 0.92 && th >= sceneH * 0.92)
+            return false;
+    }
+    return true;
+}
+function _clearElevationPerspectiveForTile(tile) {
+    if (!tile)
+        return;
+    const prev = tile._ssTilePerspState;
+    tile._ssTilePerspState = null;
+    _perspectiveTiles.delete(tile);
+    if (!prev)
+        return;
+    if (tile.mesh && !tile.mesh.destroyed) {
+        const shape = tile.document?.shape;
+        const basePosX = Number.isFinite(Number(shape?.x)) ? Number(shape.x) : prev.basePosX;
+        const basePosY = Number.isFinite(Number(shape?.y)) ? Number(shape.y) : prev.basePosY;
+        tile.mesh.position?.set?.(basePosX, basePosY);
+        if (prev.baseScaleX != null && prev.baseScaleY != null) {
+            tile.mesh.scale?.set?.(prev.baseScaleX, prev.baseScaleY);
+        }
+    }
+}
+function _applyElevationPerspectiveToTile(tile) {
+    const mesh = tile?.mesh;
+    if (!tile || tile.destroyed || tile.isPreview || !mesh || mesh.destroyed)
+        return;
+    const cv = globalThis.canvas;
+    const baseElev = getViewedLevelBaseElevation();
+    if (!getTokenMovementSetting('vertical') || !getTokenMovementSetting('verticalTiles') || !_isOverheadParallaxTile(tile, baseElev)) {
+        if (tile._ssTilePerspState)
+            _clearElevationPerspectiveForTile(tile);
+        return;
+    }
+    const doc = tile.document;
+    const shape = doc?.shape;
+    const basePosX = Number.isFinite(Number(shape?.x))
+        ? Number(shape.x)
+        : (Number.isFinite(Number(doc?.x)) ? Number(doc.x) : (Number(tile.center?.x) || 0));
+    const basePosY = Number.isFinite(Number(shape?.y))
+        ? Number(shape.y)
+        : (Number.isFinite(Number(doc?.y)) ? Number(doc.y) : (Number(tile.center?.y) || 0));
+    const hasLiveStage = canZoomZoomStage(cv);
+    const liveCamCenter = hasLiveStage ? _getCameraCenter() : null;
+    if (!liveCamCenter) {
+        if (tile._ssTilePerspState)
+            _clearElevationPerspectiveForTile(tile);
+        return;
+    }
+    const grid = cv?.grid?.size ?? 100;
+    const sceneDist = Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5;
+    const tileElev = Number(doc?._source?.elevation ?? doc?.elevation ?? 0);
+    const tileCenter = tile.center ?? { x: basePosX, y: basePosY };
+    const p = computeElevationPerspective(tileElev, _currentObserverElevation, {
+        gridSize: grid,
+        gridDistance: sceneDist,
+        tokenSize: grid,
+        baseElevation: baseElev,
+        surfaceElevation: baseElev,
+        isGroundedOnSurface: false,
+        hoverBlend: 0,
+        tokenCenter: tileCenter,
+        cameraCenter: liveCamCenter
+    });
+    const offX = p.parallaxOffsetX;
+    const offY = p.parallaxOffsetY;
+    const effScale = 1 + Math.max(0, p.worldScale - 1) * 0.45;
+    if (Math.abs(effScale - 1) <= 0.001 && Math.abs(offX) <= 0.05 && Math.abs(offY) <= 0.05) {
+        if (tile._ssTilePerspState)
+            _clearElevationPerspectiveForTile(tile);
+        return;
+    }
+    const { x: baseScaleX, y: baseScaleY } = _resolveBaseScale(tile);
+    tile._ssTilePerspState = {
+        baseScaleX,
+        baseScaleY,
+        basePosX,
+        basePosY,
+        scale: effScale,
+        offsetX: offX,
+        offsetY: offY
+    };
+    _perspectiveTiles.add(tile);
+    mesh.position?.set?.(basePosX + offX, basePosY + offY);
+    mesh.scale?.set?.(baseScaleX * effScale, baseScaleY * effScale);
+}
+function _updateSceneTilesPerspective() {
+    const tiles = globalThis.canvas?.tiles?.placeables;
+    const active = getTokenMovementSetting('vertical') && getTokenMovementSetting('verticalTiles');
+    if (active && Array.isArray(tiles)) {
+        for (let i = 0; i < tiles.length; i++) {
+            _applyElevationPerspectiveToTile(tiles[i]);
+        }
+    }
+    for (const tile of Array.from(_perspectiveTiles)) {
+        if (!tile || tile.destroyed) {
+            _perspectiveTiles.delete(tile);
+            continue;
+        }
+        if (!active || !Array.isArray(tiles) || !tiles.includes(tile)) {
+            _clearElevationPerspectiveForTile(tile);
+        }
+    }
+}
 function _updateSceneTokensPerspective(applyCameraZoom = true, transientTick = false) {
     _updateSceneCameraAndDepthOfField(_currentObserverElevation, applyCameraZoom, transientTick);
     const placeables = globalThis.canvas?.tokens?.placeables;
@@ -4088,6 +4219,7 @@ function _updateSceneTokensPerspective(applyCameraZoom = true, transientTick = f
             _applyStationaryPerspectiveToToken(tok);
         }
     }
+    _updateSceneTilesPerspective();
 }
 /** On camera pan/zoom (`canvasPan`), refresh 3D looming (`worldScale`), bokeh, altitude fade (`cameraOcclusionAlpha`), and 3D parallax. */
 function _onCanvasPanPerspective() {
@@ -4110,6 +4242,7 @@ function _onCanvasPanPerspective() {
         if (tok && !tok.destroyed && !tok._ssJumpState)
             _applyStationaryPerspectiveToToken(tok);
     }
+    _updateSceneTilesPerspective();
 }
 /**
  * Synchronize relative elevation perspective across all tokens and the scene relative to the currently controlled token.
@@ -5225,6 +5358,10 @@ export function clearAllJumpAnimations() {
         _clearStationaryPerspectiveForToken(token);
     }
     _perspectiveTokens.clear();
+    for (const tile of Array.from(_perspectiveTiles)) {
+        _clearElevationPerspectiveForTile(tile);
+    }
+    _perspectiveTiles.clear();
 }
 /**
  * Attach jump (`jump`), flight (`fly` / `hover`), or walk (`walk`) lifecycle hooks onto `Token#_prepareAnimation`'s `context`.
@@ -6534,6 +6671,79 @@ export function installJumpAnimationPatch(TokenClass) {
         };
         patchedAny = true;
     }
+    // Patch `Tile.prototype` so Foundry `_refreshPosition`, `_refreshSize`, and `_refreshElevation` preserve overhead 3D tile parallax
+    const tileCandidates = [
+        globalThis.CONFIG?.Tile?.objectClass?.prototype,
+        globalThis.foundry?.canvas?.placeables?.Tile?.prototype
+    ].filter(Boolean);
+    for (const tileProto of tileCandidates) {
+        if (_patchedPrototypes.has(tileProto))
+            continue;
+        _patchedPrototypes.add(tileProto);
+        if (typeof tileProto._refreshPosition === 'function') {
+            const origTileRefreshPos = tileProto._refreshPosition;
+            tileProto._refreshPosition = function (...args) {
+                const outer = !this._ssInTileRefreshPos;
+                this._ssInTileRefreshPos = true;
+                try {
+                    const res = origTileRefreshPos.apply(this, args);
+                    if (outer)
+                        _applyElevationPerspectiveToTile(this);
+                    return res;
+                }
+                finally {
+                    if (outer)
+                        this._ssInTileRefreshPos = false;
+                }
+            };
+        }
+        if (typeof tileProto._refreshSize === 'function') {
+            const origTileRefreshSize = tileProto._refreshSize;
+            tileProto._refreshSize = function (...args) {
+                const outer = !this._ssInTileRefreshSize;
+                this._ssInTileRefreshSize = true;
+                try {
+                    const prev = this._ssTilePerspState;
+                    if (outer && this.mesh && prev?.baseScaleX != null && prev?.baseScaleY != null) {
+                        this.mesh.scale.set(prev.baseScaleX, prev.baseScaleY);
+                    }
+                    const res = origTileRefreshSize.apply(this, args);
+                    if (outer && this.mesh && !this.mesh.destroyed) {
+                        this._ssBaseScaleX = this.mesh.scale.x;
+                        this._ssBaseScaleY = this.mesh.scale.y;
+                        if (this._ssTilePerspState) {
+                            this._ssTilePerspState.baseScaleX = this.mesh.scale.x;
+                            this._ssTilePerspState.baseScaleY = this.mesh.scale.y;
+                        }
+                        _applyElevationPerspectiveToTile(this);
+                    }
+                    return res;
+                }
+                finally {
+                    if (outer)
+                        this._ssInTileRefreshSize = false;
+                }
+            };
+        }
+        if (typeof tileProto._refreshElevation === 'function') {
+            const origTileRefreshElev = tileProto._refreshElevation;
+            tileProto._refreshElevation = function (...args) {
+                const outer = !this._ssInTileRefreshElev;
+                this._ssInTileRefreshElev = true;
+                try {
+                    const res = origTileRefreshElev.apply(this, args);
+                    if (outer)
+                        _applyElevationPerspectiveToTile(this);
+                    return res;
+                }
+                finally {
+                    if (outer)
+                        this._ssInTileRefreshElev = false;
+                }
+            };
+        }
+        patchedAny = true;
+    }
     return patchedAny;
 }
 function _resolveTokensForSyncTarget(target) {
@@ -6637,6 +6847,11 @@ export function refreshTokenMovementSettings() {
     if (!cfg.vertical || !cfg.verticalBlur) {
         _clearAllDofFilters();
     }
+    if (!cfg.vertical || !cfg.verticalTiles) {
+        for (const tile of Array.from(_perspectiveTiles)) {
+            _clearElevationPerspectiveForTile(tile);
+        }
+    }
     if (!cfg.vertical) {
         _elevAnimatingTokens.clear();
         for (const tok of Array.from(_perspectiveTokens)) {
@@ -6717,7 +6932,7 @@ class TokenMovementSettingsApp extends _BaseSettingsApp {
     }
     static async _onSubmitForm(_event, form, formData) {
         const raw = formData?.object ?? {};
-        const keys = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom'];
+        const keys = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'];
         const gSettings = globalThis.game?.settings;
         for (const k of keys) {
             const domInput = form?.querySelector?.(`input[name="${k}"]`);
@@ -6733,7 +6948,7 @@ if (typeof Hooks !== 'undefined') {
     Hooks.once('init', () => {
         const gSettings = globalThis.game?.settings;
         if (typeof gSettings?.register === 'function') {
-            const keys = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom'];
+            const keys = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'];
             for (const k of keys) {
                 gSettings.register(MODULE_ID, `${SETTING_NS}.${k}`, {
                     scope: 'client',
@@ -6915,14 +7130,30 @@ if (typeof Hooks !== 'undefined') {
     Hooks.on('createTile', () => {
         _scheduleSupportReeval(null);
     });
-    Hooks.on('updateTile', () => {
+    Hooks.on('updateTile', (doc) => {
+        _scheduleSupportReeval(null);
+        if (doc?.object)
+            _applyElevationPerspectiveToTile(doc.object);
+    });
+    Hooks.on('deleteTile', (doc) => {
+        if (doc?.object)
+            _clearElevationPerspectiveForTile(doc.object);
         _scheduleSupportReeval(null);
     });
-    Hooks.on('deleteTile', () => {
-        _scheduleSupportReeval(null);
-    });
-    Hooks.on('drawTile', () => {
+    Hooks.on('drawTile', (tile) => {
         invalidateSupportingSurfaces();
+        if (tile && !tile.isPreview && tile.mesh && !tile.mesh.destroyed) {
+            if (!tile._ssTilePerspState) {
+                tile._ssBaseScaleX = tile.mesh.scale?.x ?? 1;
+                tile._ssBaseScaleY = tile.mesh.scale?.y ?? 1;
+            }
+            else {
+                const base = _resolveBaseScale(tile);
+                tile._ssTilePerspState.baseScaleX = base.x;
+                tile._ssTilePerspState.baseScaleY = base.y;
+            }
+            _applyElevationPerspectiveToTile(tile);
+        }
     });
     Hooks.on('createRegion', () => {
         _scheduleSupportReeval(null);

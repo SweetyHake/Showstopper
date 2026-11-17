@@ -1606,6 +1606,8 @@
       "BlurHint": "Blur background and objects outside the current elevation",
       "CameraZoomLabel": "Camera Zoom-Out",
       "CameraZoomHint": "Smoothly zoom out when selecting an elevated token",
+      "TilesLabel": "Overhead Tile Parallax (Beta)",
+      "TilesHint": "Experimental: shift elevated overhead tiles (roofs, canopies, cranes) with 3D parallax as the camera moves",
       "Save": "Save"
     },
     "damageNumbers": {
