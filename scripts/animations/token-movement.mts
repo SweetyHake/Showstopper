@@ -32,12 +32,24 @@
  */
 
 import { registerAPI } from '../core/runtime.mjs';
+import {
+  MOVEMENT_STYLE_IDS,
+  MOVEMENT_STYLE_PROFILES,
+  detectAutoMovementStyle,
+  getTokenMovementStyleFlag,
+  resolveTokenMovementProfile,
+  type MovementStyleOptionId,
+  type MovementStyleProfile,
+  type ResolvedMovementProfile
+} from './movement-styles.mjs';
 
 const MODULE_ID = 'showstopper';
 const SETTING_NS = 'tokenMovement';
 
 export interface TokenMovementSettings {
   walk: boolean;
+  walkStyles: boolean;
+  walkLimp: boolean;
   jump: boolean;
   fly: boolean;
   fall: boolean;
@@ -51,6 +63,8 @@ export type TokenMovementSettingKey = keyof TokenMovementSettings;
 
 export const TOKEN_MOVEMENT_DEFAULTS: Readonly<TokenMovementSettings> = {
   walk: true,
+  walkStyles: true,
+  walkLimp: true,
   jump: true,
   fly: true,
   fall: true,
@@ -73,6 +87,8 @@ export function getTokenMovementSetting(key: TokenMovementSettingKey): boolean {
 export function getTokenMovementSettings(): TokenMovementSettings {
   return {
     walk: getTokenMovementSetting('walk'),
+    walkStyles: getTokenMovementSetting('walkStyles'),
+    walkLimp: getTokenMovementSetting('walkLimp'),
     jump: getTokenMovementSetting('jump'),
     fly: getTokenMovementSetting('fly'),
     fall: getTokenMovementSetting('fall'),
@@ -1863,6 +1879,42 @@ export interface JumpFrameState {
   tiltAngle: number;
   shadowScale: number;
   shadowAlpha: number;
+  alphaMult?: number;
+}
+
+type StyleProfileInput = ResolvedMovementProfile | MovementStyleProfile | null | undefined;
+
+function _unwrapStyleProfile(input: StyleProfileInput): {
+  profile: MovementStyleProfile;
+  limpIntensity: number;
+  cadenceJitter: number;
+  ampJitter: number;
+  isDefaultStandard: boolean;
+} {
+  if (!input) {
+    return {
+      profile: MOVEMENT_STYLE_PROFILES.standard,
+      limpIntensity: 0,
+      cadenceJitter: 1,
+      ampJitter: 1,
+      isDefaultStandard: true
+    };
+  }
+  if ('profile' in input) {
+    const p = input.profile ?? MOVEMENT_STYLE_PROFILES.standard;
+    const limp = Math.max(0, Math.min(1, Number(input.limpIntensity) || 0));
+    const cad = Number(input.cadenceJitter) || 1;
+    const amp = Number(input.ampJitter) || 1;
+    const isStd = p.id === 'standard' && input.actionMode === 'walk' && limp <= 0 && Math.abs(cad - 1) < 1e-4 && Math.abs(amp - 1) < 1e-4;
+    return { profile: p, limpIntensity: limp, cadenceJitter: cad, ampJitter: amp, isDefaultStandard: isStd };
+  }
+  return {
+    profile: input,
+    limpIntensity: 0,
+    cadenceJitter: 1,
+    ampJitter: 1,
+    isDefaultStandard: input.id === 'standard'
+  };
 }
 
 /* --------------------- Frame Curves: Jump, Air-Jump, Fly, Hover, Fall & Walk --------------------- */
@@ -1885,7 +1937,8 @@ export function computeJumpFrame(
     gridSize = 100,
     tokenSize = 100,
     endInAir = false,
-    endInFalling = false
+    endInFalling = false,
+    styleProfile = null
   }: {
     dx?: number;
     dy?: number;
@@ -1893,6 +1946,7 @@ export function computeJumpFrame(
     tokenSize?: number;
     endInAir?: boolean;
     endInFalling?: boolean;
+    styleProfile?: StyleProfileInput;
   } = {}
 ): JumpFrameState {
   const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
@@ -1958,10 +2012,16 @@ export function computeJumpFrame(
     arcFactor = Math.pow(parabola, 0.82) * (0.85 + 0.15 * envelope);
   }
 
+  const { profile: stProf, isDefaultStandard } = _unwrapStyleProfile(styleProfile);
+  const arcMult = isDefaultStandard ? 1 : stProf.jumpArcMult;
+  const sqMult = isDefaultStandard ? 1 : stProf.jumpSquashMult;
+  const strMult = isDefaultStandard ? 1 : stProf.jumpStretchMult;
+  const tiltMult = isDefaultStandard ? 1 : stProf.jumpTiltMult;
+
   const arcHeight = Math.min(
     Math.max(g * 0.44, tsize * 0.36, dist * 0.32),
     Math.max(g * 1.55, tsize * 1.25)
-  );
+  ) * arcMult;
 
   const horizRatio = dist > 1 ? Math.abs(dx) / dist : 1;
   const vertRatio = dist > 1 ? Math.abs(dy) / dist : 0;
@@ -1975,70 +2035,79 @@ export function computeJumpFrame(
 
   // 3) C²-smooth Squash & Stretch + airborne altitude perspective scale
   //    (when a jump ends in mid-air `endInAir = true`, settle weightlessly at the apex instead of slamming into an invisible floor)
-  const peakBoost = Math.min(0.32, Math.max(0.18, 0.15 + (dist / (g * 4.8)) * 0.15));
+  const peakBoost = Math.min(0.32, Math.max(0.18, 0.15 + (dist / (g * 4.8)) * 0.15)) * (0.75 + 0.25 * arcMult);
   const airScaleX = 1 + peakBoost;
   const airScaleY = (1 + peakBoost) * 1.04;
   const finalScaleX = endInAir && endInFalling ? (1 - 0.056 * 0.65) : 1.00;
   const finalScaleY = endInAir && endInFalling ? (1 + 0.056) : 1.00;
 
+  const crouchX = 1 + 0.13 * sqMult;
+  const crouchY = Math.max(0.68, 1 - 0.14 * sqMult);
+  const takeoffX = Math.max(0.75, 1 - 0.09 * strMult);
+  const takeoffY = 1 + (0.13 + peakBoost * 0.30) * strMult;
+  const preLandX = Math.max(0.78, 1 - 0.07 * strMult);
+  const preLandY = 1 + (0.09 + peakBoost * 0.15) * strMult;
+  const landX = 1 + 0.15 * sqMult;
+  const landY = Math.max(0.68, 1 - 0.15 * sqMult);
+
   const scaleX = endInAir
     ? _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, 1.13],
-        [0.19, 0.91],
+        [0.08, crouchX],
+        [0.19, takeoffX],
         [0.52, airScaleX],
         [0.82, 0.97],
         [1.00, finalScaleX]
       ])
     : _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, 1.13],                      // deep pre-jump crouch (squash)
-        [0.19, 0.91],                      // upward takeoff stretch
+        [0.08, crouchX],                   // deep pre-jump crouch (squash)
+        [0.19, takeoffX],                  // upward takeoff stretch
         [0.48, airScaleX],                 // arc apex — closest perspective approach to camera
-        [0.77, 0.93],                      // pre-touchdown stretch
-        [0.89, 1.15],                      // shock-absorbing landing squash
-        [0.95, 0.97],                      // subtle elastic rebound overshoot
+        [0.77, preLandX],                  // pre-touchdown stretch
+        [0.89, landX],                     // shock-absorbing landing squash
+        [0.95, 1 - 0.03 * sqMult],         // subtle elastic rebound overshoot
         [1.00, 1.00]
       ]);
 
   const scaleY = endInAir
     ? _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, 0.86],
-        [0.19, 1.13 + peakBoost * 0.30],
+        [0.08, crouchY],
+        [0.19, takeoffY],
         [0.52, airScaleY],
         [0.82, 1.05],
         [1.00, finalScaleY]
       ])
     : _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, 0.86],                      // deep pre-jump crouch
-        [0.19, 1.13 + peakBoost * 0.30],   // upward takeoff stretch
+        [0.08, crouchY],                   // deep pre-jump crouch
+        [0.19, takeoffY],                  // upward takeoff stretch
         [0.48, airScaleY],                 // arc apex
-        [0.77, 1.09 + peakBoost * 0.15],   // stretch along descent trajectory
-        [0.89, 0.85],                      // touchdown compression
-        [0.95, 1.04],                      // elastic upward rebound
+        [0.77, preLandY],                  // stretch along descent trajectory
+        [0.89, landY],                     // touchdown compression
+        [0.95, 1 + 0.04 * sqMult],         // elastic upward rebound
         [1.00, 1.00]
       ]);
 
   // 4) Smooth dynamic body pitch/lean
   const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-  const maxTiltDeg = Math.min(11.0, Math.max(5.5, (dist / g) * 2.5));
+  const maxTiltDeg = Math.min(11.0, Math.max(5.5, (dist / g) * 2.5)) * tiltMult;
   const tiltAngle = endInAir
     ? _evalKeyframes(u, [
         [0.00, 0],
-        [0.08, -3.5 * dirSign],
+        [0.08, -3.5 * tiltMult * dirSign],
         [0.26, maxTiltDeg * dirSign],
         [0.62, maxTiltDeg * 0.25 * dirSign],
         [1.00, 0]
       ])
     : _evalKeyframes(u, [
         [0.00, 0],
-        [0.08, -3.5 * dirSign],            // slight wind-up lean back during crouch
-        [0.24, maxTiltDeg * dirSign],      // forward-upward lean on takeoff
-        [0.49, 0],                         // level out across the apex
+        [0.08, -3.5 * tiltMult * dirSign],   // slight wind-up lean back during crouch
+        [0.24, maxTiltDeg * dirSign],        // forward-upward lean on takeoff
+        [0.49, 0],                           // level out across the apex
         [0.75, -maxTiltDeg * 0.85 * dirSign], // forward pitch during descent
-        [0.89, 2.8 * dirSign],             // absorb forward momentum on touchdown
+        [0.89, 2.8 * tiltMult * dirSign],    // absorb forward momentum on touchdown
         [1.00, 0]
       ]);
 
@@ -2315,7 +2384,8 @@ export function computeFlyFrame(
     releaseU = -1,
     releaseProgress = 0,
     releaseVelocity = 1,
-    releaseTilt
+    releaseTilt,
+    styleProfile = null
   }: {
     dx?: number;
     dy?: number;
@@ -2332,6 +2402,7 @@ export function computeFlyFrame(
     releaseProgress?: number;
     releaseVelocity?: number;
     releaseTilt?: number;
+    styleProfile?: StyleProfileInput;
   } = {}
 ): JumpFrameState {
   const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
@@ -2342,6 +2413,9 @@ export function computeFlyFrame(
   const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
   const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
   const initLiftOff = Number(startLiftOffset) || 0;
+  const { profile: flyStyle, isDefaultStandard: flyDefault } = _unwrapStyleProfile(styleProfile);
+  const bankMult = flyDefault ? 1 : flyStyle.flyBankMult;
+  const soarAmpMult = flyDefault ? 1 : flyStyle.flyHoverAmp;
 
   const baseHoverHeight = Math.min(g * 0.28, tsize * 0.24);
   const steadyTooltipHoverLift = baseHoverHeight + tsize * 0.05;
@@ -2349,8 +2423,8 @@ export function computeFlyFrame(
   const cells = Math.max(1, dist / g);
 
   const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-  // Distance-invariant bank angle (5.8° peak, ~4.76° during cruise) regardless of flight span
-  const maxBankDeg = dist >= 4 ? 5.8 : 0;
+  // Distance-invariant bank angle (5.8° peak * style bankMult, ~4.76° during cruise) regardless of flight span
+  const maxBankDeg = dist >= 4 ? 5.8 * bankMult : 0;
   const cruiseTilt = maxBankDeg * 0.82 * dirSign;
   const tilt0 = Number.isFinite(Number(startTilt)) ? Number(startTilt) : (v0 * cruiseTilt);
   const tilt1 = Number.isFinite(Number(endTilt)) ? Number(endTilt) : (v1 * cruiseTilt);
@@ -2476,7 +2550,7 @@ export function computeFlyFrame(
     : Math.max(0, 1 - Math.min(sh, eh) * 0.82);
 
   // Distance-invariant `soarHeight` independent of total flight `dist`
-  const soarHeight = Math.min(g * 0.34, tsize * 0.30) * airTransitionFactor;
+  const soarHeight = Math.min(g * 0.34, tsize * 0.30) * airTransitionFactor * soarAmpMult;
 
   // Smoothly decay initial idle-hover phase offset `startLiftOffset` to zero without a startup pop
   const startLiftDecay = initLiftOff * (1 - sU);
@@ -2912,7 +2986,8 @@ export function computeWalkFrame(
     stepParity = 1,
     releaseU = -1,
     releaseProgress = 0,
-    releaseVelocity = 1
+    releaseVelocity = 1,
+    styleProfile = null
   }: {
     dx?: number;
     dy?: number;
@@ -2924,6 +2999,7 @@ export function computeWalkFrame(
     releaseU?: number;
     releaseProgress?: number;
     releaseVelocity?: number;
+    styleProfile?: StyleProfileInput;
   } = {}
 ): JumpFrameState {
   const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
@@ -2941,7 +3017,8 @@ export function computeWalkFrame(
       scaleY: 1,
       tiltAngle: 0,
       shadowScale: 1,
-      shadowAlpha: 0
+      shadowAlpha: 0,
+      alphaMult: 1
     };
   }
 
@@ -2962,7 +3039,8 @@ export function computeWalkFrame(
       scaleY: 1,
       tiltAngle: 0,
       shadowScale: 1,
-      shadowAlpha: 0
+      shadowAlpha: 0,
+      alphaMult: 1
     };
   }
 
@@ -2971,10 +3049,10 @@ export function computeWalkFrame(
   const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
   const cells = Math.max(1, dist / g);
 
+  const { profile: p, limpIntensity, cadenceJitter, ampJitter, isDefaultStandard } = _unwrapStyleProfile(styleProfile);
+  const rampCells = 0.16 * p.rampMult;
+
   // 1) Horizontal progress:
-  //    - single move (mouse drag / click): short smooth ramps (`rampCells = 0.16`) with strictly constant cruise speed between them;
-  //    - continuous WASD stride (`v1 = 1`): ramp into steady pace with zero micro-braking at cell borders;
-  //    - mid-cell WASD release (`releaseU >= 0 && u > releaseU`): smooth deceleration to 0 by cell end.
   let flightProgress: number;
   if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
     const span = Math.max(1e-4, 1 - releaseU);
@@ -2987,62 +3065,134 @@ export function computeWalkFrame(
       flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0);
     }
   } else {
-    flightProgress = _hermiteProgress(u, v0, v1, cells, 0.16);
+    flightProgress = _hermiteProgress(u, v0, v1, cells, rampCells);
   }
 
   const paceDelta = flightProgress - u;
-  const paceOffsetX = dx * paceDelta;
-  const paceOffsetY = dy * paceDelta;
+  let paceOffsetX = dx * paceDelta;
+  let paceOffsetY = dy * paceDelta;
 
-  // 2) Step count per segment (strictly 1 step per grid cell regardless of total distance):
-  const steps = Math.max(1, Math.round(dist / g));
-  // Time-uniform step phase (`u * steps`) so stride cadence stays steady over the entire path
+  // 2) Step cadence scaled by personality profile & deterministic squad jitter
+  const steps = Math.max(1, Math.round((dist / g) * p.stepRate * cadenceJitter));
   const stepPhase = u * steps;
   const stepIdx = Math.min(steps - 1, Math.floor(stepPhase));
-  const localU = stepPhase - stepIdx; // [0..1] within the current step
+  let localU = stepPhase - stepIdx; // [0..1] within the current step
   const footSign = ((stepIdx % 2 === 0) ? 1 : -1) * parity;
 
-  // Single-step foot-lift envelope: smooth `sin(pi * localU)` arch with gentle ground contact at both ends
-  const stepSin = Math.sin(localU * Math.PI);
-  const stepArch = stepSin * (0.85 + 0.15 * stepSin);
-  const stepHeight = Math.min(g * 0.088, tsize * 0.078);
+  // Mechanical / climbing staccato phase shaping: brisk snap followed by brief weight lock
+  if (p.mode === 'staccato' && p.staccatoSnap > 0) {
+    const snap = Math.max(0, Math.min(0.85, p.staccatoSnap));
+    const smoothStep = localU * localU * (3 - 2 * localU);
+    const sharpStep = Math.pow(smoothStep, 0.72);
+    localU = localU * (1 - snap) + sharpStep * snap;
+  }
 
-  // Soft shock-absorbing `settle dip` on initial push-off (`v0 === 0`) and final foot plant (`v1 === 0`),
-  // scaled by `cells` so it spans a fixed ~55 ms duration rather than stretching across long drags
-  const dipStartSpan = Math.min(0.18, 0.18 / cells);
-  const dipEndSpan = Math.min(0.20, 0.20 / cells);
+  // Asymmetric injury limp on one side (`footSign < 0`)
+  const isLimpingSide = limpIntensity > 0.01 && footSign < 0;
+  const limpLiftScale = isLimpingSide ? (1 - 0.42 * limpIntensity) : (limpIntensity > 0.01 ? 1 + 0.12 * limpIntensity : 1);
+  const limpSquashScale = isLimpingSide ? (1 + 0.95 * limpIntensity) : 1;
+
+  // Single-step foot-lift envelope
+  const rawSin = Math.sin(localU * Math.PI);
+  const stepSin = p.stepPower !== 1 ? Math.pow(Math.max(0, rawSin), p.stepPower) : rawSin;
+  const stepArch = stepSin * (0.85 + 0.15 * stepSin);
+  const baseStepHeight = Math.min(g * 0.088, tsize * 0.078);
+  const stepHeight = baseStepHeight * p.liftMult * ampJitter * limpLiftScale;
+
+  // Subtle drag/hesitation along path when putting weight on the injured leg
+  if (isLimpingSide && p.mode !== 'glide') {
+    const limpDrag = Math.sin(localU * Math.PI) * g * 0.045 * limpIntensity;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    paceOffsetX -= ux * limpDrag;
+    paceOffsetY -= uy * limpDrag;
+  }
+
+  // Soft shock-absorbing `settle dip` on initial push-off (`v0 === 0`) and final foot plant (`v1 === 0`)
+  const dipStartSpan = Math.min(0.22, (0.18 * Math.max(0.8, p.rampMult)) / cells);
+  const dipEndSpan = Math.min(0.25, (0.20 * Math.max(0.8, p.rampMult)) / cells);
   const startDipEnv = (1 - Math.min(1, v0)) * Math.sin(Math.min(1, u / dipStartSpan) * Math.PI) * (u < dipStartSpan ? 1 : 0);
   const endStopped = releaseU >= 0 ? 1 : (1 - Math.min(1, v1));
   const endDipEnv = endStopped * Math.sin(Math.max(0, (u - (1 - dipEndSpan)) / dipEndSpan) * Math.PI) * (u > (1 - dipEndSpan) ? 1 : 0);
 
-  const liftY = stepHeight * stepArch - stepHeight * 0.16 * (startDipEnv + endDipEnv);
-  const offsetX = paceOffsetX;
-  const offsetY = paceOffsetY - liftY;
-  const steadyLiftY = paceOffsetY;
+  const dipAmount = baseStepHeight * 0.16 * p.dipMult * (startDipEnv + endDipEnv);
 
-  // 3) Elastic gait Squash & Stretch:
-  //    slight vertical stretch (`+2.2%`) at mid-step peak, and a soft horizontal cushion (`+1.8%` wide) on foot plant
-  const contactWave = Math.cos(localU * Math.PI * 2); // +1 on ground contact (0 and 1), -1 at mid-step apex (0.5)
-  const edgeFade = Math.sin(u * Math.PI); // guarantees exact return to `scale = 1.0` at `u = 0` and `u = 1`
-  const stepSquash = contactWave * 0.016 * edgeFade + (startDipEnv + endDipEnv) * 0.014;
-  const scaleX = 1 + stepSquash - stepArch * 0.008;
-  const scaleY = 1 - stepSquash * 0.90 + stepArch * 0.022;
+  // Continuous-safe envelope for posture changes (crouch / hover glide) across WASD segments
+  const edgeFade = Math.sin(u * Math.PI);
+  const holdStart = Math.min(1, v0) * (1 - _smootherstep(Math.min(1, u / 0.25)));
+  const holdEnd = Math.min(1, endStopped ? 0 : v1) * _smootherstep(Math.max(0, (u - 0.75) / 0.25));
+  const postureEnv = Math.max(Math.min(1, edgeFade * 2.1), holdStart, holdEnd);
 
-  // 4) Lively body sway (waddle / stride lean):
-  //    rocks in rhythm with weight transfer from foot to foot + subtle forward lean along heading
+  const hoverLift = p.hoverFloat > 0
+    ? Math.min(g, tsize) * p.hoverFloat * (postureEnv + 0.16 * Math.sin(stepPhase * Math.PI * 2) * edgeFade)
+    : 0;
+  const crouchDrop = p.crouchOffsetY !== 0 ? Math.min(g, tsize) * p.crouchOffsetY * postureEnv : 0;
+
+  // Lateral sinusoidal wave perpendicular to heading (used by `ooze`, `swim`, `ghost`)
+  let lateralOffsetX = 0;
+  let lateralOffsetY = 0;
+  if (p.lateralWave > 0 && dist > 4) {
+    const wave = Math.sin(stepPhase * Math.PI * 2) * Math.min(g, tsize) * p.lateralWave * edgeFade * ampJitter;
+    lateralOffsetX = (-dy / dist) * wave;
+    lateralOffsetY = (dx / dist) * wave;
+  }
+
+  const liftY = stepHeight * stepArch - dipAmount + hoverLift - crouchDrop;
+  const offsetX = paceOffsetX + lateralOffsetX;
+  const offsetY = paceOffsetY - liftY + lateralOffsetY;
+  const steadyLiftY = paceOffsetY - hoverLift + crouchDrop;
+
+  // 3) Elastic gait Squash & Stretch + Slither + Crouch
+  const contactWave = Math.cos(localU * Math.PI * 2); // +1 on ground contact, -1 at mid-step apex
+  const stepSquash = (contactWave * 0.016 * p.squashMult * limpSquashScale * edgeFade) + (startDipEnv + endDipEnv) * 0.014 * p.dipMult;
+  const stepStretch = stepArch * 0.022 * p.stretchMult;
+  let scaleX = 1 + stepSquash - stepArch * 0.008 * p.stretchMult;
+  let scaleY = 1 - stepSquash * 0.90 + stepStretch;
+
+  if (p.slitherSquash > 0) {
+    const dirAbsX = Math.abs(dx) / dist;
+    const dirAbsY = Math.abs(dy) / dist;
+    const axisBias = dirAbsX * dirAbsX - dirAbsY * dirAbsY; // +1 horiz, -1 vert
+    const pulse = Math.sin(stepPhase * Math.PI * 2) * p.slitherSquash * edgeFade * ampJitter;
+    const along = 1 + pulse;
+    const across = 1 - pulse * 0.78;
+    const horizFactor = 0.5 + 0.5 * axisBias;
+    scaleX *= horizFactor * along + (1 - horizFactor) * across;
+    scaleY *= (1 - horizFactor) * along + horizFactor * across;
+  }
+
+  if (p.crouchScaleX !== 1 || p.crouchScaleY !== 1) {
+    scaleX *= 1 + (p.crouchScaleX - 1) * postureEnv;
+    scaleY *= 1 + (p.crouchScaleY - 1) * postureEnv;
+  }
+
+  // 4) Dynamic body sway & forward lean
   const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-  const forwardLean = dirSign * 1.8 * Math.sin(u * Math.PI);
-  const strideSway = footSign * 2.8 * stepSin;
-  const tiltAngle = forwardLean + strideSway;
+  const forwardLean = dirSign * 1.8 * p.leanMult * edgeFade;
+  let strideSway = footSign * 2.8 * p.swayMult * stepSin * ampJitter;
+  if (p.mode === 'slither') {
+    strideSway = Math.cos(stepPhase * Math.PI * 2) * 3.2 * p.swayMult * edgeFade * ampJitter;
+  } else if (p.mode === 'glide') {
+    strideSway = Math.sin(stepPhase * Math.PI * 2) * 2.0 * p.swayMult * edgeFade;
+  }
+  const limpTiltBias = isLimpingSide ? (-3.6 * limpIntensity * stepSin * dirSign) : 0;
+  const tiltAngle = forwardLean + strideSway + limpTiltBias;
 
-  // 5) Subtle contact shadow beneath the walking token (tightens slightly as the foot lifts)
-  const shadowScale = 1 - 0.10 * stepArch;
-  const shadowAlpha = 0.22 * Math.sin(u * Math.PI) * (1 - 0.25 * stepArch);
+  // 5) Contact shadow beneath the walking token
+  const airNorm = p.hoverFloat > 0 ? Math.min(1, p.hoverFloat * 3.5 * postureEnv) : 0;
+  const shadowScale = Math.max(0.55, 1 - 0.10 * stepArch - 0.18 * airNorm);
+  const shadowAlpha = isDefaultStandard
+    ? 0.22 * edgeFade * (1 - 0.25 * stepArch)
+    : (p.mode === 'glide'
+        ? 0.10 * edgeFade
+        : 0.22 * edgeFade * (1 - 0.25 * stepArch) * (p.mode === 'slither' ? 0.65 : 1));
+
+  const alphaMult = p.alphaDip > 0 ? Math.max(0.45, 1 - p.alphaDip * postureEnv) : 1;
 
   return {
     u,
     flightProgress,
-    arcFactor: stepArch * 0.22,
+    arcFactor: Math.max(stepArch * 0.22, airNorm * 0.35),
     paceOffsetX,
     paceOffsetY,
     offsetX,
@@ -3052,7 +3202,8 @@ export function computeWalkFrame(
     scaleY,
     tiltAngle,
     shadowScale,
-    shadowAlpha
+    shadowAlpha,
+    alphaMult
   };
 }
 
@@ -4538,9 +4689,33 @@ function _applyElevationPerspectiveToTile(tile: any) {
     cameraCenter: liveCamCenter
   });
 
-  const offX = p.parallaxOffsetX;
-  const offY = p.parallaxOffsetY;
-  const effScale = 1 + Math.max(0, p.worldScale - 1) * 0.45;
+  const groundCells = Math.max(0, p.groundCells);
+  const altNorm = Math.tanh(groundCells / 9.0);
+  const effScale = Math.max(
+    1 + 0.16 * altNorm,
+    1 + Math.max(0, p.worldScale - 1) * 0.45
+  );
+
+  // Keep edge-supported roofs anchored over their perimeter walls by bounding low-altitude
+  // parallax inside the scale overscan margin, while smoothly releasing high canopies/cranes.
+  const tileW = Math.max(1, Math.abs(Number(doc?.width) || Number(mesh.width) || grid));
+  const tileH = Math.max(1, Math.abs(Number(doc?.height) || Number(mesh.height) || grid));
+  const edgeBoundX = (effScale - 1) * tileW * 0.5 * 0.65;
+  const edgeBoundY = (effScale - 1) * tileH * 0.5 * 0.65;
+  const pMode = doc?.flags?.showstopper?.parallaxMode;
+  const freeBlend = pMode === 'free'
+    ? 1
+    : (pMode === 'clamped' ? 0 : _smootherstep(Math.max(0, Math.min(1, (groundCells - 4.0) / 4.0))));
+
+  const capX = edgeBoundX + Math.max(0, Math.abs(p.parallaxOffsetX) - edgeBoundX) * freeBlend;
+  const capY = edgeBoundY + Math.max(0, Math.abs(p.parallaxOffsetY) - edgeBoundY) * freeBlend;
+  const offX = freeBlend >= 0.999
+    ? p.parallaxOffsetX
+    : (capX > 0.25 ? capX * Math.tanh(p.parallaxOffsetX / capX) : 0);
+  const offY = freeBlend >= 0.999
+    ? p.parallaxOffsetY
+    : (capY > 0.25 ? capY * Math.tanh(p.parallaxOffsetY / capY) : 0);
+
   if (Math.abs(effScale - 1) <= 0.001 && Math.abs(offX) <= 0.05 && Math.abs(offY) <= 0.05) {
     if (tile._ssTilePerspState) _clearElevationPerspectiveForTile(tile);
     return;
@@ -4762,6 +4937,10 @@ export function applyJumpStateToToken(token: any) {
     : (((state.scaleX ?? 1) + (state.scaleY ?? 1)) * 0.5);
   const steadyBoxScale = steadyStateScale * effectivePerspScale;
   _applyTokenOcclusionAlpha(token, persp.cameraOcclusionAlpha, steadyCenterOffX, steadyCenterOffY, steadyBoxScale);
+  if (state.alphaMult != null && state.alphaMult < 0.999 && mesh && !mesh.destroyed) {
+    const baseAlpha = Number.isFinite(Number(token.document?.alpha)) ? Number(token.document.alpha) : 1;
+    mesh.alpha = baseAlpha * persp.cameraOcclusionAlpha * Math.max(0.1, Math.min(1, Number(state.alphaMult)));
+  }
 
   // 5) Ground shadow tracks the supporting floor line (`surfElev`) with non-linear pacing `(paceOffsetX, paceOffsetY)`
   //    and altitude compression/diffusion (`shadowScaleMult`, `shadowAlphaMult`, `shadowOffsetY`)
@@ -5881,6 +6060,22 @@ export function attachJumpAnimationToContext(
   let stepParity = 1;
   const isKbMove = (isFly || isWalk) && isKeyboardMovement(token, options);
 
+  const rawSegAction = String(
+    (typeof options?.action === 'string' && !INPUT_METHOD_RE.test(options.action.trim()) ? options.action : '')
+    || changes?.movementAction
+    || token?.document?.movementAction
+    || token?.document?._source?.movementAction
+    || 'walk'
+  ).trim();
+  const styleProfile = resolveTokenMovementProfile({
+    token,
+    action: rawSegAction,
+    enableStyles: getTokenMovementSetting('walkStyles'),
+    enableLimp: getTokenMovementSetting('walkLimp')
+  });
+  const walkRampCells = 0.16 * styleProfile.profile.rampMult;
+  const flyMaxBankDeg = distXY >= 4 ? 5.8 * styleProfile.profile.flyBankMult : 0;
+
   if (isFly) {
     const prevBlend = Number(token._ssHoverBlend);
     startHover = (Number.isFinite(prevBlend) && prevBlend > 0)
@@ -5947,7 +6142,8 @@ export function attachJumpAnimationToContext(
               startSpeed,
               endSpeed: initEndSpeed,
               startTilt,
-              startLiftOffset
+              startLiftOffset,
+              styleProfile
             })
           : (isWalk
               ? computeWalkFrame(0, {
@@ -5957,7 +6153,8 @@ export function attachJumpAnimationToContext(
                   tokenSize,
                   startSpeed,
                   endSpeed: initEndSpeed,
-                  stepParity
+                  stepParity,
+                  styleProfile
                 })
               : computeJumpFrame(0, {
                   dx,
@@ -5965,7 +6162,8 @@ export function attachJumpAnimationToContext(
                   gridSize: grid,
                   tokenSize,
                   endInAir: jumpEndsInAir,
-                  endInFalling: jumpEndsInAir && isTokenFalling(token)
+                  endInFalling: jumpEndsInAir && isTokenFalling(token),
+                  styleProfile
                 })));
     token._ssJumpState = {
       ...initFrame,
@@ -6044,11 +6242,10 @@ export function attachJumpAnimationToContext(
         wasContinual = false;
         if (u < 0.72) {
           const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-          const maxBankDeg = distXY >= 4 ? 5.8 : 0;
           releaseU = u;
           releaseProgress = lastProgress > 0 ? lastProgress : _hermiteProgress(u, startSpeed, 1, segCells, 0.28);
           releaseVelocity = Math.max(0.25, lastVel);
-          releaseTilt = Math.abs(lastTilt) > 0.1 ? lastTilt : (maxBankDeg * 0.82 * dirSign);
+          releaseTilt = Math.abs(lastTilt) > 0.1 ? lastTilt : (flyMaxBankDeg * 0.82 * dirSign);
         }
       }
 
@@ -6070,7 +6267,8 @@ export function attachJumpAnimationToContext(
         releaseU,
         releaseProgress,
         releaseVelocity,
-        releaseTilt
+        releaseTilt,
+        styleProfile
       });
 
       lastProgress = frame.flightProgress;
@@ -6089,7 +6287,7 @@ export function attachJumpAnimationToContext(
         wasContinual = false;
         if (u < 0.78) {
           releaseU = u;
-          releaseProgress = lastProgress > 0 ? lastProgress : _hermiteProgress(u, startSpeed, 1, segCells, 0.16);
+          releaseProgress = lastProgress > 0 ? lastProgress : _hermiteProgress(u, startSpeed, 1, segCells, walkRampCells);
           releaseVelocity = Math.max(0.25, lastVel);
         }
       }
@@ -6097,7 +6295,7 @@ export function attachJumpAnimationToContext(
       const endSpeed = continualNow ? 1 : 0;
       const curVel = releaseU >= 0
         ? (releaseVelocity * (1 - _smootherstep(Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)))))
-        : _hermiteVelocity(u, startSpeed, endSpeed, segCells, 0.16);
+        : _hermiteVelocity(u, startSpeed, endSpeed, segCells, walkRampCells);
       frame = computeWalkFrame(u, {
         dx,
         dy,
@@ -6108,7 +6306,8 @@ export function attachJumpAnimationToContext(
         stepParity,
         releaseU,
         releaseProgress,
-        releaseVelocity
+        releaseVelocity,
+        styleProfile
       });
 
       lastProgress = frame.flightProgress;
@@ -6121,7 +6320,8 @@ export function attachJumpAnimationToContext(
         gridSize: grid,
         tokenSize,
         endInAir: jumpEndsInAir,
-        endInFalling: jumpEndsInAir && (isTokenFalling(token) || !isTokenInFlyMode(token, toElev, destLevel))
+        endInFalling: jumpEndsInAir && (isTokenFalling(token) || !isTokenInFlyMode(token, toElev, destLevel)),
+        styleProfile
       });
     }
 
@@ -7361,23 +7561,31 @@ class TokenMovementSettingsApp extends _BaseSettingsApp {
   _onRender(context: any, options: any): void {
     super._onRender?.(context, options);
     const root: any = (this as any).element;
-    const vertCheckbox = root?.querySelector?.('input[name="vertical"]');
-    if (!vertCheckbox) return;
-    const syncSubRows = () => {
-      const enabled = Boolean(vertCheckbox.checked);
-      const subRows = root.querySelectorAll?.('[data-vertical-sub="true"]');
-      if (!subRows) return;
-      for (let i = 0; i < subRows.length; i++) {
-        subRows[i]?.classList?.toggle?.('is-sub-disabled', !enabled);
-      }
+    const syncGroup = (parentName: string, selector: string) => {
+      const parentBox = root?.querySelector?.(`input[name="${parentName}"]`);
+      if (!parentBox) return;
+      const sync = () => {
+        const enabled = Boolean(parentBox.checked);
+        const subRows = root.querySelectorAll?.(selector);
+        if (!subRows) return;
+        for (let i = 0; i < subRows.length; i++) {
+          subRows[i]?.classList?.toggle?.('is-sub-disabled', !enabled);
+        }
+      };
+      sync();
+      parentBox.addEventListener?.('change', sync);
     };
-    syncSubRows();
-    vertCheckbox.addEventListener?.('change', syncSubRows);
+    syncGroup('vertical', '[data-vertical-sub="true"]');
+    syncGroup('walk', '[data-walk-sub="true"]');
   }
 
   static async _onSubmitForm(_event: any, form: any, formData: any): Promise<void> {
     const raw = formData?.object ?? {};
-    const keys: TokenMovementSettingKey[] = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'];
+    const keys: TokenMovementSettingKey[] = [
+      'walk', 'walkStyles', 'walkLimp',
+      'jump', 'fly', 'fall',
+      'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'
+    ];
     const gSettings = (globalThis as any).game?.settings;
     for (const k of keys) {
       const domInput = form?.querySelector?.(`input[name="${k}"]`);
@@ -7390,11 +7598,65 @@ class TokenMovementSettingsApp extends _BaseSettingsApp {
   }
 }
 
+let _tokenStyleFieldInstalled = false;
+
+/** Inject per-token `flags.showstopper.movementStyle` selector into `TokenConfig` and `PrototypeTokenConfig`. */
+function _installTokenMovementStyleField() {
+  if (_tokenStyleFieldInstalled || typeof Hooks === 'undefined') return;
+  _tokenStyleFieldInstalled = true;
+  const inject = (app: any, html: any) => {
+    const el = html instanceof HTMLElement ? html : html?.[0];
+    if (!el || el.querySelector('[name="flags.showstopper.movementStyle"]')) return;
+    const anchor = el.querySelector('[name="flags.showstopper.footprintStyle"]')?.closest('.form-group')
+      ?? el.querySelector('[name="texture.tint"]')?.closest('.form-group');
+    if (!anchor) return;
+
+    const doc = app?.token ?? app?.document;
+    const current = getTokenMovementStyleFlag(doc);
+    const detected = detectAutoMovementStyle(doc);
+    const i18n = (globalThis as any).game?.i18n;
+    const loc = (key: string) => (typeof i18n?.localize === 'function' ? i18n.localize(key) : key);
+
+    const group = document.createElement('div');
+    group.className = 'form-group ss-token-movement-style';
+    const label = document.createElement('label');
+    label.textContent = loc(`${MODULE_ID}.tokenMovement.TokenStyleLabel`);
+    const fields = document.createElement('div');
+    fields.className = 'form-fields';
+    const select = document.createElement('select');
+    select.name = `flags.${MODULE_ID}.movementStyle`;
+    select.dataset.dtype = 'String';
+
+    for (const optId of MOVEMENT_STYLE_IDS) {
+      const opt = document.createElement('option');
+      opt.value = optId;
+      const baseText = loc(`${MODULE_ID}.tokenMovement.Styles.${optId}`);
+      opt.textContent = optId === 'auto'
+        ? `${baseText} (${loc(`${MODULE_ID}.tokenMovement.Styles.${detected}`)})`
+        : baseText;
+      if (optId === current) opt.selected = true;
+      select.appendChild(opt);
+    }
+
+    fields.appendChild(select);
+    group.append(label, fields);
+    anchor.insertAdjacentElement('afterend', group);
+    try { app.setPosition({ height: 'auto' }); } catch { /* noop */ }
+  };
+
+  Hooks.on('renderTokenConfig', inject);
+  Hooks.on('renderPrototypeTokenConfig', inject);
+}
+
 if (typeof Hooks !== 'undefined') {
   Hooks.once('init', () => {
     const gSettings = (globalThis as any).game?.settings;
     if (typeof gSettings?.register === 'function') {
-      const keys: TokenMovementSettingKey[] = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'];
+      const keys: TokenMovementSettingKey[] = [
+        'walk', 'walkStyles', 'walkLimp',
+        'jump', 'fly', 'fall',
+        'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'
+      ];
       for (const k of keys) {
         gSettings.register(MODULE_ID, `${SETTING_NS}.${k}`, {
           scope: 'client',
@@ -7416,6 +7678,7 @@ if (typeof Hooks !== 'undefined') {
       });
     }
     installJumpAnimationPatch();
+    _installTokenMovementStyleField();
     const apiPayload = {
       isJumpActionName,
       isFlyActionName,
@@ -7465,7 +7728,12 @@ if (typeof Hooks !== 'undefined') {
       getTokenMovementSettings,
       refreshTokenMovementSettings,
       clearJumpStateForToken,
-      clearAllJumpAnimations
+      clearAllJumpAnimations,
+      MOVEMENT_STYLE_IDS,
+      MOVEMENT_STYLE_PROFILES,
+      detectAutoMovementStyle,
+      getTokenMovementStyleFlag,
+      resolveTokenMovementProfile
     };
     registerAPI('tokenMovement', apiPayload);
     registerAPI('jumpAnimation', apiPayload);
