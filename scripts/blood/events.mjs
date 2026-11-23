@@ -31,6 +31,9 @@ import { WallProfiles } from './walls.mjs';
 import { TileSticker } from './tile-stick.mjs';
 import { TrailEngine, resolveMoveAction } from './trail.mjs';
 import { meltSnowAt, blastSnowAt, freezeSnowAt, absorbBloodIntoSnow, trampleSnowStains } from './snow-bridge.mjs';
+import { addTokenBlood, clearTokenBlood, getTokenBlood, computeHitBloodGain } from './bloodied.mjs';
+import { isWildCanvasActive, isWildCanvasWaterAt, isElevationAtWaterLevel } from '../integrations/wild-canvas.mjs';
+import { computeJumpDurationMs, computeWalkDurationMs, getTokenMovementSetting, JUMP_LAND_T } from '../animations/token-movement.mjs';
 const MELT_DAMAGE_RE = /fire|flame|flaming|burn|scorch|blaze|inferno|meteor|lava|magma|radiant|acid|огн|огонь|плам|пыла|палящ|жар|лава|магм|метеор|испепел|излучен|свет|кислот/i;
 const BLAST_DAMAGE_RE = /thunder|force|bludgeon|гром|звук|силов|дробящ/i;
 const COLD_DAMAGE_RE = /cold|frost|ice|freeze|холод|мороз|лед|лёд|стуж/i;
@@ -559,6 +562,10 @@ export class BloodEventHooks {
         }
     }
     /* ------------------------------ damage and death ------------------------------ */
+    /** Wash blood/snow off a token's soles (used by manual wash tool/API). */
+    clearSoles(tokenId) {
+        this._trail.clearSoles(tokenId);
+    }
     /** Manual splat on a token (scene control button, API). */
     splat(token, { impact = 0.5, dead = false, dir = null } = {}) {
         if (!game.user.isGM || !bloodEnabled())
@@ -567,7 +574,11 @@ export class BloodEventHooks {
             return;
         if (bloodDisabled(token))
             return; // ghosts/constructs: per-token config flag
-        this._spawnHit(token, Math.min(1, Math.max(0.05, impact)), dead, dir);
+        const clampedImpact = Math.min(1, Math.max(0.05, impact));
+        this._spawnHit(token, clampedImpact, dead, dir);
+        if (settingGet('bloodBloodied', true)) {
+            addTokenBlood(token, Math.max(0.18, clampedImpact * 0.45), { minFloor: dead ? 0.85 : 0 });
+        }
     }
     _onPreUpdateActor(actor) {
         if (!game.user.isGM || !bloodEnabled())
@@ -640,6 +651,14 @@ export class BloodEventHooks {
         const fails = failPath ? num(prop(updates, `system.${failPath}`)) : undefined;
         if (Number.isFinite(fails) && fails > oldFails && fails > 0 && dead && settingGet('bloodDeathPool', true)) {
             this._deathPoolGrowth(token, fails);
+        }
+        // Persistent token blood coat: accumulates on ANY damage taken (independent of the
+        // bleeding HP threshold) and stays on the token across healing until washed off.
+        if (delta > 0 && settingGet('bloodBloodied', true)) {
+            const hitImpact = Math.min(1, Math.abs(delta) / max);
+            const hitProfile = settingGet('bloodDamageProfiles', true) ? _damageProfile(dmgType) : PROFILE_DEFAULT;
+            const gain = computeHitBloodGain(hitImpact, dead, hitProfile.vol);
+            addTokenBlood(token, gain, { minFloor: dead ? 0.85 : 0 });
         }
         if (delta <= 0 || !wounded)
             return;
@@ -1024,9 +1043,13 @@ export class BloodEventHooks {
         const rolls = Array.isArray(workflow.damageRolls)
             ? workflow.damageRolls
             : (workflow.damageRoll ? [workflow.damageRoll] : []);
-        const targets = workflow.hitTargets?.size
-            ? [...workflow.hitTargets]
-            : (workflow.targets?.size ? [...workflow.targets] : null);
+        const hitTokens = workflow.hitTargets?.tokens
+            ? [...workflow.hitTargets.tokens]
+            : (workflow.hitTargets?.size ? [...workflow.hitTargets] : []);
+        const allTokens = workflow.targets?.tokens
+            ? [...workflow.targets.tokens]
+            : (workflow.targets?.size ? [...workflow.targets] : []);
+        const targets = hitTokens.length ? hitTokens : (allTokens.length ? allTokens : null);
         this._onDamageRolled({
             rolls,
             damages,
@@ -1252,7 +1275,8 @@ export class BloodEventHooks {
             const targetList = Array.isArray(targets) && targets.length
                 ? targets
                 : (game?.user?.targets ? [...game.user.targets] : []);
-            for (const tok of targetList) {
+            for (const rawTok of targetList) {
+                const tok = rawTok?.object ?? rawTok;
                 if (!tok?.center)
                     continue;
                 if (tok.id)
@@ -1307,6 +1331,8 @@ export class BloodEventHooks {
         // bypasses us — a deliberate scope limit of this feature)
         if (st.length)
             pushBloodOp('remove', st);
+        if (settingGet('bloodBloodied', true))
+            addTokenBlood(token, 0.15);
     }
     _spawnHit(token, impact, dead, dir, explicitDmgType = undefined) {
         const store = this.getStore();
@@ -1580,6 +1606,7 @@ export class BloodEventHooks {
             this._lastPos.delete(doc.id);
             if (doc.hidden)
                 return;
+            this._checkWaterWash(doc, changes, options, true);
             if (resolveMoveAction(doc, changes, options) === 'teleport') {
                 this._trail.snowTeleportDents(doc, changes, options);
             }
@@ -1596,6 +1623,7 @@ export class BloodEventHooks {
             return;
         // stationary bleeding checks whether the token is standing still: record pose on every move
         this._lastPos.set(doc.id, { x: changes.x ?? doc.x, y: changes.y ?? doc.y, at: Date.now() });
+        this._checkWaterWash(doc, changes, options, false);
         // a bleeding token does not need footprints: the bleeding trail already marks its path,
         // and per-step puffs made wounded movement visually noisy (smears + prints + fountains).
         // However, if a wounded creature crawls or is dragged through snow, its snow furrow still carves.
@@ -1607,6 +1635,101 @@ export class BloodEventHooks {
             this._trail.snowDragFurrow(doc, changes, options);
         }
         this._trail.bleedingTrail(doc, changes, options); // bleeding trail of wounded tokens
+    }
+    /**
+     * Wild Canvas integration: walking through (or landing in) water washes persisted
+     * blood off the token and cleans its soles. Flying tokens pass dry above the surface.
+     */
+    _checkWaterWash(doc, changes, options = {}, crossLevel = false) {
+        if (!isWildCanvasActive())
+            return;
+        const scene = doc?.scene ?? doc?.parent ?? canvas?.scene;
+        if (!scene)
+            return;
+        const moveAction = resolveMoveAction(doc, changes, options);
+        if (moveAction === 'fly')
+            return;
+        const grid = canvas?.grid?.size ?? 100;
+        const tsize = tsizeOf(doc, grid);
+        const hw = (Math.abs(doc.width ?? 1) * grid) / 2;
+        const hh = (Math.abs(doc.height ?? 1) * grid) / 2;
+        const x0 = Number(doc.x) || 0;
+        const y0 = Number(doc.y) || 0;
+        const x1 = changes.x !== undefined ? Number(changes.x) : x0;
+        const y1 = changes.y !== undefined ? Number(changes.y) : y0;
+        const cx0 = x0 + hw, cy0 = y0 + hh;
+        const cx1 = x1 + hw, cy1 = y1 + hh;
+        const dist = Math.hypot(cx1 - cx0, cy1 - cy0);
+        const lvl0 = doc?.level ?? currentLevelId();
+        const lvl1 = changes?.level ?? lvl0;
+        const elev0 = elevOf(doc);
+        const elev1 = Number.isFinite(Number(changes?.elevation)) ? Number(changes.elevation) : elev0;
+        const scheduleWash = (delayMs) => {
+            this._trail.clearSoles(doc.id);
+            if (getTokenBlood(doc) <= 0)
+                return;
+            if (delayMs > 0) {
+                const tm = setTimeout(() => {
+                    this._hitTimers.delete(tm);
+                    if (doc.scene && doc.scene.id !== canvas?.scene?.id)
+                        return;
+                    clearTokenBlood(doc);
+                }, delayMs);
+                this._hitTimers.add(tm);
+            }
+            else {
+                clearTokenBlood(doc);
+            }
+        };
+        if (moveAction === 'jump' || moveAction === 'teleport' || crossLevel) {
+            if (!isElevationAtWaterLevel(elev1, scene, lvl1))
+                return;
+            if (!isWildCanvasWaterAt(scene, cx1, cy1, lvl1))
+                return;
+            let delayMs = 0;
+            if (moveAction === 'jump' && options?.animate !== false && dist >= 4) {
+                const jumpMs = computeJumpDurationMs(dist, grid, Number(options?.animation?.duration));
+                delayMs = Math.round(jumpMs * JUMP_LAND_T);
+            }
+            scheduleWash(delayMs);
+            return;
+        }
+        // Ground movement: sample along the path so even wading through a narrow stream washes the token
+        const step = Math.max(grid * 0.45, tsize * 0.45);
+        const n = Math.min(64, Math.max(1, Math.ceil(dist / Math.max(1, step))));
+        let moveDurationMs = 0;
+        if (options?.animate !== false && dist >= 1) {
+            const explicit = Number(options?.animation?.duration);
+            if (Number.isFinite(explicit) && explicit >= 0) {
+                moveDurationMs = explicit;
+            }
+            else {
+                try {
+                    if (typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('walk')) {
+                        const walkMs = computeWalkDurationMs(dist, grid, undefined, { token: doc?.object ?? doc });
+                        if (Number.isFinite(walkMs) && walkMs > 0)
+                            moveDurationMs = Math.round(walkMs);
+                    }
+                }
+                catch { /* fallback below */ }
+                if (moveDurationMs <= 0) {
+                    const speed = Number(options?.animation?.movementSpeed) || 6;
+                    moveDurationMs = Math.round(((dist / grid) / Math.max(1, speed)) * 1000);
+                }
+            }
+        }
+        for (let i = 0; i <= n; i++) {
+            const f = i / n;
+            const px = cx0 + (cx1 - cx0) * f;
+            const py = cy0 + (cy1 - cy0) * f;
+            const elev = elev0 + (elev1 - elev0) * f;
+            if (!isElevationAtWaterLevel(elev, scene, lvl1))
+                continue;
+            if (isWildCanvasWaterAt(scene, px, py, lvl1)) {
+                scheduleWash(moveDurationMs > 0 ? Math.round(f * moveDurationMs) : 0);
+                return;
+            }
+        }
     }
     /* --------------------- periodic blood emission --------------------- */
     /**
@@ -1684,6 +1807,8 @@ export class BloodEventHooks {
                 })]);
             this._lastDrip.set(doc.id, now);
             this._lastPos.set(doc.id, { x: doc.x, y: doc.y, at: now }); // next drip after another full interval
+            if (settingGet('bloodBloodied', true))
+                addTokenBlood(token, 0.07);
         }
     }
     /* ---------------------- hit direction (best effort) ---------------------- */
@@ -1724,12 +1849,17 @@ export class BloodEventHooks {
             return;
         // damage type from workflow: damageDetail (aggregate) → damageList (per-target) →
         // item's first damage part. Strictly best-effort: unknown → neutral profile
-        const sniffType = (wf, target) => {
+        const sniffType = (wf, target, damageItem = null) => {
+            const diDetails = damageItem?.calculatedDamages ?? damageItem?.damageDetail;
+            const diFirst = diDetails?.find?.(x => Number(x?.value) > 0) ?? diDetails?.[0];
+            if (diFirst?.type)
+                return diFirst.type;
             const d = wf?.damageDetail?.find?.(x => Number(x?.value) > 0) ?? wf?.damageDetail?.[0];
             if (d?.type)
                 return d.type;
             const item = target?.id ? wf?.damageList?.find?.(x => x?.tokenId === target.id || x?.targetUuid?.includes?.(target.id)) : null;
-            const dd = item?.damageDetail?.find?.(x => Number(x?.value) > 0) ?? item?.damageDetail?.[0];
+            const itemDetails = item?.calculatedDamages ?? item?.damageDetail;
+            const dd = itemDetails?.find?.(x => Number(x?.value) > 0) ?? itemDetails?.[0];
             if (dd?.type)
                 return dd.type;
             const part = wf?.item?.system?.damage?.parts?.[0]?.[1];
@@ -1741,13 +1871,13 @@ export class BloodEventHooks {
             // workflow.token is the attacker; directional SPLASH and bursts are driven by these.
             Hooks.on('midi-qol.isDamaged', (token, opts = {}) => {
                 const wf = opts?.workflow;
-                record(token, wf?.token ?? null, sniffType(wf, token));
+                record(token, wf?.token ?? null, sniffType(wf, token, opts?.damageItem ?? opts?.ditem));
             });
             // legacy fallback for older midi versions: scan hook arguments for a token pair
             Hooks.on('midi-qol.DamageApplied', (...args) => {
                 const tokens = [];
                 for (const a of args) {
-                    if (a?.document?.center || (a?.center && a?.document))
+                    if (a?.center && !a?.documentName)
                         tokens.push(a);
                 }
                 if (tokens.length < 2)

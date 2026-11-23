@@ -84,10 +84,18 @@ export class FinisherEffect extends BaseEffect {
   static category = 'finishers';
   static enabled = true;
   static damageType = null;
+  static weaponTypes: string[] | null = null;
   static synth = 'generic';
   static sequencer = [];
   static splatter = null;
   static playback = { duration: 3000, camera: true, bars: false };
+
+  /** Whether this finisher matches the resolved attacking weapon metadata. */
+  static matchesWeapon(weapon: any): boolean {
+    if (!weapon || !Array.isArray(this.weaponTypes) || !this.weaponTypes.length) return false;
+    const base = String(weapon.baseItem ?? '').toLowerCase();
+    return Boolean(base && this.weaponTypes.some(t => String(t).toLowerCase() === base));
+  }
 
   /** 'fire-finisher' → localization stem 'showstopper.cut-ins.finisher.fire'. */
   static get localizationKey() {
@@ -419,7 +427,7 @@ export class FinisherEffect extends BaseEffect {
       const soundPath = this.getSoundPath();
       if (soundPath) {
         this.playSound(this.getSoundVolume());
-      } else {
+      } else if (this.synth && this.synth !== 'none') {
         const synthDelay = runner.attackerCenter ? ((this as any).synthDelay ?? 0) : 0;
         if (synthDelay > 0) {
           runner.after(synthDelay, () => playFinisherSound(this.synth, this.getSoundVolume()));

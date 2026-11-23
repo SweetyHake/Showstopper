@@ -1326,7 +1326,7 @@ class RollStats {
             const rt = r?.options?.types?.length ? r.options.types : (r?.options?.type ? [r.options.type] : []);
             return rt.some(t => Boolean(healingTypes[t]));
         });
-        const isHeal = activity?.type === 'heal' || hasHealRoll;
+        const isHeal = (typeof activity?.isLike === 'function' ? activity.isLike('heal') : activity?.type === 'heal') || hasHealRoll;
         return {
             actor,
             item,
@@ -1355,11 +1355,11 @@ class RollStats {
      * with `amount = newHP - oldHP` and restores `oldHP`/`oldTempHP` from `flags['midi-qol'].undoDamage`.
      */
     static _detectMidiUndo(targetActor, curHP, curTemp, nextHP, nextTemp, options, source) {
-        if (!this._midiActive() || !options?.midi)
+        if (!this._midiActive() || (!options?.midi && !options?.midiUndo))
             return null;
         if (curHP === nextHP && curTemp === nextTemp)
             return null;
-        const itemCardUuid = options.midi.itemCardUuid ?? null;
+        const itemCardUuid = options?.midi?.itemCardUuid ?? null;
         const candidates = [];
         const seenMsg = new Set();
         const pushMsg = (m) => {
@@ -1388,7 +1388,7 @@ class RollStats {
                     || this._resolveStatActor(entry.actorUuid) === targetActor;
                 if (!matchesActor)
                     continue;
-                const entryCardUuid = entry.calcDamageOptions?.midi?.itemCardUuid ?? msg?.flags?.['midi-qol']?.itemCardUuid ?? null;
+                const entryCardUuid = entry.options?.midi?.itemCardUuid ?? entry.calcDamageOptions?.midi?.itemCardUuid ?? msg?.flags?.['midi-qol']?.itemCardUuid ?? null;
                 if (itemCardUuid && entryCardUuid && itemCardUuid !== entryCardUuid)
                     continue;
                 const oldHP = Number(entry.oldHP ?? 0);
@@ -1399,6 +1399,9 @@ class RollStats {
                     return { oldHP, newHP, oldTemp, newTemp };
                 }
             }
+        }
+        if (options?.midiUndo) {
+            return { oldHP: nextHP, newHP: curHP, oldTemp: nextTemp, newTemp: curTemp };
         }
         return null;
     }

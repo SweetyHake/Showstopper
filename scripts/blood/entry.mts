@@ -18,7 +18,8 @@ import { BloodAtlas } from './textures.mjs';
 import { BloodEventHooks, SYSTEM_HP_PATHS, groundStainDefs } from './events.mjs';
 import { getSnowAdapter, hasSnowAdapter, onSnowAdapter, meltSnowAt, blastSnowAt, freezeSnowAt, sweepDoorSnow, burySnowTracksAt } from './snow-bridge.mjs';
 import { registerBloodZoneBehavior } from './zones.mjs';
-import { registerBloodiedOverlay, teardownBloodied, syncBloodiedAll } from './bloodied.mjs';
+import { registerBloodiedOverlay, teardownBloodied, syncBloodiedAll, getTokenBlood, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
+import { RainWashEngine } from './rain-wash.mjs';
 import { clearCorpseImprints } from './corpse.mjs';
 import { BloodBrush } from './brush.mjs';
 import { BloodSettingsApp } from './settings-app.mjs';
@@ -26,7 +27,6 @@ import { wireBloodUndo, patchNativeUndo, resetBloodUndo, pushBloodOp, undoLastBl
 import { initBloodParticles, stopAllBursts, playBurst, debugStats as particleDebugStats } from './particles.mjs';
 import { surfaceAt } from './elevation.mjs';
 import { registerTokenColorField, tokenBloodColor } from './token-color.mjs';
-import { sceneWeatherInfo } from './util.mjs';
 
 const L = (key) => `${MODULE_ID}.blood.settings.${key}`;
 
@@ -34,6 +34,7 @@ let _store = null;
 let _renderer = null;
 let _brush = null;
 let _events = null;
+let _rainWash = null;
 let _snow = null;
 let _initDone = false;
 let _readyDone = false;
@@ -149,9 +150,9 @@ function _registerSettings() {
     ...world, type: Boolean, default: true,
     name: L('snowThaw'), hint: L('snowThawHint')
   });
-  game.settings.register(MODULE_ID, 'bloodUseBloodsheet', {
+  game.settings.register(MODULE_ID, 'bloodCreatureColors', {
     ...world, type: Boolean, default: true,
-    name: L('useBloodsheet'), hint: L('useBloodsheetHint')
+    name: L('creatureColors'), hint: L('creatureColorsHint')
   });
   game.settings.register(MODULE_ID, 'bloodHpPath', {
     ...world, type: String, default: sys.currentHp ?? 'attributes.hp.value',
@@ -275,33 +276,18 @@ function _enabled() {
   try { return game.settings.get(MODULE_ID, 'bloodEnabled'); } catch { return true; }
 }
 
-/* --- Splatter conflict resolution: our blood stack supersedes Splatter (user
-   decision 2026/11). If Splatter is active, mute it via ITS OWN world settings
-   (GM-side, live): its `updateActor` checks `enableBloodsplatter` on every hit,
-   and its `TokenBlood` rebuilds on `updateSetting` and hides its overlays. The
-   client-side `hasExternalTokenBlood()` deference in `bloodied.mjs` remains as a
-   fallback when a player connects before the GM. To revert: disable Showstopper's
-   blood system (`bloodEnabled`), then re-enable Splatter manually. */
+/* --- Splatter overlap notice: warn the GM if both blood engines are active so they can
+   choose which one to keep enabled without Showstopper mutating another module's settings. */
 
-const _SPLATTER_GATES = ['enableBloodsplatter', 'enableTokenBlood', 'enableBloodTrail'];
-
-function _retireSplatter() {
+function _warnSplatterConflict() {
   try {
     if (!game.user?.isGM || !_enabled()) return;
     if (!game.modules?.get('splatter')?.active) return;
-    const off = [];
-    for (const key of _SPLATTER_GATES) {
-      if (game.settings.get('splatter', key) === false) continue;
-      game.settings.set('splatter', key, false);
-      off.push(key);
-    }
-    const tb = game.settings.get('splatter', 'tokenBlood');
-    if (tb && tb.enabled !== false) {
-      game.settings.set('splatter', 'tokenBlood', { ...tb, enabled: false });
-      off.push('tokenBlood.enabled');
-    }
-    if (off.length) ui?.notifications?.info(game.i18n.localize(`${MODULE_ID}.blood.splatterConflict`));
-  } catch { /* splatter missing some keys — not our concern */ }
+    const anyOn = ['enableBloodsplatter', 'enableTokenBlood', 'enableBloodTrail'].some(k => {
+      try { return game.settings.get('splatter', k) !== false; } catch { return false; }
+    });
+    if (anyOn) ui?.notifications?.warn(game.i18n.localize(`${MODULE_ID}.blood.splatterConflict`));
+  } catch { /* splatter missing some keys — ignore */ }
 }
 
 function _teardown() {
@@ -421,6 +407,24 @@ function _registerControls() {
         for (const t of selected) _events?.splat(t, { impact: 0.5 });
       }
     };
+    tools['blood-wash'] = {
+      name: 'blood-wash',
+      title: game.i18n.localize(`${MODULE_ID}.blood.tools.wash`),
+      icon: 'fa-solid fa-droplet-slash',
+      visible: true,
+      button: true,
+      onChange: () => {
+        const selected = [...(canvas.tokens?.controlled ?? [])];
+        if (!selected.length) {
+          ui.notifications.warn(game.i18n.localize(`${MODULE_ID}.blood.tools.splatWarn`));
+          return;
+        }
+        for (const t of selected) {
+          _events?.clearSoles?.(t.id);
+          clearTokenBlood(t);
+        }
+      }
+    };
   });
 }
 
@@ -476,6 +480,43 @@ function _buildAPI() {
 
     /** Manual splatter on a token (GM-side: generation + broadcast). */
     splat: (token, opts) => _events?.splat(token, opts),
+
+    /** Read persisted blood coat level (0..1) on a token or actor. */
+    getTokenBlood: (token) => getTokenBlood(token),
+
+    /** Set persisted blood coat level (0..1) on a token or actor (GM only). */
+    setTokenBlood: (token, amount) => {
+      if (!game.user.isGM) { _gmGate(); return Promise.resolve(getTokenBlood(token)); }
+      return setTokenBlood(token, amount);
+    },
+
+    /** Accumulate persisted blood coat (0..1) on a token or actor (GM only). */
+    addTokenBlood: (token, delta, opts) => {
+      if (!game.user.isGM) { _gmGate(); return Promise.resolve(getTokenBlood(token)); }
+      return addTokenBlood(token, delta, opts);
+    },
+
+    /** Gradually reduce persisted blood coat (0..1) on a token or actor (GM only). */
+    reduceTokenBlood: (token, delta) => {
+      if (!game.user.isGM) { _gmGate(); return Promise.resolve(getTokenBlood(token)); }
+      return reduceTokenBlood(token, delta);
+    },
+
+    /** Wash persisted blood off a token and clean its soles (GM only). */
+    washToken: (token) => {
+      if (!game.user.isGM) { _gmGate(); return Promise.resolve(); }
+      const id = token?.id ?? token?.document?.id;
+      if (id) _events?.clearSoles?.(id);
+      return clearTokenBlood(token);
+    },
+
+    /** Alias for `washToken` (GM only). */
+    clearTokenBlood: (token) => {
+      if (!game.user.isGM) { _gmGate(); return Promise.resolve(); }
+      const id = token?.id ?? token?.document?.id;
+      if (id) _events?.clearSoles?.(id);
+      return clearTokenBlood(token);
+    },
 
     /** Add stains declaratively (GM only): `[{t,x,y,s,r,a,c,seed?,d?,f?,g?,m?,e?,tid?,w?,T?}]`.
      *  `m` is material (see `MATERIALS`); without `e`/`w` blood lands on the floor and ignores
@@ -543,7 +584,7 @@ function _buildAPI() {
       get mode() { return _brush?.mode ?? null; }
     },
 
-    /** Resolve a token's blood color (token flag → Bloodsheet → world default). */
+    /** Resolve a token's blood color (token flag → creature-type palette → world default). */
     tokenColor: tokenBloodColor,
 
     /** Open the blood subsystem settings window (GM). */
@@ -564,6 +605,7 @@ function _buildAPI() {
     internal: {
       get store() { return _store; },
       get renderer() { return _renderer; },
+      get rainWash() { return _rainWash; },
       /** Particle pool counters (`{active, capacity, free, quality, frames, containers}`). */
       particles: particleDebugStats,
       /** Pixel-level surface hit test: `{e, tid, lvl}` — console helper for debugging elevations. */
@@ -581,13 +623,6 @@ Hooks.once('init', () => {
   registerBloodZoneBehavior();
 });
 
-/**
- * Rain washout anchor: while the scene weather is rain/storm, the GM maintains
- * `bloodRain.t` (`worldTime` when the downpour started) — the renderer computes
- * blood washout contrast from it. Once weather clears, the anchor is unset. Weather
- * changes repaint live chunks so washed blood does not stay faded after rain stops
- * (washout is a non-destructive render multiplier).
- */
 let _lastAgeRefreshWt = null;
 
 function _refreshAgeVisuals({ agingOnly = false } = {}) {
@@ -600,39 +635,13 @@ function _refreshAgeVisuals({ agingOnly = false } = {}) {
   } catch { /* noop */ }
 }
 
-function _syncRainFlag() {
-  if (!game.user?.isGM || !_enabled() || !canvas?.scene) return;
-  const rainy = sceneWeatherInfo(canvas.scene).rain;
-  const cur = canvas.scene.getFlag(MODULE_ID, 'bloodRain')?.t;
-  try {
-    if (rainy && cur == null && (game.settings.get(MODULE_ID, 'bloodRainWash') ?? true)) {
-      canvas.scene.setFlag(MODULE_ID, 'bloodRain', { t: Number(game.time?.worldTime) || 0 }).catch(() => { /* player/failure — skip washout */ });
-    } else if (!rainy && cur != null) {
-      canvas.scene.unsetFlag(MODULE_ID, 'bloodRain').catch(() => { /* noop */ });
-    }
-  } catch { /* noop */ }
-  _refreshAgeVisuals({ agingOnly: true }); // weather changed — recompute blood contrast (leave pure snow chunks untouched)
-}
-
-Hooks.on('updateScene', (scene, changes) => {
-  if (!game.user.isGM || !_enabled()) return;
-  if (!canvas?.scene || scene.id !== canvas.scene.id) return;
-  if (!(changes && 'weather' in changes)) return;
-  _syncRainFlag();
-});
-
-Hooks.on('calendaria.weatherChange', () => _syncRainFlag());
-Hooks.on('calendaria.weatherPeriodChange', () => _syncRainFlag());
-
-// Aging/washout only become visible when blood-bearing chunks repaint: tick once per
+// Aging (drying) becomes visible when blood-bearing chunks repaint: tick once per
 // in-game hour (pure snow chunks are NEVER rebaked when advancing world time!)
 Hooks.on('updateWorldTime', () => {
   if (!_renderer || !_store?.count) return;
-  let wet = false;
-  try { wet = sceneWeatherInfo(canvas.scene).rain && (game.settings.get(MODULE_ID, 'bloodRainWash') ?? true); } catch { /* noop */ }
   let aging = false;
   try { aging = (game.settings.get(MODULE_ID, 'bloodAging') ?? true) && ((Number(game.settings.get(MODULE_ID, 'bloodDryHours')) || 0) > 0); } catch { /* noop */ }
-  if (!wet && !aging) return;
+  if (!aging) return;
   const wt = Math.floor((Number(game.time?.worldTime) || 0) / 3600);
   if (wt === _lastAgeRefreshWt) return;
   _lastAgeRefreshWt = wt;
@@ -698,13 +707,17 @@ Hooks.once('ready', () => {
   _readyDone = true;
   _events = new BloodEventHooks(() => _store, () => _renderer);
   _events.register();
+  _rainWash = new RainWashEngine(() => _store, {
+    onTokenWashed: (tokenId) => _events?.clearSoles?.(tokenId)
+  });
+  _rainWash.register();
   _ensureSnowExtension();
   if (!_brush) _brush = new BloodBrush(() => _store, () => _renderer);
   patchNativeUndo(); // empty native CTRL+Z falls back to undoing the last brush stroke
 
   registerTokenColorField();
   registerBloodiedOverlay();
-  _retireSplatter(); // our blood stack supersedes Splatter — disable its settings
+  _warnSplatterConflict();
   registerAPI('blood', _buildAPI());
 });
 
@@ -719,6 +732,7 @@ Hooks.on('canvasTearDown', () => {
   stopAllBursts();
   teardownBloodied(); // "bloodied" overlays are children of the outgoing scene's token meshes
   try { _events?.dispose(); } catch { /* noop */ }
+  try { _rainWash?.resetScene(); } catch { /* noop */ }
   try { _store?.destroy(); } catch { /* noop */ }
   _store = null;
   // The renderer MUST be explicitly destroyed: without `destroy()`, its deferred/fading

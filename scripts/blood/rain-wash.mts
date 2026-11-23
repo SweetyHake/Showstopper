@@ -1,0 +1,476 @@
+/**
+ * Gradual rain washout for ground blood stains and token bloodied overlays.
+ *
+ * Driven by TWO clocks (single authoritative active GM writer via `isBloodZoneWriter`):
+ *   1. Real-time live timer (`LIVE_TICK_MS = 3000` ms) while rain/storm is active on
+ *      the scene: exposed stains gradually fade in alpha (`st.a`) until removed below
+ *      `REMOVE_ALPHA`, and exposed tokens gradually shed their `tokenBlood` coat
+ *      (with smooth ~2.8s shader interpolation on every client).
+ *   2. World clock (`updateWorldTime`): advancing in-game time (rests, calendar jumps)
+ *      washes blood proportionally so skipping an hour of rain clears exposed blood.
+ *
+ * Shelter rules (rain only washes exposed blood):
+ *   - Stains with `nw: 1` (brush "No wash" or Blood Zone `tracked`) never wash away.
+ *   - Points beneath opaque overhead tiles or the scene/level foreground roof layer
+ *     (`isPointUnderCover`) are sheltered; blood/tokens ON a roof remain exposed.
+ *   - Interiors marked with a `showstopper.snowZone` (`mode: 'none'`) region are
+ *     sheltered from precipitation (both ground stains and tokens).
+ *   - When rain comes solely from local FXMaster rain regions (`weather.regionalRain`),
+ *     washout applies only inside those rain regions.
+ */
+
+import { MODULE_ID } from '../config.mjs';
+import { STAIN } from './stains.mjs';
+import { isPointUnderCover, currentLevelId, elevationMatches } from './elevation.mjs';
+import { bloodZoneModeAt, isBloodZoneWriter } from './zones.mjs';
+import { getTokenBlood, reduceTokenBlood } from './bloodied.mjs';
+import {
+  clamp,
+  elevOf,
+  settingGet,
+  worldTime,
+  sceneWeatherInfo,
+  RAIN_WEATHER_RE,
+  STORM_WEATHER_RE
+} from './util.mjs';
+
+const LIVE_TICK_MS = 3000;
+const LIVE_MAX_DT_SEC = 10;          // cap real-time step after tab sleep / lag spike
+const LIVE_FLOOR_ALPHA_PER_SEC = 0.011; // ~70s for a standard 0.85 splat in normal rain
+const LIVE_TOKEN_PER_SEC = 0.015;       // ~67s for a full 1.0 token blood coat in normal rain
+const WORLD_FLOOR_WASH_SEC = 3600;      // 1 in-game hour to wash standard floor blood
+const WORLD_TOKEN_WASH_SEC = 1800;      // 30 in-game minutes to wash a token completely
+const WORLD_MIN_STEP_SEC = 180;         // accumulate small worldTime ticks before mutating
+const STORM_MULT = 1.65;                // heavy storm / downpour washes faster
+const REMOVE_ALPHA = 0.08;              // stains fading below this alpha are removed
+const MAX_LIVE_BATCH = 240;             // round-robin stain cap per live tick for steady FPS
+const MAX_BATCH_SCALE = 4;              // cap step scaling on huge scenes
+const MAX_STEP_ALPHA = 0.22;            // keep live visual fading gradual even under scaling
+const SNOW_ZONE_TYPE = `${MODULE_ID}.snowZone`;
+
+const REGION_HOOKS = [
+  'createRegion', 'updateRegion', 'deleteRegion',
+  'createRegionBehavior', 'updateRegionBehavior', 'deleteRegionBehavior',
+  'canvasReady'
+];
+
+function _rainWashEnabled(): boolean {
+  return Boolean(settingGet('bloodEnabled', true) && settingGet('bloodRainWash', true));
+}
+
+function _tokenBloodDisabled(token: any): boolean {
+  try { return token?.document?.getFlag?.(MODULE_ID, 'bloodDisabled') === true; } catch { return false; }
+}
+
+/** Relative wash speed by stain kind: thin prints/droplets fade first, deep pools last. */
+function _stainKindSpeed(st: any): number {
+  switch (st.t) {
+    case STAIN.FOOTPRINT:
+    case STAIN.DROPLETS:
+    case STAIN.DRIP:
+    case STAIN.HANDPRINT:
+      return 1.35;
+    case STAIN.POOL:
+      return 0.60;
+    default:
+      return 1.0;
+  }
+}
+
+/** Dried blood resists rain slightly more than fresh blood (0.65..1.0). */
+function _stainDryResistance(st: any, ageCtx: { on: boolean; hours: number; wt: number }): number {
+  if (!ageCtx.on || ageCtx.hours <= 0 || !Number.isFinite(st.T)) return 1;
+  const dt = ageCtx.wt - st.T;
+  if (dt <= 0) return 1;
+  const dry = Math.min(1, dt / (ageCtx.hours * 3600));
+  return 1 - 0.35 * dry;
+}
+
+function _regionMatchesPoint(entry: { tree: any; region: any }, x: number, y: number, elev: number, levelId: string | null): boolean {
+  const reg = entry.region;
+  if (levelId && typeof reg?.includedInLevel === 'function' && !reg.includedInLevel(levelId)) {
+    return false;
+  }
+  const re = reg?.elevation;
+  if (re && (re.bottom != null || re.top != null)) {
+    if (!elevationMatches(elev, re)) return false;
+  }
+  return Boolean(entry.tree.testPoint({ x, y }));
+}
+
+export class RainWashEngine {
+  declare getStore: () => any;
+  declare onTokenWashed: ((tokenId: string) => void) | null;
+  declare _timer: any;
+  declare _hooks: [string, (...args: any[]) => void][];
+  declare _lastLiveAt: number;
+  declare _worldBudgetSec: number;
+  declare _cursor: number;
+  declare _washingTokens: boolean;
+  declare _regionCache: { shelters: any[]; rainRegions: any[] } | null;
+  declare _regionCacheScene: any;
+  declare _regionCacheRegions: any;
+
+  constructor(getStore: () => any, { onTokenWashed = null }: { onTokenWashed?: ((tokenId: string) => void) | null } = {}) {
+    this.getStore = getStore;
+    this.onTokenWashed = onTokenWashed;
+    this._timer = null;
+    this._hooks = [];
+    this._lastLiveAt = 0;
+    this._worldBudgetSec = 0;
+    this._cursor = 0;
+    this._washingTokens = false;
+    this._regionCache = null;
+    this._regionCacheScene = null;
+    this._regionCacheRegions = null;
+  }
+
+  register(): void {
+    this.dispose();
+    this._lastLiveAt = Date.now();
+    this._timer = setInterval(() => this._onLiveTick(), LIVE_TICK_MS);
+
+    const on = (event: string, fn: (...args: any[]) => void) => {
+      Hooks.on(event, fn);
+      this._hooks.push([event, fn]);
+    };
+
+    on('updateWorldTime', (_wt: number, dt: number) => this.onWorldTime(dt));
+    on('updateScene', (scene: any, changes: any) => {
+      if (!canvas?.scene || scene?.id !== canvas.scene.id) return;
+      if (changes && ('weather' in changes || changes.flags?.fxmaster)) {
+        this._onWeatherChanged();
+      }
+    });
+    on('calendaria.weatherChange', () => this._onWeatherChanged());
+    on('calendaria.weatherPeriodChange', () => this._onWeatherChanged());
+    for (const h of REGION_HOOKS) {
+      on(h, () => this._invalidateRegions());
+    }
+  }
+
+  dispose(): void {
+    if (this._timer != null) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    for (const [ev, fn] of this._hooks) {
+      try { Hooks.off(ev, fn); } catch { /* noop */ }
+    }
+    this._hooks = [];
+    this.resetScene();
+  }
+
+  /** Reset per-scene state and region cache on scene teardown / switch. */
+  resetScene(): void {
+    this._worldBudgetSec = 0;
+    this._cursor = 0;
+    this._washingTokens = false;
+    this._lastLiveAt = Date.now();
+    this._invalidateRegions();
+  }
+
+  _invalidateRegions(): void {
+    this._regionCache = null;
+    this._regionCacheScene = null;
+    this._regionCacheRegions = null;
+  }
+
+  _onWeatherChanged(): void {
+    this._invalidateRegions();
+    const w = sceneWeatherInfo(canvas?.scene);
+    if (!w.rain) {
+      this._worldBudgetSec = 0;
+      this._lastLiveAt = Date.now();
+    }
+  }
+
+  /** Cached shelter (`snowZone: none`) and FXMaster local rain regions for the active scene. */
+  _regionSets(): { shelters: any[]; rainRegions: any[] } {
+    const sc = canvas?.scene ?? null;
+    const regs = sc?.regions ?? null;
+    if (this._regionCache && this._regionCacheScene === sc && this._regionCacheRegions === regs) {
+      return this._regionCache;
+    }
+    const shelters: any[] = [];
+    const rainRegions: any[] = [];
+    for (const region of regs ?? []) {
+      try {
+        const tree = region?.polygonTree;
+        if (!tree?.testPoint) continue;
+        let isShelter = false;
+        let isRain = false;
+        let isStorm = false;
+        for (const b of region.behaviors ?? []) {
+          if (!b || b.disabled) continue;
+          if (b.type === SNOW_ZONE_TYPE && b.system?.mode === 'none') {
+            isShelter = true;
+          } else if (b.type === 'fxmaster.particleEffectsRegion') {
+            const sys = b.system ?? {};
+            if (sys.rainstorm_enabled) { isRain = true; isStorm = true; }
+            else if (sys.rain_enabled) { isRain = true; }
+            const bFx = b.flags?.fxmaster?.particleEffects;
+            if (bFx && typeof bFx === 'object') {
+              for (const [k, eff] of Object.entries(bFx) as any[]) {
+                if (eff && typeof eff === 'object' && eff.enabled === false) continue;
+                const tag = `${k} ${eff?.type ?? ''}`;
+                if (RAIN_WEATHER_RE.test(tag)) {
+                  isRain = true;
+                  if (STORM_WEATHER_RE.test(tag)) isStorm = true;
+                }
+              }
+            }
+          }
+        }
+        if (isShelter) shelters.push({ tree, region });
+        if (isRain) rainRegions.push({ tree, region, storm: isStorm });
+      } catch { /* malformed region must not break rain washout */ }
+    }
+    this._regionCache = { shelters, rainRegions };
+    this._regionCacheScene = sc;
+    this._regionCacheRegions = regs;
+    return this._regionCache;
+  }
+
+  /**
+   * Rain intensity multiplier at `(x, y, elev)`: returns `0` if sheltered/dry,
+   * `1` for normal rain, or `STORM_MULT` for heavy rain / storm.
+   */
+  rainIntensityAt(
+    x: number,
+    y: number,
+    elev = 0,
+    { ignoreTileId = null, levelId = null, weather = null }: { ignoreTileId?: string | null; levelId?: string | null; weather?: any } = {}
+  ): number {
+    const w = weather ?? sceneWeatherInfo(canvas?.scene);
+    if (!w?.rain) return 0;
+
+    const lvl = levelId ?? currentLevelId();
+    const sets = this._regionSets();
+
+    let mult = w.storm ? STORM_MULT : 1;
+    if (w.regionalRain) {
+      let hit = false;
+      let regStorm = false;
+      for (const entry of sets.rainRegions) {
+        if (_regionMatchesPoint(entry, x, y, elev, lvl)) {
+          hit = true;
+          if (entry.storm) regStorm = true;
+        }
+      }
+      if (!hit) return 0;
+      mult = regStorm ? STORM_MULT : 1;
+    }
+
+    for (const entry of sets.shelters) {
+      if (_regionMatchesPoint(entry, x, y, elev, lvl)) return 0;
+    }
+
+    if (isPointUnderCover(x, y, elev, { ignoreTileId, levelId: lvl })) return 0;
+    return mult;
+  }
+
+  _onLiveTick(): void {
+    const now = Date.now();
+    const prev = this._lastLiveAt || now;
+    this._lastLiveAt = now;
+
+    if (!canvas?.ready || !canvas?.scene) return;
+    if (!isBloodZoneWriter() || !_rainWashEnabled()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+    const weather = sceneWeatherInfo(canvas.scene);
+    if (!weather.rain) return;
+
+    const dtSec = clamp((now - prev) / 1000, 0.5, LIVE_MAX_DT_SEC);
+    void this.step({ dtRealSec: dtSec, weather });
+  }
+
+  onWorldTime(dt: number): void {
+    if (!canvas?.ready || !canvas?.scene) return;
+    if (!isBloodZoneWriter() || !_rainWashEnabled()) return;
+    const delta = Number(dt) || 0;
+    if (delta <= 0) return;
+
+    const weather = sceneWeatherInfo(canvas.scene);
+    if (!weather.rain) {
+      this._worldBudgetSec = 0;
+      return;
+    }
+
+    this._worldBudgetSec += delta;
+    if (this._worldBudgetSec < WORLD_MIN_STEP_SEC) return;
+    const consume = this._worldBudgetSec;
+    this._worldBudgetSec = 0;
+    void this.step({ dtWorldSec: consume, weather });
+  }
+
+  /**
+   * Perform a single washout pass over floor stains and tokens.
+   * Exposed for deterministic testing and macro control.
+   */
+  async step({
+    dtRealSec = 0,
+    dtWorldSec = 0,
+    weather = null
+  }: { dtRealSec?: number; dtWorldSec?: number; weather?: any } = {}): Promise<{ stainsReplaced: number; stainsRemoved: number; tokensWashed: number }> {
+    const out = { stainsReplaced: 0, stainsRemoved: 0, tokensWashed: 0 };
+    if (!_rainWashEnabled() || !canvas?.scene) return out;
+    const w = weather ?? sceneWeatherInfo(canvas.scene);
+    if (!w.rain) return out;
+
+    const realFloor = Math.max(0, Number(dtRealSec) || 0) * LIVE_FLOOR_ALPHA_PER_SEC;
+    const worldFloor = (Math.max(0, Number(dtWorldSec) || 0) / WORLD_FLOOR_WASH_SEC) * 0.85;
+    const baseFloorDelta = realFloor + worldFloor;
+
+    const realToken = Math.max(0, Number(dtRealSec) || 0) * LIVE_TOKEN_PER_SEC;
+    const worldToken = Math.max(0, Number(dtWorldSec) || 0) / WORLD_TOKEN_WASH_SEC;
+    const baseTokenDelta = realToken + worldToken;
+
+    const fullSweep = dtWorldSec > 0;
+
+    if (baseFloorDelta > 0) {
+      const floorRes = this._washFloorStains(baseFloorDelta, w, { fullSweep });
+      out.stainsReplaced = floorRes.replaced;
+      out.stainsRemoved = floorRes.removed;
+    }
+
+    if (baseTokenDelta > 0) {
+      out.tokensWashed = await this._washTokens(baseTokenDelta, w);
+    }
+
+    return out;
+  }
+
+  _washFloorStains(baseAlphaDelta: number, weather: any, { fullSweep = false } = {}): { replaced: number; removed: number } {
+    const store = this.getStore?.();
+    if (!store?.stains?.length) return { replaced: 0, removed: 0 };
+
+    const bloodStains: any[] = [];
+    for (let i = 0; i < store.stains.length; i++) {
+      const st = store.stains[i];
+      if (!st || (Number(st.m) || 0) !== 0 || st.nw) continue;
+      bloodStains.push(st);
+    }
+    if (!bloodStains.length) return { replaced: 0, removed: 0 };
+
+    let candidates = bloodStains;
+    let batchScale = 1;
+    if (!fullSweep && bloodStains.length > MAX_LIVE_BATCH) {
+      const total = bloodStains.length;
+      const start = this._cursor % total;
+      candidates = [];
+      for (let k = 0; k < MAX_LIVE_BATCH; k++) {
+        candidates.push(bloodStains[(start + k) % total]);
+      }
+      this._cursor = (start + MAX_LIVE_BATCH) % total;
+      batchScale = Math.min(MAX_BATCH_SCALE, total / MAX_LIVE_BATCH);
+    }
+
+    const ageCtx = {
+      on: Boolean(settingGet('bloodAging', true)),
+      hours: Number(settingGet('bloodDryHours', 12)) || 0,
+      wt: worldTime()
+    };
+
+    const toReplace: any[] = [];
+    const toRemove: number[] = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const st = candidates[i];
+      if (bloodZoneModeAt(st.x, st.y, st.lvl ?? null) === 'tracked') continue;
+
+      const intensity = this.rainIntensityAt(st.x, st.y, Number(st.e) || 0, {
+        ignoreTileId: st.tid ?? null,
+        levelId: st.lvl ?? null,
+        weather
+      });
+      if (!(intensity > 0)) continue;
+
+      const curA = Number(st.a) || 0.85;
+      const speed = _stainKindSpeed(st) * _stainDryResistance(st, ageCtx) * intensity;
+      let deltaA = baseAlphaDelta * batchScale * speed;
+      if (!fullSweep) deltaA = Math.min(deltaA, MAX_STEP_ALPHA);
+      if (!(deltaA > 0)) continue;
+
+      const nextA = Math.round((curA - deltaA) * 1000) / 1000;
+      if (nextA < REMOVE_ALPHA) {
+        toRemove.push(st.i);
+      } else if (nextA < curA - 0.0005) {
+        const { d: _d, f: _f, g: _g, ...rest } = st;
+        toReplace.push({ ...rest, a: nextA });
+      }
+    }
+
+    if (toReplace.length || toRemove.length) {
+      if (typeof store.applyBatch === 'function') {
+        store.applyBatch({
+          replace: toReplace.length ? toReplace : null,
+          remove: toRemove.length ? toRemove : null
+        });
+      } else {
+        const remIds = [...toReplace.map(s => s.i), ...toRemove];
+        if (remIds.length) store.remove(remIds);
+        if (toReplace.length) store.add(toReplace);
+      }
+    }
+
+    return { replaced: toReplace.length, removed: toRemove.length };
+  }
+
+  async _washTokens(baseTokenDelta: number, weather: any): Promise<number> {
+    if (this._washingTokens) return 0;
+    const placeables = canvas?.tokens?.placeables;
+    if (!placeables?.length) return 0;
+
+    this._washingTokens = true;
+    let washed = 0;
+    try {
+      const grid = canvas?.grid?.size ?? 100;
+      const seenCarriers = new Set<string>();
+      const ops: Promise<any>[] = [];
+
+      for (const token of placeables) {
+        const doc = token?.document;
+        if (!doc || doc.hidden || token.destroyed || _tokenBloodDisabled(token)) continue;
+
+        const cx = Number.isFinite(token.center?.x)
+          ? token.center.x
+          : (Number(doc.x) || 0) + ((Number(doc.width) || 1) * grid) * 0.5;
+        const cy = Number.isFinite(token.center?.y)
+          ? token.center.y
+          : (Number(doc.y) || 0) + ((Number(doc.height) || 1) * grid) * 0.5;
+        const elev = elevOf(doc);
+        const lvl = doc.level ?? currentLevelId();
+
+        const intensity = this.rainIntensityAt(cx, cy, elev, { levelId: lvl, weather });
+        if (!(intensity > 0)) continue;
+
+        if (doc.id && typeof this.onTokenWashed === 'function') {
+          try { this.onTokenWashed(doc.id); } catch { /* noop */ }
+        }
+
+        const curBlood = getTokenBlood(token);
+        if (curBlood <= 0) continue;
+
+        const carrierKey = doc.actorLink && doc.actorId
+          ? `actor:${doc.actorId}`
+          : `token:${doc.id}`;
+        if (seenCarriers.has(carrierKey)) continue;
+        seenCarriers.add(carrierKey);
+
+        const delta = baseTokenDelta * intensity;
+        if (!(delta > 0)) continue;
+        washed++;
+        ops.push(reduceTokenBlood(token, delta));
+      }
+
+      if (ops.length) {
+        await Promise.allSettled(ops);
+      }
+    } finally {
+      this._washingTokens = false;
+    }
+    return washed;
+  }
+}

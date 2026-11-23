@@ -1,481 +1,491 @@
-/* -------------------------------------------------- */
-/*  Item Rarity Colors & Inventory Notifications       */
-/* -------------------------------------------------- */
-const MODULE_ID = 'showstopper';
-const SETTING_ENABLED = 'inventoryNotificationsEnabled';
-const SK = 'inventoryNotifications';
-const BACKGROUND_GRADIENT_STYLE_ID = 'sst-inventory-gradient-style';
+/**
+ * Showstopper Inventory+ (Foundry VTT v14+, dnd5e / pf2e / sf2e):
+ *  - Floating notifications when the player's assigned actor gains or loses items;
+ *  - Rarity color highlights for item names in actor/item sheets and hover tooltips;
+ *  - Subtle dark icon backdrop gradient for item portraits.
+ */
+const MODULE_ID = "showstopper";
+const SETTING_ENABLED = "inventoryNotificationsEnabled";
+const SETTING_NS = "inventoryNotifications";
+const BACKDROP_STYLE_ID = "ss-inventory-backdrop-style";
+const CONTAINER_ID = "inventory-notifications-container";
+const SUPPORTED_SYSTEMS = new Set(["dnd5e", "pf2e", "sf2e"]);
 const LS = (key) => `${MODULE_ID}.InventoryNotifications.${key}`;
-// Localization helper with fallback to default Russian strings (before lang keys are loaded).
-const locFB = (key, fallback) => {
+function isPf2eFamily() {
+    const id = game.system?.id;
+    return id === "pf2e" || id === "sf2e";
+}
+function isSupportedSystem() {
+    return SUPPORTED_SYSTEMS.has(game.system?.id);
+}
+function locFallback(key, fallback) {
     try {
-        if (game.i18n.has(key))
+        if (game.i18n?.has?.(key))
             return game.i18n.localize(key);
     }
-    catch { }
+    catch { /* fallback before i18n ready */ }
     return fallback;
-};
-const DEFAULT_RARITY_COLORS = {
-    common: "#EBEBEB",
-    uncommon: "#1EC219",
-    rare: "#4A90E4",
-    veryRare: "#9810E0",
-    legendary: "#FF8000",
-    artifact: "#E40707"
-};
-// Fallback rarity labels (primary source: showstopper.InventoryNotifications.rarity.*)
-const RARITY_LABELS = {
+}
+const ALL_RARITY_KEYS = ["common", "uncommon", "rare", "veryRare", "legendary", "artifact", "unique"];
+const DND5E_RARITY_KEYS = ["common", "uncommon", "rare", "veryRare", "legendary", "artifact"];
+const PF2E_RARITY_KEYS = ["common", "uncommon", "rare", "unique"];
+function activeRarityKeys() {
+    return isPf2eFamily() ? PF2E_RARITY_KEYS : DND5E_RARITY_KEYS;
+}
+const DEFAULT_RARITY_PALETTE = Object.freeze({
+    common: "#d6d3cd",
+    uncommon: "#2ecc71",
+    rare: "#3b9eff",
+    veryRare: "#a855f7",
+    legendary: "#f59e0b",
+    artifact: "#ef4444",
+    unique: "#a855f7"
+});
+const FALLBACK_RARITY_LABELS = Object.freeze({
     common: "Обычный",
     uncommon: "Необычный",
     rare: "Редкий",
     veryRare: "Очень редкий",
     legendary: "Легендарный",
-    artifact: "Артефакт"
-};
-const rarityLabel = (key) => locFB(LS(`rarity.${key}`), RARITY_LABELS[key] ?? key);
-const RARITY_KEYS = ["common", "uncommon", "rare", "veryRare", "legendary", "artifact"];
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-function getSetting(key) {
+    artifact: "Артефакт",
+    unique: "Уникальный"
+});
+const EXCLUDED_DND5E_TYPES = new Set([
+    "spell",
+    "feat",
+    "feature",
+    "class",
+    "subclass",
+    "background",
+    "race",
+    "species"
+]);
+const PF2E_PHYSICAL_TYPES = new Set([
+    "weapon",
+    "armor",
+    "shield",
+    "equipment",
+    "consumable",
+    "treasure",
+    "backpack",
+    "ammo",
+    "kit",
+    "book"
+]);
+const HEX6_RE = /^#?[0-9a-fA-F]{6}$/;
+function readSetting(subkey, fallback) {
     try {
-        return game.settings.get(MODULE_ID, `${SK}.${key}`);
+        const v = game.settings.get(MODULE_ID, `${SETTING_NS}.${subkey}`);
+        return (v ?? fallback);
     }
     catch {
+        return fallback;
+    }
+}
+function isNotificationsOn() {
+    try {
+        return Boolean(game.settings.get(MODULE_ID, SETTING_ENABLED));
+    }
+    catch {
+        return true;
+    }
+}
+function isColorizeOn() {
+    return Boolean(readSetting("colorizeEnabled", true));
+}
+function isTooltipColorizeOn() {
+    return Boolean(readSetting("colorizeTooltipEnabled", true));
+}
+function isBackdropOn() {
+    return Boolean(readSetting("backgroundGradientEnabled", true));
+}
+function normalizeRarityKey(raw) {
+    if (typeof raw !== "string" || !raw.trim())
         return null;
+    const compact = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+    if (compact === "veryrare")
+        return "veryRare";
+    if (ALL_RARITY_KEYS.includes(compact))
+        return compact;
+    return null;
+}
+function isTrackableItem(item) {
+    if (!item)
+        return false;
+    if (isPf2eFamily()) {
+        if (typeof item.isOfType === "function")
+            return Boolean(item.isOfType("physical"));
+        return PF2E_PHYSICAL_TYPES.has(String(item.type ?? "").toLowerCase());
     }
+    const type = String(item.type ?? "").toLowerCase();
+    return !EXCLUDED_DND5E_TYPES.has(type);
 }
-function getRarityColor(rarityKey) {
-    const saved = getSetting(`color.${rarityKey}`);
-    if (saved && typeof saved === "string" && saved.trim())
-        return saved;
-    return DEFAULT_RARITY_COLORS[rarityKey] ?? null;
-}
-function getRarityColorsMap() {
-    const map = {};
-    for (const k of RARITY_KEYS)
-        map[k] = getRarityColor(k);
-    return map;
-}
-let _cachedRarityColors = null;
-function _getRarityColorsCached() {
-    if (!_cachedRarityColors) {
-        _cachedRarityColors = getRarityColorsMap();
-    }
-    return _cachedRarityColors;
-}
-function isColorizeEnabled() {
-    try {
-        return game.settings.get(MODULE_ID, `${SK}.colorizeEnabled`);
-    }
-    catch {
+function isUnidentifiedForUser(item) {
+    if (!isPf2eFamily() || game.user?.isGM)
+        return false;
+    if (item?.isIdentified === false)
         return true;
-    }
+    return item?.system?.identification?.status === "unidentified";
 }
-function isColorizeTooltipEnabled() {
-    try {
-        return game.settings.get(MODULE_ID, `${SK}.colorizeTooltipEnabled`);
-    }
-    catch {
-        return true;
-    }
+function readItemRarity(item) {
+    if (!item || isUnidentifiedForUser(item))
+        return null;
+    const raw = item.system?.rarity
+        ?? item.system?.traits?.rarity
+        ?? item.rarity
+        ?? null;
+    return normalizeRarityKey(raw);
 }
-function isNotificationsEnabled() {
-    try {
-        return game.settings.get(MODULE_ID, SETTING_ENABLED);
+function readItemDisplayName(item) {
+    if (isUnidentifiedForUser(item)) {
+        const unid = item?.system?.identification?.unidentified?.name;
+        if (typeof unid === "string" && unid.trim())
+            return unid;
     }
-    catch {
-        return true;
-    }
+    return String(item?.name ?? "");
 }
-function isBackgroundGradientEnabled() {
-    try {
-        return game.settings.get(MODULE_ID, `${SK}.backgroundGradientEnabled`);
+function readItemDisplayImg(item) {
+    if (isUnidentifiedForUser(item)) {
+        const unidImg = item?.system?.identification?.unidentified?.img;
+        if (typeof unidImg === "string" && unidImg.trim())
+            return unidImg;
     }
-    catch {
-        return true;
+    return String(item?.img ?? "");
+}
+function readItemQuantity(item) {
+    const raw = item?.system?.quantity ?? item?.quantity;
+    const q = Number(raw);
+    return Number.isFinite(q) ? q : 1;
+}
+let _paletteCache = null;
+function getPalette() {
+    if (!_paletteCache) {
+        const map = {};
+        for (const key of ALL_RARITY_KEYS) {
+            const saved = readSetting(`color.${key}`, "");
+            map[key] = typeof saved === "string" && HEX6_RE.test(saved.trim())
+                ? (saved.trim().startsWith("#") ? saved.trim() : `#${saved.trim()}`)
+                : DEFAULT_RARITY_PALETTE[key];
+        }
+        _paletteCache = map;
     }
+    return _paletteCache;
 }
-function _getGradientCSS() {
-    return `
-.item-image.gold-icon,
-img.document-image {
-  background: linear-gradient(180deg,
-    #383838 0%, #383838 10%,
-    #373737 10%, #373737 20%,
-    #363636 20%, #363636 30%,
-    #343434 30%, #343434 40%,
-    #333333 40%, #333333 50%,
-    #323232 50%, #323232 60%,
-    #313131 60%, #313131 70%,
-    #303030 70%, #303030 80%,
-    #2F2F2F 80%, #2F2F2F 90%,
-    #2D2D2D 90%, #2D2D2D 100%
-  );
-}`;
+function invalidatePalette() {
+    _paletteCache = null;
 }
-function _applyBackgroundGradient() {
-    const existing = document.getElementById(BACKGROUND_GRADIENT_STYLE_ID);
+function resolveDisplayColor(key) {
+    const color = getPalette()[key];
+    if (key === "common" && color.toLowerCase() === DEFAULT_RARITY_PALETTE.common.toLowerCase()) {
+        return "var(--color-text-primary)";
+    }
+    return color;
+}
+function syncIconBackdropStyle() {
+    const existing = document.getElementById(BACKDROP_STYLE_ID);
+    if (!isBackdropOn()) {
+        existing?.remove();
+        return;
+    }
     if (existing)
         return;
-    const style = document.createElement('style');
-    style.id = BACKGROUND_GRADIENT_STYLE_ID;
-    style.textContent = _getGradientCSS();
+    const style = document.createElement("style");
+    style.id = BACKDROP_STYLE_ID;
+    style.textContent = [
+        ".item-image.gold-icon,",
+        "img.document-image,",
+        ".pf2e.sheet .inventory-list .item-image,",
+        ".pf2e.sheet.item .sheet-header img {",
+        "  background: linear-gradient(180deg, #3a373d 0%, #242228 100%);",
+        "}"
+    ].join("\n");
     document.head.appendChild(style);
 }
-function _removeBackgroundGradient() {
-    const el = document.getElementById(BACKGROUND_GRADIENT_STYLE_ID);
-    if (el)
-        el.remove();
-}
-function _updateBackgroundGradient() {
-    if (isBackgroundGradientEnabled()) {
-        _applyBackgroundGradient();
+class InventoryNotificationFeed {
+    static DISPLAY_MS = 4000;
+    static MAX_VISIBLE = 10;
+    constructor() {
+        this._snapshots = new Map();
+        this._initialized = false;
     }
-    else {
-        _removeBackgroundGradient();
+    init() {
+        if (this._initialized)
+            return;
+        this._initialized = true;
+        this._ensureContainer();
+        syncIconBackdropStyle();
+        const actor = this._assignedActor();
+        if (actor)
+            this.captureActor(actor);
     }
-}
-// ─────────────────────────────────────────────────────────────────────────────
-// InventoryNotifications
-// ─────────────────────────────────────────────────────────────────────────────
-class InventoryNotifications {
-    static MODULE_ID = MODULE_ID;
-    static SETTING_ENABLED = SETTING_ENABLED;
-    static INVENTORY_ITEM_TYPES = new Set([
-        'weapon',
-        'equipment',
-        'consumable',
-        'tool',
-        'loot',
-        'container',
-        'backpack',
-        'gear',
-        'treasure',
-        'material',
-        'resource'
-    ]);
-    static EXCLUDED_TYPES = new Set([
-        'spell',
-        'feat',
-        'feature',
-        'class',
-        'subclass',
-        'background',
-        'race'
-    ]);
-    static NOTIFICATION_DURATION = 4000;
-    static MAX_NOTIFICATIONS = 10;
-    static previousInventory = new Map();
-    static CONTAINER_ID = 'inventory-notifications-container';
-    static initialized = false;
-    static registerSettings() {
-        // ── Master toggle (visible in settings list, like damage numbers) ───────
-        game.settings.register(MODULE_ID, SETTING_ENABLED, {
-            name: LS('SettingName'),
-            hint: LS('SettingHint'),
-            scope: 'client',
-            config: false,
-            type: Boolean,
-            default: true
-        });
-        // ── Hidden settings (managed via the config menu) ───────────────────────
-        game.settings.register(MODULE_ID, `${SK}.colorizeEnabled`, {
-            scope: 'client', config: false, type: Boolean, default: true
-        });
-        game.settings.register(MODULE_ID, `${SK}.colorizeTooltipEnabled`, {
-            scope: 'client', config: false, type: Boolean, default: true
-        });
-        game.settings.register(MODULE_ID, `${SK}.backgroundGradientEnabled`, {
-            scope: 'client', config: false, type: Boolean, default: true
-        });
-        for (const key of RARITY_KEYS) {
-            game.settings.register(MODULE_ID, `${SK}.color.${key}`, {
-                scope: 'client', config: false, type: String, default: DEFAULT_RARITY_COLORS[key]
+    _assignedActor() {
+        return game.user?.character ?? null;
+    }
+    _ensureContainer() {
+        let el = document.getElementById(CONTAINER_ID);
+        if (!el) {
+            el = document.createElement("div");
+            el.id = CONTAINER_ID;
+            (document.getElementById("interface") ?? document.body).appendChild(el);
+        }
+        return el;
+    }
+    captureActor(actor) {
+        if (!actor?.id)
+            return;
+        const snap = new Map();
+        for (const item of actor.items ?? []) {
+            if (!isTrackableItem(item))
+                continue;
+            snap.set(item.id, {
+                name: readItemDisplayName(item),
+                img: readItemDisplayImg(item),
+                quantity: readItemQuantity(item),
+                rarity: readItemRarity(item)
             });
         }
-        // ── Advanced settings menu ──────────────────────────────────────────────
-        game.settings.registerMenu(MODULE_ID, `${SK}.menu`, {
-            name: LS('MenuName'),
-            label: LS('MenuLabel'),
-            hint: LS('MenuHint'),
-            icon: 'fas fa-box-open',
-            type: InventoryNotificationsConfig,
-            restricted: false
-        });
+        this._snapshots.set(actor.id, snap);
     }
-    static isEnabled() {
-        return isNotificationsEnabled();
-    }
-    static init() {
-        if (this.initialized)
+    onCreateItem(item) {
+        if (!isNotificationsOn())
             return;
-        this.createContainer();
-        _updateBackgroundGradient();
-        const character = this.getAssignedCharacter();
-        if (character) {
-            this.saveInventoryState(character);
-        }
-        this.initialized = true;
-    }
-    static createContainer() {
-        const existing = document.getElementById(this.CONTAINER_ID);
-        if (existing) {
-            existing.remove();
-        }
-        const container = document.createElement('div');
-        container.id = this.CONTAINER_ID;
-        (document.getElementById('interface') ?? document.body).appendChild(container);
-    }
-    static isInventoryItem(item) {
-        if (!item)
-            return false;
-        const itemType = item.type?.toLowerCase();
-        if (this.EXCLUDED_TYPES.has(itemType)) {
-            return false;
-        }
-        return true;
-    }
-    static getAssignedCharacter() {
-        const user = game.user;
-        if (!user)
-            return null;
-        return user.character ?? null;
-    }
-    static getItemQuantity(item) {
-        if (item.system?.quantity !== undefined)
-            return item.system.quantity;
-        if (item.data?.system?.quantity !== undefined)
-            return item.data.system.quantity;
-        if (item.data?.data?.quantity !== undefined)
-            return item.data.data.quantity;
-        return 1;
-    }
-    static getItemRarity(item) {
-        let rarity = item.system?.rarity ??
-            item.data?.system?.rarity ??
-            item.data?.data?.rarity ??
-            null;
-        if (rarity && typeof rarity === 'string') {
-            return rarity.toLowerCase();
-        }
-        return null;
-    }
-    static stripBrackets(name) {
-        if (!name)
-            return name;
-        return name.replace(/\s*\[[^\]]*\]/g, '').trim();
-    }
-    static getNotificationBorderColor(rarity) {
-        if (!rarity)
-            return null;
-        const rarityLower = String(rarity).toLowerCase();
-        // Normalize "very rare" → veryRare
-        let key = null;
-        if (rarityLower === 'veryrare' || rarityLower === 'very rare')
-            key = 'veryRare';
-        else if (RARITY_KEYS.includes(rarityLower))
-            key = rarityLower;
-        if (!key)
-            return null;
-        return getRarityColor(key);
-    }
-    static saveInventoryState(actor) {
-        if (!actor)
+        const actor = this._assignedActor();
+        if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item))
             return;
-        const inventory = new Map();
-        for (const item of actor.items) {
-            if (this.isInventoryItem(item)) {
-                inventory.set(item.id, {
-                    id: item.id,
-                    name: item.name,
-                    img: item.img,
-                    quantity: this.getItemQuantity(item),
-                    rarity: this.getItemRarity(item)
-                });
-            }
-        }
-        this.previousInventory.set(actor.id, inventory);
-    }
-    static handleItemCreate(item, options, userId) {
-        if (!this.isEnabled())
-            return;
-        const character = this.getAssignedCharacter();
-        if (!character)
-            return;
-        const parent = item.parent;
-        if (!parent || parent.id !== character.id)
-            return;
-        if (!this.isInventoryItem(item))
-            return;
+        // Defer briefly so system / item-pile quantity adjustments settle before displaying
         setTimeout(() => {
-            const freshItem = character.items.get(item.id);
-            const source = freshItem ?? item;
-            const quantity = this.getItemQuantity(source);
-            const rarity = this.getItemRarity(source);
-            this.showNotification({
-                type: 'gained',
-                name: source.name,
-                img: source.img,
-                quantity: quantity,
-                rarity: rarity
+            const live = actor.items?.get?.(item.id) ?? item;
+            const qty = readItemQuantity(live);
+            if (qty <= 0) {
+                this.captureActor(actor);
+                return;
+            }
+            this.pushToast({
+                action: "gained",
+                name: readItemDisplayName(live),
+                img: readItemDisplayImg(live),
+                quantity: qty,
+                rarity: readItemRarity(live)
             });
-            this.saveInventoryState(character);
+            this.captureActor(actor);
         }, 500);
     }
-    static handleItemDelete(item, options, userId) {
-        if (!this.isEnabled())
+    onDeleteItem(item) {
+        if (!isNotificationsOn())
             return;
-        const character = this.getAssignedCharacter();
-        if (!character)
+        const actor = this._assignedActor();
+        if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item))
             return;
-        const parent = item.parent;
-        if (!parent || parent.id !== character.id)
+        const prevSnap = this._snapshots.get(actor.id)?.get(item.id);
+        const qty = readItemQuantity(item);
+        const displayQty = qty > 0 ? qty : (prevSnap?.quantity ?? 0);
+        if (displayQty > 0) {
+            this.pushToast({
+                action: "lost",
+                name: readItemDisplayName(item),
+                img: readItemDisplayImg(item),
+                quantity: displayQty,
+                rarity: readItemRarity(item)
+            });
+        }
+        this.captureActor(actor);
+    }
+    onUpdateItem(item, changes) {
+        if (!isNotificationsOn())
             return;
-        if (!this.isInventoryItem(item))
+        const actor = this._assignedActor();
+        if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item))
             return;
-        const quantity = this.getItemQuantity(item);
-        const rarity = this.getItemRarity(item);
-        this.showNotification({
-            type: 'lost',
-            name: item.name,
-            img: item.img,
-            quantity: quantity,
-            rarity: rarity
+        const nextQty = changes?.system?.quantity;
+        if (nextQty === undefined)
+            return;
+        const prevMap = this._snapshots.get(actor.id);
+        if (!prevMap) {
+            this.captureActor(actor);
+            return;
+        }
+        const oldQty = prevMap.get(item.id)?.quantity ?? 0;
+        const delta = Number(nextQty) - oldQty;
+        if (!Number.isFinite(delta) || delta === 0)
+            return;
+        this.pushToast({
+            action: delta > 0 ? "gained" : "lost",
+            name: readItemDisplayName(item),
+            img: readItemDisplayImg(item),
+            quantity: Math.abs(delta),
+            rarity: readItemRarity(item)
         });
-        this.saveInventoryState(character);
+        this.captureActor(actor);
     }
-    static handleItemUpdate(item, changes, options, userId) {
-        if (!this.isEnabled())
+    pushToast({ action, name, img, quantity, rarity }) {
+        if (!isNotificationsOn())
             return;
-        const character = this.getAssignedCharacter();
-        if (!character)
-            return;
-        const parent = item.parent;
-        if (!parent || parent.id !== character.id)
-            return;
-        if (!this.isInventoryItem(item))
-            return;
-        let newQuantity = null;
-        if (changes.system?.quantity !== undefined) {
-            newQuantity = changes.system.quantity;
-        }
-        else if (changes.data?.system?.quantity !== undefined) {
-            newQuantity = changes.data.system.quantity;
-        }
-        else if (changes.data?.data?.quantity !== undefined) {
-            newQuantity = changes.data.data.quantity;
-        }
-        if (newQuantity === null)
-            return;
-        const prevInventory = this.previousInventory.get(character.id);
-        if (!prevInventory) {
-            this.saveInventoryState(character);
-            return;
-        }
-        const prevItem = prevInventory.get(item.id);
-        const oldQuantity = prevItem?.quantity ?? 0;
-        if (newQuantity === oldQuantity)
-            return;
-        const diff = newQuantity - oldQuantity;
-        const rarity = this.getItemRarity(item);
-        this.showNotification({
-            type: diff > 0 ? 'gained' : 'lost',
-            name: item.name,
-            img: item.img,
-            quantity: Math.abs(diff),
-            rarity: rarity
-        });
-        this.saveInventoryState(character);
-    }
-    static enforceNotificationLimit() {
-        const container = document.getElementById(this.CONTAINER_ID);
-        if (!container)
-            return;
-        const notifications = container.querySelectorAll('.inventory-notification:not(.fade-out)');
-        // A loop with an unconditional break previously ran at most once — evict EXACTLY one
-        // notification per call (preserving original behavior).
-        if (notifications.length >= this.MAX_NOTIFICATIONS) {
-            const oldest = container.querySelector('.inventory-notification:not(.fade-out)');
-            if (oldest) {
-                oldest.classList.add('fade-out');
-                setTimeout(() => {
-                    if (oldest.parentNode) {
-                        oldest.remove();
-                    }
-                }, 300);
+        const cleanName = name.replace(/\s*\[[^\]]*\]/g, "").trim();
+        const container = this._ensureContainer();
+        // Coalesce repeated notifications for the same item and direction
+        const active = Array.from(container.querySelectorAll(".inventory-notification:not(.fade-out)"));
+        const match = active.find(el => el.dataset.itemName === cleanName && el.dataset.action === action);
+        if (match) {
+            const qtyNode = match.querySelector(".item-quantity");
+            if (qtyNode) {
+                const cur = parseInt(String(qtyNode.textContent || "").replace(/^[+-]/, ""), 10) || 0;
+                qtyNode.textContent = `${action === "gained" ? "+" : "-"}${cur + quantity}`;
             }
+            this._armDismiss(match);
+            return;
         }
+        if (active.length >= InventoryNotificationFeed.MAX_VISIBLE) {
+            this._dismissToast(active[0]);
+        }
+        const toast = document.createElement("div");
+        toast.className = "inventory-notification";
+        toast.dataset.itemName = cleanName;
+        toast.dataset.action = action;
+        const borderHex = rarity ? getPalette()[rarity] : null;
+        if (borderHex) {
+            toast.style.borderColor = borderHex;
+            toast.style.setProperty("--rarity-color", borderHex);
+        }
+        const icon = document.createElement("img");
+        icon.className = "item-icon";
+        icon.src = img || "icons/svg/item-bag.svg";
+        icon.alt = cleanName;
+        if (borderHex)
+            icon.style.borderColor = borderHex;
+        const info = document.createElement("div");
+        info.className = "item-info";
+        const actionEl = document.createElement("span");
+        actionEl.className = "item-action";
+        actionEl.textContent = action === "gained"
+            ? locFallback(LS("action.gained"), "Получено")
+            : locFallback(LS("action.lost"), "Утеряно");
+        const nameEl = document.createElement("span");
+        nameEl.className = "item-name";
+        nameEl.textContent = cleanName;
+        info.append(actionEl, nameEl);
+        const qtyEl = document.createElement("span");
+        qtyEl.className = "item-quantity";
+        qtyEl.textContent = `${action === "gained" ? "+" : "-"}${quantity}`;
+        toast.append(icon, info, qtyEl);
+        container.appendChild(toast);
+        this._armDismiss(toast);
     }
-    static showNotification({ type, name, img, quantity, rarity }) {
-        if (!this.isEnabled())
+    _armDismiss(el) {
+        if (el._ssDismissTimer)
+            clearTimeout(el._ssDismissTimer);
+        el.classList.remove("fade-out");
+        el._ssDismissTimer = setTimeout(() => this._dismissToast(el), InventoryNotificationFeed.DISPLAY_MS);
+    }
+    _dismissToast(el) {
+        if (!el || el.classList.contains("fade-out"))
             return;
-        const displayName = this.stripBrackets(name);
-        let container = document.getElementById(this.CONTAINER_ID);
-        if (!container) {
-            this.createContainer();
-            container = document.getElementById(this.CONTAINER_ID);
-        }
-        // ── Stack: find existing notification for same item ──
-        const existing = Array.from(container.querySelectorAll('.inventory-notification:not(.fade-out)')).find((el) => el.dataset.itemName === displayName && el.dataset.action === type);
-        if (existing) {
-            const qtyEl = existing.querySelector('.item-quantity');
-            if (qtyEl) {
-                const currentQty = parseInt(qtyEl.textContent.replace(/^[+-]/, '')) || 0;
-                const prefix = type === 'gained' ? '+' : '-';
-                qtyEl.textContent = `${prefix}${currentQty + quantity}`;
-            }
-            if (existing._fadeTimer)
-                clearTimeout(existing._fadeTimer);
-            existing.classList.remove('fade-out');
-            existing._fadeTimer = setTimeout(() => {
-                existing.classList.add('fade-out');
-                setTimeout(() => { if (existing.parentNode)
-                    existing.remove(); }, 300);
-            }, this.NOTIFICATION_DURATION);
-            return;
-        }
-        this.enforceNotificationLimit();
-        const notification = document.createElement('div');
-        notification.classList.add('inventory-notification');
-        notification.dataset.itemName = displayName;
-        notification.dataset.action = type;
-        const rarityColor = this.getNotificationBorderColor(rarity);
-        if (rarityColor) {
-            notification.style.borderColor = rarityColor;
-            notification.style.setProperty('--rarity-color', rarityColor);
-        }
-        const actionText = type === 'gained'
-            ? locFB(LS('action.gained'), 'Получено')
-            : locFB(LS('action.lost'), 'Утеряно');
-        const quantityPrefix = type === 'gained' ? '+' : '-';
-        const itemImg = img || 'icons/svg/item-bag.svg';
-        // Item name and icon path come from synced documents — escape EVERYTHING
-        // interpolated into innerHTML (including src/alt/style attributes), otherwise
-        // an `<img src=x onerror=...>` payload in an item name executes on every client.
-        const esc = foundry.utils.escapeHTML;
-        notification.innerHTML = `
-      <img class="item-icon" src="${esc(itemImg)}" alt="${esc(displayName)}"${rarityColor ? ` style="border-color: ${esc(rarityColor)};"` : ''}>
-      <div class="item-info">
-        <span class="item-action">${esc(actionText)}</span>
-        <span class="item-name">${esc(displayName)}</span>
-      </div>
-      <span class="item-quantity">${esc(quantityPrefix)}${esc(String(quantity))}</span>
-    `;
-        container.appendChild(notification);
-        notification._fadeTimer = setTimeout(() => {
-            notification.classList.add('fade-out');
-            setTimeout(() => {
-                if (notification.parentNode) {
-                    notification.remove();
-                }
-            }, 300);
-        }, this.NOTIFICATION_DURATION);
+        el.classList.add("fade-out");
+        setTimeout(() => { el.remove(); }, 300);
     }
 }
-// ─────────────────────────────────────────────────────────────────────────────
-// Config Application
-// ─────────────────────────────────────────────────────────────────────────────
+const _feed = new InventoryNotificationFeed();
+/* ─── Rarity Highlighting (Sheets & Hover Tooltips) ─── */
+const ACTOR_ROW_TITLE_SELECTOR = [
+    ".item-name h4 a",
+    ".item-name a.name",
+    ".name-stacked .title",
+    ".item-name .name",
+    ".item-name h4",
+    ".item-name h3",
+    ".item-name"
+].join(", ");
+const ITEM_SHEET_TITLE_SELECTOR = [
+    ".document-name",
+    ".sheet-header h1 input[name='name']",
+    ".sheet-header input[name='name']"
+].join(", ");
+function highlightActorSheet(root, actor) {
+    if (!isColorizeOn() || !root || !actor?.items)
+        return;
+    const rows = root.querySelectorAll("[data-item-id]");
+    for (const row of rows) {
+        const id = row.dataset.itemId;
+        if (!id)
+            continue;
+        const item = actor.items.get(id);
+        if (!isTrackableItem(item))
+            continue;
+        const key = readItemRarity(item);
+        if (!key)
+            continue;
+        const color = resolveDisplayColor(key);
+        const title = row.querySelector(ACTOR_ROW_TITLE_SELECTOR);
+        if (title && title.dataset.ssRarityColor !== color) {
+            title.style.color = color;
+            title.dataset.ssRarityColor = color;
+        }
+    }
+}
+function highlightItemSheet(root, item) {
+    if (!isColorizeOn() || !root || !item)
+        return;
+    if (!isTrackableItem(item))
+        return;
+    const key = readItemRarity(item);
+    if (!key)
+        return;
+    const color = resolveDisplayColor(key);
+    const title = root.querySelector(ITEM_SHEET_TITLE_SELECTOR);
+    if (title && title.dataset.ssRarityColor !== color) {
+        title.style.color = color;
+        title.dataset.ssRarityColor = color;
+    }
+}
+class TooltipRarityObserver {
+    constructor() {
+        this._observer = null;
+        this._activeUuid = null;
+        this._requestSeq = 0;
+    }
+    attach() {
+        this.detach();
+        const tipEl = game.tooltip?.element ?? document.getElementById("tooltip");
+        if (!tipEl)
+            return;
+        this._observer = new MutationObserver(() => this._onMutate(tipEl));
+        this._observer.observe(tipEl, { childList: true, subtree: true });
+    }
+    detach() {
+        this._observer?.disconnect();
+        this._observer = null;
+        this._activeUuid = null;
+    }
+    _onMutate(tipEl) {
+        if (!isTooltipColorizeOn())
+            return;
+        const loader = tipEl.querySelector("[data-uuid]");
+        if (loader?.dataset.uuid) {
+            this._activeUuid = loader.dataset.uuid;
+        }
+        const targets = tipEl.querySelectorAll(".name-stacked .title, .effects-element .conditions-list .condition .name-stacked .title, .item-summary h4");
+        if (!targets.length || !this._activeUuid)
+            return;
+        const uuid = this._activeUuid;
+        this._activeUuid = null;
+        const seq = ++this._requestSeq;
+        fromUuid(uuid).then((doc) => {
+            if (seq !== this._requestSeq || !tipEl.isConnected)
+                return;
+            if (!isTrackableItem(doc))
+                return;
+            const key = readItemRarity(doc);
+            if (!key)
+                return;
+            const color = resolveDisplayColor(key);
+            for (const el of targets) {
+                if (el.isConnected)
+                    el.style.color = color;
+            }
+        }).catch(() => { });
+    }
+}
+const _tooltipObserver = new TooltipRarityObserver();
+/* ─── Settings Dialog (ApplicationV2) ─── */
 const { HandlebarsApplicationMixin, ApplicationV2 } = foundry.applications.api;
 class InventoryNotificationsConfig extends HandlebarsApplicationMixin(ApplicationV2) {
     static DEFAULT_OPTIONS = {
@@ -490,42 +500,40 @@ class InventoryNotificationsConfig extends HandlebarsApplicationMixin(Applicatio
         form: { template: `modules/${MODULE_ID}/templates/inventory-notifications-config.hbs` }
     };
     async _prepareContext() {
-        const rarities = RARITY_KEYS.map(key => ({
+        const palette = getPalette();
+        const rarities = activeRarityKeys().map(key => ({
             key,
-            label: rarityLabel(key),
-            color: getRarityColor(key),
-            default: DEFAULT_RARITY_COLORS[key]
+            label: locFallback(LS(`rarity.${key}`), FALLBACK_RARITY_LABELS[key]),
+            color: palette[key],
+            default: DEFAULT_RARITY_PALETTE[key]
         }));
         return {
-            notificationsEnabled: isNotificationsEnabled(),
-            colorizeEnabled: isColorizeEnabled(),
-            colorizeTooltipEnabled: isColorizeTooltipEnabled(),
-            backgroundGradientEnabled: isBackgroundGradientEnabled(),
+            notificationsEnabled: isNotificationsOn(),
+            colorizeEnabled: isColorizeOn(),
+            colorizeTooltipEnabled: isTooltipColorizeOn(),
+            backgroundGradientEnabled: isBackdropOn(),
             rarities
         };
     }
-    static async _submit(event, form, formData) {
-        const d = formData.object;
-        // Master feature toggles
-        await game.settings.set(MODULE_ID, SETTING_ENABLED, !!d.notificationsEnabled);
-        await game.settings.set(MODULE_ID, `${SK}.colorizeEnabled`, !!d.colorizeEnabled);
-        await game.settings.set(MODULE_ID, `${SK}.colorizeTooltipEnabled`, !!d.colorizeTooltipEnabled);
-        await game.settings.set(MODULE_ID, `${SK}.backgroundGradientEnabled`, !!d.backgroundGradientEnabled);
-        // Rarity colors
-        for (const key of RARITY_KEYS) {
+    static async _submit(_event, _form, formData) {
+        const data = formData.object;
+        await game.settings.set(MODULE_ID, SETTING_ENABLED, Boolean(data.notificationsEnabled));
+        await game.settings.set(MODULE_ID, `${SETTING_NS}.colorizeEnabled`, Boolean(data.colorizeEnabled));
+        await game.settings.set(MODULE_ID, `${SETTING_NS}.colorizeTooltipEnabled`, Boolean(data.colorizeTooltipEnabled));
+        await game.settings.set(MODULE_ID, `${SETTING_NS}.backgroundGradientEnabled`, Boolean(data.backgroundGradientEnabled));
+        for (const key of activeRarityKeys()) {
             const field = `color.${key}`;
-            if (field in d) {
-                const raw = String(d[field] ?? "").trim();
-                const value = /^#?[0-9a-fA-F]{6}$/.test(raw)
-                    ? (raw.startsWith("#") ? raw : `#${raw}`)
-                    : DEFAULT_RARITY_COLORS[key];
-                await game.settings.set(MODULE_ID, `${SK}.${field}`, value);
-            }
+            if (!(field in data))
+                continue;
+            const raw = String(data[field] ?? "").trim();
+            const normalized = HEX6_RE.test(raw)
+                ? (raw.startsWith("#") ? raw : `#${raw}`)
+                : DEFAULT_RARITY_PALETTE[key];
+            await game.settings.set(MODULE_ID, `${SETTING_NS}.${field}`, normalized);
         }
     }
     _onRender() {
-        // Sync color picker <-> text input
-        this.element.querySelectorAll(".sst-color-pair").forEach(group => {
+        this.element.querySelectorAll(".sst-color-pair").forEach((group) => {
             const picker = group.querySelector('input[type="color"]');
             const text = group.querySelector('input[type="text"]');
             const resetBtn = group.querySelector('[data-action="reset-color"]');
@@ -533,199 +541,101 @@ class InventoryNotificationsConfig extends HandlebarsApplicationMixin(Applicatio
                 return;
             picker.addEventListener("input", () => { text.value = picker.value; });
             text.addEventListener("input", () => {
-                const v = text.value.trim();
-                if (/^#?[0-9a-fA-F]{6}$/.test(v)) {
-                    picker.value = v.startsWith("#") ? v : `#${v}`;
+                const val = text.value.trim();
+                if (HEX6_RE.test(val)) {
+                    picker.value = val.startsWith("#") ? val : `#${val}`;
                 }
             });
-            if (resetBtn) {
-                resetBtn.addEventListener("click", (ev) => {
-                    ev.preventDefault();
-                    const def = resetBtn.dataset.default;
-                    if (def) {
-                        picker.value = def;
-                        text.value = def;
-                    }
-                });
-            }
+            resetBtn?.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                const def = resetBtn.dataset.default;
+                if (def) {
+                    picker.value = def;
+                    text.value = def;
+                }
+            });
         });
     }
 }
-// ─────────────────────────────────────────────────────────────────────────────
-// Hooks
-// ─────────────────────────────────────────────────────────────────────────────
-Hooks.once('init', () => {
-    if (game.system.id !== 'dnd5e')
-        return;
-    InventoryNotifications.registerSettings();
-});
-Hooks.once('ready', () => {
-    if (game.system.id !== 'dnd5e')
-        return;
-    InventoryNotifications.init();
-    Hooks.on("updateSetting", (setting) => {
-        if (setting.key.startsWith(`${MODULE_ID}.${SK}.color.`)) {
-            _cachedRarityColors = null;
-        }
-        if (setting.key === `${MODULE_ID}.${SK}.backgroundGradientEnabled`) {
-            _updateBackgroundGradient();
-        }
+/* ─── Foundry Lifecycle Hooks ─── */
+function registerInventorySettings() {
+    game.settings.register(MODULE_ID, SETTING_ENABLED, {
+        name: LS("SettingName"),
+        hint: LS("SettingHint"),
+        scope: "client",
+        config: false,
+        type: Boolean,
+        default: true
     });
-    Hooks.on('createItem', (item, options, userId) => {
-        InventoryNotifications.handleItemCreate(item, options, userId);
+    game.settings.register(MODULE_ID, `${SETTING_NS}.colorizeEnabled`, {
+        scope: "client", config: false, type: Boolean, default: true
     });
-    Hooks.on('deleteItem', (item, options, userId) => {
-        InventoryNotifications.handleItemDelete(item, options, userId);
+    game.settings.register(MODULE_ID, `${SETTING_NS}.colorizeTooltipEnabled`, {
+        scope: "client", config: false, type: Boolean, default: true
     });
-    Hooks.on('updateItem', (item, changes, options, userId) => {
-        InventoryNotifications.handleItemUpdate(item, changes, options, userId);
+    game.settings.register(MODULE_ID, `${SETTING_NS}.backgroundGradientEnabled`, {
+        scope: "client", config: false, type: Boolean, default: true
     });
-    Hooks.on('updateUser', (user, changes) => {
-        if (user.id === game.user.id && changes.character !== undefined) {
-            const character = InventoryNotifications.getAssignedCharacter();
-            if (character) {
-                InventoryNotifications.saveInventoryState(character);
-            }
-        }
-    });
-});
-/* -------------------------------------------------- */
-/*  Colorize Item Names by Rarity                      */
-/* -------------------------------------------------- */
-function rarityKeyFromValue(rarity) {
-    if (!rarity || typeof rarity !== "string")
-        return null;
-    const normalized = rarity.toLowerCase().replace(/\s+/g, "");
-    if (normalized === "veryrare")
-        return "veryRare";
-    if (RARITY_KEYS.includes(normalized))
-        return normalized;
-    // Support PascalCase/camelCase values (rare)
-    if (RARITY_KEYS.includes(rarity))
-        return rarity;
-    return null;
-}
-function colorizeItems(el, actor) {
-    if (!el || !actor)
-        return;
-    if (!isColorizeEnabled())
-        return;
-    const colors = _getRarityColorsCached();
-    const itemEls = el.querySelectorAll("[data-item-id]");
-    for (const itemEl of itemEls) {
-        const itemId = itemEl.dataset.itemId;
-        if (!itemId)
-            continue;
-        const item = actor.items.get(itemId);
-        if (!item)
-            continue;
-        const rarity = item.system?.rarity;
-        const key = rarityKeyFromValue(rarity);
-        if (!key)
-            continue;
-        const color = _themeColor(colors[key], key);
-        if (!color)
-            continue;
-        const nameEl = itemEl.querySelector(".name-stacked .title")
-            || itemEl.querySelector(".item-name .name")
-            || itemEl.querySelector(".item-name h4, .item-name h3")
-            || itemEl.querySelector(".item-name");
-        if (nameEl) {
-            if (nameEl.dataset.sstColor === color)
-                continue;
-            nameEl.style.color = color;
-            nameEl.dataset.sstColor = color;
-        }
+    for (const key of ALL_RARITY_KEYS) {
+        game.settings.register(MODULE_ID, `${SETTING_NS}.color.${key}`, {
+            scope: "client",
+            config: false,
+            type: String,
+            default: DEFAULT_RARITY_PALETTE[key]
+        });
     }
+    game.settings.registerMenu(MODULE_ID, `${SETTING_NS}.menu`, {
+        name: LS("MenuName"),
+        label: LS("MenuLabel"),
+        hint: LS("MenuHint"),
+        icon: "fas fa-box-open",
+        type: InventoryNotificationsConfig,
+        restricted: false
+    });
 }
-function colorizeItemSheet(el, item) {
-    if (!el || !item)
+function handleRenderedSheet(app, el) {
+    if (!isSupportedSystem())
         return;
-    if (!isColorizeEnabled())
+    const root = el instanceof HTMLElement ? el : el?.[0];
+    if (!root)
         return;
-    const rarity = item.system?.rarity;
-    const key = rarityKeyFromValue(rarity);
-    if (!key)
-        return;
-    const color = _themeColor(_getRarityColorsCached()[key], key);
-    if (!color)
-        return;
-    const nameInput = el.querySelector(".document-name");
-    if (nameInput) {
-        if (nameInput.dataset.sstColor === color)
-            return;
-        nameInput.style.color = color;
-        nameInput.dataset.sstColor = color;
-    }
-}
-function _themeColor(color, rarityKey) {
-    if (rarityKey === "common" && color === DEFAULT_RARITY_COLORS.common) {
-        return "var(--color-text-primary)";
-    }
-    return color;
-}
-// AppV2 in Foundry v12+ — colorize actor inventory lists and item sheets
-Hooks.on("renderApplicationV2", (app, el) => {
-    if (game.system.id !== 'dnd5e')
-        return;
-    if (el instanceof jQuery)
-        el = el[0];
-    const doc = app.document ?? app.actor ?? app.object;
+    const doc = app?.document ?? app?.actor ?? app?.item ?? app?.object;
     if (doc?.documentName === "Actor")
-        colorizeItems(el, doc);
-    if (doc?.documentName === "Item")
-        colorizeItemSheet(el, doc);
-});
-/* ──────────────────────────────────────────────── */
-/*  Tooltip colorization                             */
-/*  The UUID comes from .loading[data-uuid] inside   */
-/*  #tooltip, placed there by _applyItemTooltips.    */
-/*  A MutationObserver captures the UUID insertion   */
-/*  and then colors .name-stacked .title once the    */
-/*  tooltip content finishes loading.                */
-/* ──────────────────────────────────────────────── */
-let _tipUuid = null;
-let _tooltipObserver = null;
-function _disconnectTooltipObserver() {
-    if (_tooltipObserver) {
-        _tooltipObserver.disconnect();
-        _tooltipObserver = null;
-    }
+        highlightActorSheet(root, doc);
+    else if (doc?.documentName === "Item")
+        highlightItemSheet(root, doc);
 }
-function _applyTooltipColor(tooltip) {
-    const names = tooltip.querySelectorAll(".name-stacked .title, .effects-element .conditions-list .condition .name-stacked .title");
-    if (!names.length || !isColorizeTooltipEnabled() || !_tipUuid)
+Hooks.once("init", () => {
+    if (!isSupportedSystem())
         return;
-    fromUuid(_tipUuid).then(doc => {
-        if (!doc?.system?.rarity)
-            return;
-        const key = rarityKeyFromValue(doc.system.rarity);
-        if (!key)
-            return;
-        const color = _themeColor(_getRarityColorsCached()[key], key);
-        if (!color)
-            return;
-        for (const el of names)
-            el.style.color = color;
-    });
-    _tipUuid = null;
-}
+    registerInventorySettings();
+});
 Hooks.once("ready", () => {
-    if (game.system.id !== 'dnd5e')
+    if (!isSupportedSystem())
         return;
-    const tip = document.getElementById("tooltip");
-    if (tip) {
-        _disconnectTooltipObserver();
-        _tooltipObserver = new MutationObserver(() => {
-            const loading = tip.querySelector(".loading[data-uuid]");
-            if (loading) {
-                _tipUuid = loading.dataset.uuid;
-                return;
-            }
-            if (_tipUuid && tip.querySelector(".name-stacked .title"))
-                _applyTooltipColor(tip);
-        });
-        _tooltipObserver.observe(tip, { childList: true, subtree: true });
-    }
+    _feed.init();
+    _tooltipObserver.attach();
+    Hooks.on("updateSetting", (setting) => {
+        if (setting?.key?.startsWith(`${MODULE_ID}.${SETTING_NS}.color.`)) {
+            invalidatePalette();
+        }
+        if (setting?.key === `${MODULE_ID}.${SETTING_NS}.backgroundGradientEnabled`) {
+            syncIconBackdropStyle();
+        }
+    });
+    Hooks.on("createItem", (item) => _feed.onCreateItem(item));
+    Hooks.on("deleteItem", (item) => _feed.onDeleteItem(item));
+    Hooks.on("updateItem", (item, changes) => _feed.onUpdateItem(item, changes));
+    Hooks.on("updateUser", (user, changes) => {
+        if (user?.id === game.user?.id && changes?.character !== undefined) {
+            const actor = _feed._assignedActor();
+            if (actor)
+                _feed.captureActor(actor);
+        }
+    });
 });
+// Support both ApplicationV2 (dnd5e / modern pf2e) and ApplicationV1 sheets (pf2e)
+Hooks.on("renderApplicationV2", handleRenderedSheet);
+Hooks.on("renderActorSheet", handleRenderedSheet);
+Hooks.on("renderItemSheet", handleRenderedSheet);
 export {};

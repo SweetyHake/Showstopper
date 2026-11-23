@@ -7,6 +7,7 @@
  */
 import { MODULE_ID } from '../config.mjs';
 import { registerAPI } from '../core/runtime.mjs';
+import { registerUndoInterceptor } from './undo.mjs';
 import { STAIN } from './stains.mjs';
 import { surfaceAt, elevationMatches, currentLevelId, levelBaseElevation, isLevelVisible, isStainVisibleOnLevel, stainMatchesLevel } from './elevation.mjs';
 import { TAU, clamp, settingGet, shadeHex8, wallProfile, WALL_RADIUS_K, SNOW_WEATHER_RE, BLIZZARD_WEATHER_RE, sceneWeatherInfo } from './util.mjs';
@@ -117,5 +118,6 @@ registerAPI('bloodSdk', {
     setSnowAdapter,
     getSnowAdapter,
     hasSnowAdapter,
-    onSnowAdapter
+    onSnowAdapter,
+    registerUndoInterceptor
 });

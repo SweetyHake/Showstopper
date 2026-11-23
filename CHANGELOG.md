@@ -1,5 +1,17 @@
 # Changelog
 
+## 14.5.0
+
+- Add Soft Fog of War visibility filter with live preview and merged Fog & Lighting settings dialog
+- Add Enhanced Animated Door Lighting that updates vision and lighting smoothly while doors animate and keeps open door leaves blocking light, sight, and movement
+- Add gradual rain washout for ground blood stains and token bloodied overlays respecting roofs, overhead tiles, and shelter regions
+- Add Wild Canvas water integration for washing blood off tokens and triggering jump splash effects
+- Add 15 new procedural 60fps VP9-alpha combat VFX assets (firearms, parry, whirlwind, blood sprays, dust, beam)
+- Add PF2e and SF2e support to Inventory+ notifications and rarity highlights (including unidentified item protection and `unique` rarity)
+- Rewrite Smooth Camera on a unified controller supporting simultaneous pan and cursor-anchored zoom
+- Bundle runtime scripts and styles into minified `dist/showstopper.{mjs,css}`
+- Fix Foundry v14 lazy `ActorDelta` recursion and optimize elevation perspective and supporting-surface checks
+
 ## 14.4.3
 
 - Add Automated Animations sync setting (`aaSync`) to align melee lunges, ranged shots, and target reactions with AA workflows

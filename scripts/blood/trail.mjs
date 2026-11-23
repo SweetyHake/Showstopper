@@ -10,13 +10,15 @@ import { STAIN } from './stains.mjs';
 import { Rng, mintSeed } from './rng.mjs';
 import { surfaceAt, elevationMatches, currentLevelId, levelBaseElevation, stainMatchesLevel } from './elevation.mjs';
 import { settingGet, elevOf, hexOf, shadeHex8, worldTime, tsizeOf } from './util.mjs';
-import { bloodEnabled, bloodDisabled, isBleeding, isDeadDoc, isCrawlingOrDragged, woundDepth } from './vitals.mjs';
+import { bloodEnabled, bloodDisabled, isBleeding, isDeadDoc, isCrawlingOrDragged, woundDepth, hasBleedStatus, statusBleedOn } from './vitals.mjs';
 import { bloodZoneModeAt } from './zones.mjs';
 import { mixHex } from './colors.mjs';
 import { spawnStepPuff } from './particles.mjs';
 import { trampleSnowStains, absorbBloodIntoSnow, snowLevelAt, snowLevelFromNear, SNOW_LEVEL, SNOW_COLOR, SNOW_SHADOW_COLOR } from './snow-bridge.mjs';
 import { resolveTokenFootprintStyle, footprintSubtypeOfStyle } from './token-color.mjs';
 import { computeJumpDurationMs, computeWalkDurationMs, getTokenMovementSetting, JUMP_LAUNCH_T, JUMP_LAND_T } from '../animations/token-movement.mjs';
+import { addTokenBlood } from './bloodied.mjs';
+import { isWildCanvasActive, isWildCanvasWaterAt, isElevationAtWaterLevel } from '../integrations/wild-canvas.mjs';
 const TRAIL_COOLDOWN_MS = 350;
 const DEFAULT_MOVE_SPACES_PER_SEC = 6; // standard Foundry token movement animation speed (grid spaces/s)
 const _nearScratch = []; // reusable queryCircle candidate buffer in step loops (0 allocations per step)
@@ -380,6 +382,10 @@ export class TrailEngine {
         this._soles.delete(tokenId);
         this._lastTrail.delete(tokenId);
         this._trailOps.delete(tokenId);
+    }
+    /** Wash blood/snow off a token's soles (e.g. stepping into Wild Canvas water or manual wash). */
+    clearSoles(tokenId) {
+        this._soles.delete(tokenId);
     }
     /**
      * Record stains spawned by a SINGLE token move for native CTRL+Z undo.
@@ -926,6 +932,12 @@ export class TrailEngine {
             if (tElev > surface + 0.51)
                 continue;
             const activeLvl = surf.lvl ?? tLevel;
+            // Walking into Wild Canvas water washes blood off the soles and leaves no footprints on water
+            if (isWildCanvasActive() && isElevationAtWaterLevel(tElev, canvas.scene, activeLvl) && isWildCanvasWaterAt(canvas.scene, sx, sy, activeLvl)) {
+                this._soles.delete(doc.id);
+                soles = null;
+                continue;
+            }
             // single pass over `near` yields both the best stain (snow allowed/disallowed) and
             // `sawSnow` — gating snowLevelFromNear without a second queryCircle!
             const picked = _pickGround(near, tsize, surface, sx, sy, pickR, activeLvl, Boolean(soleWear));
@@ -1269,6 +1281,9 @@ export class TrailEngine {
             // edge or elevation change must not carry the departure point's `e`/`tid`
             const surf = surfaceAt(x, y, tElev, tLevel);
             const activeLvl = surf.lvl ?? tLevel;
+            if (isWildCanvasActive() && isElevationAtWaterLevel(tElev, canvas.scene, activeLvl) && isWildCanvasWaterAt(canvas.scene, x, y, activeLvl)) {
+                continue;
+            }
             const absorbed = absorbBloodIntoSnow(store, x, y, tsize * 0.5, surf.e, hex, tintedSnow, activeLvl);
             const sizeK = absorbed ? absorbed.sizeK : 1;
             const alphaK = absorbed ? absorbed.alphaK : 1;
@@ -1296,6 +1311,9 @@ export class TrailEngine {
         else if (stains.length) {
             store.add(stains);
             this._pushTrailOp(doc.id, x0, y0, stains);
+        }
+        if (stains.length && statusBleedOn() && hasBleedStatus(token) && settingGet('bloodBloodied', true)) {
+            addTokenBlood(token, 0.05);
         }
     }
 }

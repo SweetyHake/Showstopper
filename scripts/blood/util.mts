@@ -121,6 +121,7 @@ export function wallRayHit(x0, y0, ang, maxD, levelOrId: any = null) {
 export const SNOW_WEATHER_RE = /snow|blizzard|flurr|sleet|winter|ice.?storm|permafrost|снег|метель|вьюг|буран|пург|мороз/i;
 export const BLIZZARD_WEATHER_RE = /blizzard|heavy.?snow|winter.?storm|whiteout|ice.?storm|permafrost|метель|вьюг|буран|пург/i;
 export const RAIN_WEATHER_RE = /rain|storm|thunder|downpour|shower|drizzle|monsoon|typhoon|hurricane|дожд|ливень|гроз/i;
+export const STORM_WEATHER_RE = /storm|thunder|downpour|monsoon|typhoon|hurricane|heavy.?rain|cloudburst|ливень|гроз|шторм/i;
 export const WARM_WEATHER_RE = /heat.?wave|sunshower|thaw|scorch|оттепел|жар|зной/i;
 
 function _matchCalendariaWeatherObj(cw) {
@@ -149,13 +150,18 @@ function _matchCalendariaWeatherObj(cw) {
     || RAIN_WEATHER_RE.test(cId) || RAIN_WEATHER_RE.test(fxPreset)
     || RAIN_WEATHER_RE.test(hudEffect) || RAIN_WEATHER_RE.test(label)
   );
+  const storm = rain && (
+    STORM_WEATHER_RE.test(cId) || STORM_WEATHER_RE.test(fxPreset)
+    || STORM_WEATHER_RE.test(hudEffect) || STORM_WEATHER_RE.test(label)
+    || precipInt >= 0.7 || windSpeed >= 4
+  );
   const warm = !snow && (
     rain
     || WARM_WEATHER_RE.test(cId) || WARM_WEATHER_RE.test(fxPreset)
     || WARM_WEATHER_RE.test(hudEffect) || WARM_WEATHER_RE.test(label)
     || (Number.isFinite(temp) && temp >= 6)
   );
-  return { id: cId || fxPreset || hudEffect || label || null, snow, blizzard, rain, warm };
+  return { id: cId || fxPreset || hudEffect || label || null, snow, blizzard, rain, storm, warm };
 }
 
 /**
@@ -179,20 +185,26 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
   let snow = SNOW_WEATHER_RE.test(sceneTag);
   let blizzard = BLIZZARD_WEATHER_RE.test(sceneTag);
   let rain = !snow && RAIN_WEATHER_RE.test(sceneTag);
+  let storm = rain && STORM_WEATHER_RE.test(sceneTag);
+  let globalRain = rain;
   let warm = !snow && (rain || WARM_WEATHER_RE.test(sceneTag));
   let id = rawScene || null;
   let source = rawScene ? 'scene' : null;
 
-  const inspectFxTag = (tag, fallbackId) => {
+  const inspectFxTag = (tag, fallbackId, isRegional = false) => {
     if (!tag) return;
     if (SNOW_WEATHER_RE.test(tag)) {
       snow = true;
       rain = false;
+      storm = false;
+      globalRain = false;
       warm = false;
       if (BLIZZARD_WEATHER_RE.test(tag)) blizzard = true;
       if (!id || source !== 'scene') { id = fallbackId || id || 'snow'; source = 'fxmaster'; }
     } else if (!snow && RAIN_WEATHER_RE.test(tag)) {
       rain = true;
+      if (!isRegional) globalRain = true;
+      if (STORM_WEATHER_RE.test(tag)) storm = true;
       warm = true;
       if (!id) { id = fallbackId || 'rain'; source = 'fxmaster'; }
     }
@@ -207,7 +219,7 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
       for (const [k, eff] of Object.entries(fxObj) as any[]) {
         if (eff && typeof eff === 'object' && eff.enabled === false) continue;
         const tag = `${k} ${eff?.type ?? ''} ${eff?.name ?? ''} ${eff?.label ?? ''}`;
-        inspectFxTag(tag, eff?.type || k);
+        inspectFxTag(tag, eff?.type || k, false);
       }
     }
     // FXMaster regions (fxmaster.particleEffectsRegion)
@@ -215,14 +227,15 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
       for (const b of reg?.behaviors ?? []) {
         if (!b || b.disabled || b.type !== 'fxmaster.particleEffectsRegion') continue;
         const sys = b.system ?? {};
-        if (sys.snowstorm_enabled) inspectFxTag('snowstorm blizzard', 'snowstorm');
-        else if (sys.snow_enabled) inspectFxTag('snow', 'snow');
-        else if (sys.rainstorm_enabled || sys.rain_enabled) inspectFxTag('rain', 'rain');
+        if (sys.snowstorm_enabled) inspectFxTag('snowstorm blizzard', 'snowstorm', true);
+        else if (sys.snow_enabled) inspectFxTag('snow', 'snow', true);
+        else if (sys.rainstorm_enabled) inspectFxTag('rainstorm', 'rainstorm', true);
+        else if (sys.rain_enabled) inspectFxTag('rain', 'rain', true);
         const bFx = b.flags?.fxmaster?.particleEffects;
         if (bFx && typeof bFx === 'object') {
           for (const [k, eff] of Object.entries(bFx) as any[]) {
             if (eff && typeof eff === 'object' && eff.enabled === false) continue;
-            inspectFxTag(`${k} ${eff?.type ?? ''}`, eff?.type || k);
+            inspectFxTag(`${k} ${eff?.type ?? ''}`, eff?.type || k, true);
           }
         }
       }
@@ -234,7 +247,7 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
       if (Array.isArray(activePresets)) {
         for (const p of activePresets) {
           const pTag = typeof p === 'string' ? p : `${p?.id ?? ''} ${p?.name ?? ''} ${p?.type ?? ''}`;
-          inspectFxTag(pTag, typeof p === 'string' ? p : (p?.id || p?.name));
+          inspectFxTag(pTag, typeof p === 'string' ? p : (p?.id || p?.name), false);
         }
       }
     }
@@ -251,19 +264,19 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
       };
       iterMapOrObj(pe?.particleEffects, (k, v) => {
         if (v?.enabled === false || v?.active === false) return;
-        inspectFxTag(`${k} ${v?.type ?? ''} ${v?.effectType ?? ''} ${v?.constructor?.name ?? ''}`, v?.type || String(k));
+        inspectFxTag(`${k} ${v?.type ?? ''} ${v?.effectType ?? ''} ${v?.constructor?.name ?? ''}`, v?.type || String(k), false);
       });
       iterMapOrObj(pe?.regionEffects, (k, v) => {
         if (v?.enabled === false || v?.active === false) return;
-        inspectFxTag(`${k} ${v?.type ?? ''} ${v?.effectType ?? ''} ${v?.constructor?.name ?? ''}`, v?.type || String(k));
+        inspectFxTag(`${k} ${v?.type ?? ''} ${v?.effectType ?? ''} ${v?.constructor?.name ?? ''}`, v?.type || String(k), true);
       });
       iterMapOrObj(pe?.stackEntries, (k, v) => {
         if (v?.enabled === false || v?.active === false) return;
-        inspectFxTag(`${k} ${v?.effectType ?? ''} ${v?.effectId ?? ''} ${v?.uid ?? ''} ${v?.label ?? ''}`, v?.effectType || String(k));
+        inspectFxTag(`${k} ${v?.effectType ?? ''} ${v?.effectId ?? ''} ${v?.uid ?? ''} ${v?.label ?? ''}`, v?.effectType || String(k), false);
       });
       iterMapOrObj(pe?._particleBackgroundTrailStores, (k, v) => {
         if (!v?.enabled) return;
-        inspectFxTag(`${k} ${v?.type ?? ''}`, v?.type || String(k));
+        inspectFxTag(`${k} ${v?.type ?? ''}`, v?.type || String(k), false);
       });
     }
   } catch { /* noop */ }
@@ -307,9 +320,13 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
         if (!m) continue;
         if (m.snow) snow = true;
         if (m.blizzard) { snow = true; blizzard = true; }
-        if (m.rain && !snow) rain = true;
+        if (m.rain && !snow) {
+          rain = true;
+          globalRain = true;
+          if (m.storm) storm = true;
+        }
         if (m.warm && !snow) warm = true;
-        if (snow) { rain = false; warm = false; }
+        if (snow) { rain = false; storm = false; globalRain = false; warm = false; }
         if (!id && m.id) {
           id = m.id;
           source = 'calendaria';
@@ -320,6 +337,6 @@ export function sceneWeatherInfo(scene = globalThis.canvas?.scene) {
     }
   } catch { /* third-party weather module errors must not break the scene */ }
 
-  return { id, snow, blizzard, rain, warm, source };
+  return { id, snow, blizzard, rain, storm, regionalRain: rain && !globalRain, warm, source };
 }
 

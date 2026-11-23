@@ -19,6 +19,7 @@ import {
   flushUnclaimedAATicketsForToken,
   getAnimSettings,
   isDnd5e,
+  isFirearmItem,
   resolveToken,
   determineMissState,
   midiTriggerActive,
@@ -45,31 +46,45 @@ Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
   const classification = workflow.activity?.attack?.type?.classification ?? null;
   const delivery = classifyItemAttack(item, attackType, classification);
 
-  const targetRef = [...(workflow.targets ?? [])][0] ?? null;
-  const target = resolveToken(targetRef);
+  const targetTokens = workflow.targets?.tokens
+    ? [...workflow.targets.tokens]
+    : [...(workflow.targets ?? [])].map((ref) => resolveToken(ref)).filter(Boolean);
+  const target = targetTokens[0] ?? null;
   if (!delivery || !target || attacker.id === target.id) {
     flushUnclaimedAATicketsForToken(attacker.id);
     return;
   }
 
-  const total = Number(workflow.attackTotal ?? 0);
-  const AC = target.actor?.system?.attributes?.ac?.value;
-  const isHit = workflow.hitTargets?.size
-    ? (workflow.hitTargets.has(targetRef) || workflow.hitTargetsEC?.has?.(targetRef) === true)
-    : (AC != null && total >= AC);
-  let attackState;
-  if (isHit) {
-    attackState = workflow.isCritical === true ? "crit" : "hit";
-  } else if (AC != null) {
-    attackState = determineMissState(total, AC, target);
-  } else {
-    attackState = "miss";
-  }
+  const computeStateFor = (tok) => {
+    const total = Number(workflow.attackTotal ?? 0);
+    const AC = tok?.actor?.system?.attributes?.ac?.value;
+    const hitCount = workflow.hitTargets?.count ?? workflow.hitTargets?.size ?? 0;
+    const isHit = hitCount > 0
+      ? (workflow.hitTargets.has(tok) || workflow.hitTargetsEC?.has?.(tok) === true)
+      : (AC != null && total >= AC);
+    if (isHit) {
+      return workflow.isCritical === true ? "crit" : "hit";
+    }
+    if (workflow.isFumble === true && (delivery === "mwak" || isFirearmItem(item, delivery))) {
+      return "fumble";
+    }
+    if (AC != null) {
+      return determineMissState(total, AC, tok, delivery);
+    }
+    return "miss";
+  };
+
+  const attackState = computeStateFor(target);
+  const extraTargets = targetTokens
+    .slice(1)
+    .filter((tok) => Boolean(tok && tok.id !== attacker.id && tok.id !== target.id))
+    .map((tok) => ({ target: tok, attackState: computeStateFor(tok) }));
 
   if ((attackState === "hit" || attackState === "crit") && aaDefersAttackToDamage(workflow.activity, settings)) {
     deferAttackForDamageRoll({
       attacker,
       target,
+      extraTargets,
       attackState,
       item,
       delivery,
@@ -80,7 +95,7 @@ Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
 
   // Deliberate await: callMidiHooks awaits handlers so midi's damage phase
   // (autoRollDamage) and subsequent hooks start AFTER the cinematic, not on top of it.
-  await playAttackAnimation({ attacker, target, attackState, item, delivery });
+  await playAttackAnimation({ attacker, target, extraTargets, attackState, item, delivery });
 });
 
 for (const hookName of ["midi-qol.preCleanup", "midi-qol.RollComplete"]) {

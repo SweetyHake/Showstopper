@@ -973,12 +973,12 @@
         "cold": {
           "name": "Freeze",
           "description": "Encases the target in ice, leaving a frozen statue",
-          "caption": "SHATTERED"
+          "caption": "FROZEN"
         },
         "thunder": {
           "name": "Sonic Blast",
           "description": "Shatters the target with shockwaves",
-          "caption": "FLATTENED"
+          "caption": "SHATTERED"
         },
         "force": {
           "name": "Disintegration",
@@ -1009,6 +1009,46 @@
           "name": "Black Hole",
           "description": "Abyssal rift beneath the target pulls it into the void",
           "caption": "INTO THE VOID"
+        },
+        "starward": {
+          "name": "Starward Blade",
+          "description": "Blinding blade flurry with steel afterimages dices the target into tiny cubes",
+          "caption": "STARWARD BLADE"
+        },
+        "executioner": {
+          "name": "Executioner's Cleave",
+          "description": "Crushing two-handed overhead slam fractures the earth and blasts the bisected target apart",
+          "caption": "SUNDERED"
+        },
+        "flurry": {
+          "name": "Twin Rend",
+          "description": "Flanking cross-slash flurry finishes with a twin X-cleave that tears the target into four quadrants",
+          "caption": "TORN APART"
+        },
+        "volley": {
+          "name": "Heartseeker Volley",
+          "description": "Pinning volley of arrows or bolts followed by a focused hyper-velocity shot clean through the heart",
+          "caption": "SKEWERED"
+        },
+        "deadeye": {
+          "name": "Deadeye Fan",
+          "description": "Five rapid fanned revolver shots across locked marks followed by a smoking coup-de-grâce round",
+          "caption": "DEADEYE"
+        },
+        "buckshot": {
+          "name": "Point-Blank Buckshot",
+          "description": "Thunderous cone of muzzle fire and glowing buckshot blows the target backward in a shockwave",
+          "caption": "OBLITERATED"
+        },
+        "sniper": {
+          "name": "High-Caliber Killshot",
+          "description": "Converging optical scope lock and a single supersonic round punching clean through the target",
+          "caption": "ELIMINATED"
+        },
+        "fall": {
+          "name": "Terminal Velocity",
+          "description": "Plummets from dizzying height and pancakes into the ground, carving a crater in a burst of debris and blood",
+          "caption": "SPLATTERED"
         },
         "shaders": {
           "label": "Subject Shader",
@@ -1122,7 +1162,8 @@
         "rare": "Rare",
         "veryRare": "Very Rare",
         "legendary": "Legendary",
-        "artifact": "Artifact"
+        "artifact": "Artifact",
+        "unique": "Unique"
       },
       "action": {
         "gained": "Gained",
@@ -1281,6 +1322,7 @@
     "SmoothCamera": {
       "Title": "Smooth Camera",
       "Label": "Configure",
+      "MenuHint": "Configure smooth camera panning and zooming on the canvas",
       "SectionGeneral": "General",
       "SectionSpeed": "Camera Speed",
       "Enable": "Smooth Camera",
@@ -1293,7 +1335,7 @@
       }
     },
     "blood": {
-      "splatterConflict": "Showstopper disabled overlapping Splatter features",
+      "splatterConflict": "Splatter is active alongside Showstopper. Disable Splatter or Showstopper's blood system to avoid duplicate effects",
       "settings": {
         "enabled": "Blood System",
         "enabledHint": "Damage splashes, death pools, footprints, and snow accumulation",
@@ -1330,8 +1372,8 @@
         "snowRateFast": "Fast",
         "snowThaw": "Snow Thaw",
         "snowThawHint": "Snow gradually melts after snowfall stops, faster during rain",
-        "useBloodsheet": "Color by Creature Type",
-        "useBloodsheetHint": "Pick blood color automatically for undead, constructs, oozes, and more",
+        "creatureColors": "Color by Creature Type",
+        "creatureColorsHint": "Pick blood color automatically for undead, constructs, oozes, and more",
         "hpPath": "Current HP Path",
         "hpPathHint": "Actor system data path for current HP",
         "hpMaxPath": "Max HP Path",
@@ -1373,7 +1415,7 @@
         "dryHours": "Drying Time",
         "dryHoursHint": "In-game hours until a stain dries completely",
         "rainWash": "Rain Wash",
-        "rainWashHint": "Rain and storms gradually wash away exposed blood",
+        "rainWashHint": "Rain and storms gradually wash exposed blood off surfaces and tokens",
         "tone": "Gore Preset",
         "toneHint": "Grimdark increases blood, Mild keeps splashes restrained",
         "toneDefault": "Default",
@@ -1388,7 +1430,7 @@
         "wallDrips": "Wall Drips",
         "wallDripsHint": "Heavy hits near walls leave vertical blood drips",
         "bloodied": "Bloodied Overlay",
-        "bloodiedHint": "Draw blood stains on tokens below the bleeding threshold",
+        "bloodiedHint": "Accumulate persistent blood stains on tokens from damage and bleeding until washed off by rain, water, or manually",
         "corpseImprints": "Corpse Imprints",
         "corpseImprintsHint": "Leave a dark stained silhouette under slain NPCs",
         "sectionSimulation": "Weather & Time",
@@ -1397,6 +1439,7 @@
       "tools": {
         "brush": "Trail Brush",
         "splat": "Splat Selected Tokens",
+        "wash": "Wash Blood off Selected Tokens",
         "splatWarn": "Select at least one token first"
       },
       "hud": {
@@ -1569,6 +1612,14 @@
         "label": "Ignore GM Camera",
         "hint": "Skip automatic camera movement for the GM"
       },
+      "propDestruction": {
+        "label": "Break props on misses",
+        "hint": "Missed shots shatter nearby tiles along the line of fire, and melee targets can intercept blows with nearby props"
+      },
+      "propDestructionChance": {
+        "label": "Break chance",
+        "hint": "Probability of breaking or intercepting a nearby tile when an attack misses"
+      },
       "integrations": {
         "legend": "Integrations"
       },
@@ -1583,6 +1634,19 @@
       "autoFinisher": {
         "label": "Auto-Finishers",
         "hint": "Play a damage-typed finisher when an NPC drops to 0 HP. Requires midi-qol"
+      },
+      "autoFinisherMode": {
+        "label": "Finishers on 0 HP",
+        "hint": "Behavior when an NPC drops to 0 HP (works with midi-qol and core D&D 5e)",
+        "options": {
+          "off": "Disabled",
+          "prompt": "Offer to player",
+          "auto": "Automatic (by damage type)"
+        }
+      },
+      "autoFinisherPromptGM": {
+        "label": "Offer to GM as well",
+        "hint": "Show the finisher prompt to the GM when an NPC kills a target or no active player owns the attacker"
       }
     },
     "tokenMovement": {
@@ -1606,8 +1670,6 @@
       "BlurHint": "Blur background and objects outside the current elevation",
       "CameraZoomLabel": "Camera Zoom-Out",
       "CameraZoomHint": "Smoothly zoom out when selecting an elevated token",
-      "TilesLabel": "Overhead Tile Parallax (Beta)",
-      "TilesHint": "Experimental: shift elevated overhead tiles (roofs, canopies, cranes) with 3D parallax as the camera moves",
       "Save": "Save"
     },
     "damageNumbers": {
@@ -1650,6 +1712,46 @@
       "missingUuids": "Specify both actor UUIDs",
       "actorsNotFound": "Actors not found for the given UUIDs",
       "wrongToken": "This effect belongs to another token"
+    },
+    "finisherPrompt": {
+      "title": "Target Down!",
+      "subtitle": "Choose a finisher: {name}",
+      "recommended": "Matched",
+      "weaponMatched": "Weapon Fit",
+      "random": "Random",
+      "skip": "Skip",
+      "skipAll": "Skip All",
+      "pauseHint": "Hover to pause the timer"
+    },
+    "tileSlicer": {
+      "toolTitle": "Slice Tiles",
+      "gmOnly": "Only the GM can slice tiles",
+      "hintDrag": "Drag LMB across a tile to slice it in two (Shift — snap 15°, RMB / Esc — exit)"
+    },
+    "SoftFog": {
+      "Title": "Fog & Lighting",
+      "MenuName": "Fog & Lighting",
+      "MenuLabel": "Configure",
+      "MenuHint": "Configure soft fog of war and animated door lighting",
+      "SectionFog": "Soft Fog of War",
+      "SectionGeneral": "General",
+      "SectionAppearance": "Edge Feathering",
+      "Enabled": {
+        "Name": "Enable Soft Fog",
+        "Hint": "Smoothly blends the edge of unexplored darkness inward into revealed areas without exposing anything behind walls"
+      },
+      "Radius": {
+        "Name": "Feather Width (% of Grid)",
+        "Hint": "Width of the soft transition relative to the scene grid size"
+      },
+      "Save": "Save"
+    },
+    "DoorLighting": {
+      "SectionTitle": "Door Lighting",
+      "Enabled": {
+        "Name": "Enhanced Animated Door Lighting",
+        "Hint": "Smoothly updates lighting and vision as animated doors open or close, and keeps open door leaves blocking light, sight, and movement in their open position"
+      }
     }
   }
 }

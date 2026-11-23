@@ -1,25 +1,27 @@
 {
   "name": "showstopper",
-  "version": "14.4.3",
+  "version": "14.5.0",
   "private": true,
   "license": "UNLICENSED",
   "description": "Showstopper — cinematic presentations, finishers, dynamic blood, portraits, and combat effects for Foundry VTT v14.",
   "type": "module",
   "scripts": {
-    "build": "tsc",
-    "watch": "tsc --watch",
+    "build": "tsc && node tools/bundle.mjs",
+    "bundle": "node tools/bundle.mjs",
+    "watch": "node tools/bundle.mjs --watch",
     "smoke:blood": "node scripts/blood/_smoke.mjs .",
     "smoke:finishers": "node scripts/cut-ins/finishers/_smoke.mjs .",
     "smoke:stats": "node scripts/stat-tracker/_smoke.mjs",
     "stress:blood": "node scripts/blood/_stress.mjs .",
     "bench:blood": "node scripts/blood/_bench.mjs .",
     "check:jb2a": "node scripts/cut-ins/finishers/_jb2a-check.mjs .",
-    "pack": "tsc && python tools/pack-release.py",
+    "pack": "npm run build && python tools/pack-release.py",
     "test": "tsc && node scripts/blood/_smoke.mjs . && node scripts/cut-ins/finishers/_smoke.mjs . && node scripts/stat-tracker/_smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "acorn": "^8.19.0",
+    "esbuild": "^0.28.2",
     "typescript": "5.9"
   }
 }

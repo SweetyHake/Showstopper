@@ -97,7 +97,7 @@ globalThis.PIXI = {
   ParticleContainer: FakeParticleContainer,
   Sprite: FakeSprite,
   Polygon: class { constructor(pts) { this.points = pts; } contains() { return true; } },
-  // Stub surface for bloodied.mjs (Splatter TokenBlood port):
+  // Stub surface for bloodied.mjs (WoundCoatFilter overlay):
   // Filter/Program/SimplePlane mask + SRC_IN, Graphics clip, Color
   Filter: class { constructor(v, f, u) { this.uniforms = u ?? {}; this.padding = 0; } destroy() {} },
   Program: { from: () => ({}) },
@@ -174,7 +174,7 @@ const settingsStore = new Map([
   ['bloodFootprints', true],
   ['bloodRenderScale', '0.5'],
   ['bloodColor', '#a51414d8'],
-  ['bloodUseBloodsheet', true],
+  ['bloodCreatureColors', true],
   ['bloodBleedStatus', true],
   ['bloodBleedInterval', 6],
   ['bloodStationary', true],
@@ -3122,7 +3122,9 @@ if (hasPlus) {
       JA.clearJumpStateForToken(fakeTok);
       check(
         fVertFly.offsetX === 0 && fVertFly.scaleX === fVertFly.scaleY &&
-        Math.abs(fWasdCruiseMid.paceOffsetX) < 1e-4 && fWasdCruiseMid.offsetY === -24 && fWasdCruiseEnd.tiltAngle > 3 &&
+        Math.abs(fWasdCruiseMid.paceOffsetX) < 1e-4 &&
+        Math.abs(fWasdCruiseMid.offsetY - fWasdCruiseEnd.offsetY) < 1e-4 && fWasdCruiseMid.offsetY <= -24 &&
+        fWasdCruiseEnd.tiltAngle > 3 &&
         kbDur >= 280 && kbDur <= 360 &&
         speedAfterHeldStep === 1 && tiltAfterHeldStep > 3 &&
         tiltDuringDecel < tiltAtRelease && tiltDuringDecel > 0 && paceDuringDecel > 0 &&
@@ -3201,8 +3203,9 @@ if (hasPlus) {
       const vMidWalk2 = ((w2B.flightProgress - w2A.flightProgress) * 200) / (0.02 * w2Dur);
       const vAvgWalk = 100 / wDur1;
       // Check first WASD step responsiveness (`startSpeed = 0, endSpeed = 1`):
-      // by `u = 0.05` the token is already moving noticeably (`flightProgress > 0.02`) rather than stalling in a zero derivative
+      // smooth C² ramp starts moving immediately (`u = 0.05`) and reaches active stride by `u = 0.15`
       const wasdFirstStepEarly = JA.computeWalkFrame(0.05, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSpeed: 0, endSpeed: 1 });
+      const wasdFirstStepRamp = JA.computeWalkFrame(0.15, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSpeed: 0, endSpeed: 1 });
       globalThis.game.keyboard.moveKeys = new Set(['right', 'up']);
       const dirVec = JA.getActiveMoveDirectionVector();
       globalThis.game.keyboard.moveKeys.clear();
@@ -3214,7 +3217,7 @@ if (hasPlus) {
         fDur6 === fDur1 * 6 && fDur12 === fDur1 * 12 &&
         Math.abs(vMidWalk10 - vAvgWalk) / vAvgWalk < 0.04 &&
         Math.abs(vMidWalk2 - vMidWalk10) / vAvgWalk < 0.08 &&
-        wasdFirstStepEarly.flightProgress > 0.02 &&
+        wasdFirstStepEarly.flightProgress > 0.003 && wasdFirstStepRamp.flightProgress > 0.05 &&
         dirVec.dx === 1 && dirVec.dy === -1,
         `token-speed-sheet: скорость стабильна на любой дистанции (1кл=${wDur1}мс, 6кл=${wDur6}мс, 12кл=${wDur12}мс, vMid10=${vMidWalk10.toFixed(3)}px/мс ≈ vAvg=${vAvgWalk.toFixed(3)}px/мс), перетаскивание === WASD и масштабируется от листа (60ft=${durFast}мс < 30ft=${durNorm}мс < 15ft=${durSlow}мс)`
       );
@@ -4500,6 +4503,152 @@ if (hasPlus) {
         JA.clearAllJumpAnimations();
         JA.refreshTokenMovementSettings();
       }
+
+      // 5i. Auto-positioning camera when selecting an airborne token (`computeMaxVisibleAirborneScale` / `computeAirborneCameraTarget` / `ensureAirborneTokenVisible`)
+      {
+      const prevStageScale = { x: canvas.stage.scale.x, y: canvas.stage.scale.y };
+      const prevStagePivot = { x: canvas.stage.pivot.x, y: canvas.stage.pivot.y };
+      const prevStagePan = canvas.pan;
+      const prevScreenDims = canvas.screenDimensions;
+      const prevTicker = canvas.app?.ticker;
+      const prevPlaceables = canvas.tokens.placeables;
+      const prevControlled = canvas.tokens.controlled;
+      try {
+        canvas.screenDimensions = [1280, 720];
+        canvas.pan = ({ x, y, scale }) => {
+          if (Number.isFinite(x)) canvas.stage.pivot.x = x;
+          if (Number.isFinite(y)) canvas.stage.pivot.y = y;
+          if (Number.isFinite(scale)) {
+            canvas.stage.scale.x = scale;
+            canvas.stage.scale.y = scale;
+          }
+        };
+        const tickFns = [];
+        if (!canvas.app) canvas.app = {};
+        canvas.app.ticker = {
+          add(fn) { if (!tickFns.includes(fn)) tickFns.push(fn); },
+          remove(fn) { const i = tickFns.indexOf(fn); if (i >= 0) tickFns.splice(i, 1); }
+        };
+
+        const makeTok = (id, x, y, elev, action = 'fly') => {
+          const t = new FakeTokenClass();
+          t.document.id = id;
+          t.document.x = x;
+          t.document.y = y;
+          t.document.width = 1;
+          t.document.height = 1;
+          t.document.elevation = elev;
+          t.document.movementAction = action;
+          t.document._source = { x, y, elevation: elev, movementAction: action };
+          t.position = { x, y };
+          t.w = 100;
+          t.h = 100;
+          t._ssHoverBlend = elev > 0 ? 1 : 0;
+          t.controlled = false;
+          return t;
+        };
+
+        const air60 = makeTok('air-60', 600, 400, 60, 'fly');
+        const air150 = makeTok('air-150', 600, 400, 150, 'fly');
+        const airFar = makeTok('air-far', 1800, 1100, 60, 'fly');
+        const groundFar = makeTok('ground-far', 1800, 1100, 0, 'walk');
+        canvas.tokens.placeables = [air60, air150, airFar, groundFar];
+
+        // 1) Max visible airborne scale formula keeps cameraOcclusionAlpha === 1 & near-lens bokeh === 0
+        const max15 = JA.computeMaxVisibleAirborneScale(15, 5);
+        const max60 = JA.computeMaxVisibleAirborneScale(60, 5);
+        const max150 = JA.computeMaxVisibleAirborneScale(150, 5);
+        const p60AtMax = JA.computeElevationPerspective(60, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1, cameraScale: max60 });
+        const p150AtMax = JA.computeElevationPerspective(150, 150, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1, cameraScale: max150 });
+        const maxScaleOk = max15 === 4.0 && max60 > 1.25 && max60 < 1.55 && max150 < 0.78 &&
+          p60AtMax.cameraOcclusionAlpha === 1 && p60AtMax.dofBlurPx === 0 &&
+          p150AtMax.cameraOcclusionAlpha === 1 && p150AtMax.dofBlurPx === 0;
+
+        // 2) Zoomed-in below a 60 ft token (occluded at scale 2.5): selecting it smoothly zooms out until visible without moving X/Y
+        JA.clearAllJumpAnimations();
+        canvas.stage.pivot.x = 650;
+        canvas.stage.pivot.y = 450;
+        canvas.stage.scale.x = 2.5;
+        canvas.stage.scale.y = 2.5;
+        air60.controlled = true;
+        canvas.tokens.controlled = [air60];
+        const planZoomOnly = JA.computeAirborneCameraTarget(air60);
+        JA.syncElevationPerspective();
+        const startedZoom = JA.ensureAirborneTokenVisible(air60);
+        for (let i = 0; i < 80; i++) {
+          for (const fn of [...tickFns]) fn();
+        }
+        const p60AfterZoom = JA.computeElevationPerspective(60, JA.getObserverElevation(), {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1, cameraScale: canvas.stage.scale.x
+        });
+        const zoomOutOk = Boolean(planZoomOnly?.needsZoom && !planZoomOnly?.needsPan && startedZoom) &&
+          canvas.stage.scale.x <= max60 + 0.02 &&
+          p60AfterZoom.cameraOcclusionAlpha === 1 &&
+          p60AfterZoom.dofBlurPx === 0 &&
+          Math.abs(canvas.stage.pivot.x - 650) < 1 &&
+          tickFns.length === 0;
+
+        // 3) Off-screen airborne token: camera smoothly pans so visual token is centered inside viewport
+        JA.clearAllJumpAnimations();
+        air60.controlled = false;
+        airFar.controlled = true;
+        canvas.tokens.controlled = [airFar];
+        canvas.stage.pivot.x = 200;
+        canvas.stage.pivot.y = 200;
+        canvas.stage.scale.x = 1.0;
+        canvas.stage.scale.y = 1.0;
+        const planOffscreen = JA.computeAirborneCameraTarget(airFar);
+        JA.syncElevationPerspective();
+        const startedPan = JA.ensureAirborneTokenVisible(airFar);
+        for (let i = 0; i < 80; i++) {
+          for (const fn of [...tickFns]) fn();
+        }
+        const panOffscreenOk = Boolean(planOffscreen?.needsPan && startedPan) &&
+          Math.abs(canvas.stage.pivot.x - airFar.center.x) < 15 &&
+          Math.abs(canvas.stage.pivot.y - airFar.center.y) < 90 &&
+          tickFns.length === 0;
+
+        // 4) Already-visible airborne token inside safe viewport: camera does not move
+        const planAlreadyVis = JA.computeAirborneCameraTarget(airFar);
+        const alreadyVisOk = Boolean(planAlreadyVis && !planAlreadyVis.needsAdjust && !planAlreadyVis.needsPan && !planAlreadyVis.needsZoom);
+
+        // 5) Grounded off-screen token: computeAirborneCameraTarget returns null (no interference)
+        const groundNullOk = JA.computeAirborneCameraTarget(groundFar) === null;
+
+        // 6) Very high token (150 ft) with verticalCameraZoom=false & scale=1.2 -> still zooms out to become visible
+        JA.clearAllJumpAnimations();
+        airFar.controlled = false;
+        air150.controlled = true;
+        canvas.tokens.controlled = [air150];
+        canvas.stage.pivot.x = 650;
+        canvas.stage.pivot.y = 450;
+        canvas.stage.scale.x = 1.2;
+        canvas.stage.scale.y = 1.2;
+        settingsStore.set('tokenMovement.verticalCameraZoom', false);
+        const adjusted150 = JA.ensureAirborneTokenVisible(air150, { immediate: true });
+        const p150After = JA.computeElevationPerspective(150, JA.getObserverElevation(), {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1, cameraScale: canvas.stage.scale.x
+        });
+        settingsStore.delete('tokenMovement.verticalCameraZoom');
+        const highNoAutoZoomOk = adjusted150 && canvas.stage.scale.x <= max150 + 0.02 && p150After.cameraOcclusionAlpha === 1;
+
+        check(
+          maxScaleOk && zoomOutOk && panOffscreenOk && alreadyVisOk && groundNullOk && highNoAutoZoomOk,
+          `airborne-select-camera-visible: maxScale=(60:${max60.toFixed(2)},150:${max150.toFixed(2)}), zoomOut=${zoomOutOk}(s=${canvas.stage.scale.x.toFixed(2)}), panOff=${panOffscreenOk}, alreadyVis=${alreadyVisOk}, groundNull=${groundNullOk}, highNoAutoZoom=${highNoAutoZoomOk}`
+        );
+      } finally {
+        canvas.stage.scale.x = prevStageScale.x;
+        canvas.stage.scale.y = prevStageScale.y;
+        canvas.stage.pivot.x = prevStagePivot.x;
+        canvas.stage.pivot.y = prevStagePivot.y;
+        canvas.pan = prevStagePan;
+        canvas.screenDimensions = prevScreenDims;
+        if (canvas.app) canvas.app.ticker = prevTicker;
+        canvas.tokens.placeables = prevPlaceables;
+        canvas.tokens.controlled = prevControlled;
+        JA.clearAllJumpAnimations();
+      }
+      }
     }
   }
   const asHex = (p) => `#${[p.r, p.g, p.b].map(v => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
@@ -4679,6 +4828,523 @@ if (hasPlus) {
       canvas.primary.background = prevPrimaryBg;
       scene.regions = prevRegions;
       canvas.tiles.placeables = prevTiles;
+    }
+  }
+  // --- Persistent token blood + Wild Canvas water wash & jump splash ---
+  {
+    const BL = await import(`${root}/scripts/blood/bloodied.mjs`);
+    const WC = await import(`${root}/scripts/integrations/wild-canvas.mjs`);
+    const TM = await import(`${root}/scripts/animations/token-movement.mjs`);
+    const { BloodEventHooks } = await import(`${root}/scripts/blood/events.mjs`);
+
+    const scene = canvas.scene ?? game.scenes.get('scene1');
+    const prevRegions = scene.regions;
+    const prevAudio = game.audio;
+    const prevModules = game.modules;
+    const prevCanvasTokens = canvas.tokens.placeables;
+
+    const makeFlagStore = () => {
+      const bag = {};
+      return {
+        flags: bag,
+        getFlag(scope, key) { return bag[scope]?.[key]; },
+        async setFlag(scope, key, val) { bag[scope] = { ...(bag[scope] ?? {}), [key]: val }; },
+        async unsetFlag(scope, key) { if (bag[scope]) delete bag[scope][key]; }
+      };
+    };
+
+    try {
+      const storeWc = new BloodStore(scene);
+      const hooks = new BloodEventHooks(() => storeWc);
+
+      // 1) Persistent token blood: accumulates on light damage above HP threshold & survives full heal
+      const linkedActor = {
+        id: 'act-linked-1',
+        uuid: 'Actor.act-linked-1',
+        documentName: 'Actor',
+        system: { attributes: { hp: { value: 100, max: 100 } } },
+        ...makeFlagStore(),
+        getActiveTokens() { return [linkedToken]; }
+      };
+      const linkedDoc = {
+        id: 'tok-linked-1',
+        uuid: 'Scene.s1.Token.tok-linked-1',
+        documentName: 'Token',
+        scene,
+        parent: scene,
+        actor: linkedActor,
+        actorLink: true,
+        x: 50,
+        y: 200,
+        width: 1,
+        height: 1,
+        elevation: 0,
+        hidden: false,
+        ...makeFlagStore()
+      };
+      const linkedToken = {
+        id: 'tok-linked-1',
+        w: 100,
+        h: 100,
+        center: { x: 100, y: 250 },
+        visible: true,
+        actor: linkedActor,
+        document: linkedDoc
+      };
+      linkedDoc.object = linkedToken;
+
+      const unlinkedActor = {
+        id: 'act-unlinked-1',
+        uuid: 'Actor.act-unlinked-1',
+        documentName: 'Actor',
+        system: { attributes: { hp: { value: 100, max: 100 } } },
+        ...makeFlagStore(),
+        getActiveTokens() { return [unlinkedToken]; }
+      };
+      const unlinkedDoc = {
+        id: 'tok-unlinked-1',
+        uuid: 'Scene.s1.Token.tok-unlinked-1',
+        documentName: 'Token',
+        scene,
+        parent: scene,
+        actor: unlinkedActor,
+        actorLink: false,
+        x: 50,
+        y: 200,
+        width: 1,
+        height: 1,
+        elevation: 0,
+        hidden: false,
+        ...makeFlagStore()
+      };
+      const unlinkedToken = {
+        id: 'tok-unlinked-1',
+        w: 100,
+        h: 100,
+        center: { x: 100, y: 250 },
+        visible: true,
+        actor: unlinkedActor,
+        document: unlinkedDoc
+      };
+      unlinkedDoc.object = unlinkedToken;
+      canvas.tokens.placeables = [linkedToken, unlinkedToken];
+
+      // Hit 1: 100 -> 85 HP (above 50% bloodThreshold, still adds blood on token!)
+      hooks._onPreUpdateActor(linkedActor);
+      linkedActor.system.attributes.hp.value = 85;
+      hooks._onUpdateActor(linkedActor, {});
+      const afterHit1 = BL.getTokenBlood(linkedToken);
+
+      // Hit 2: 85 -> 60 HP (accumulates more blood on the Actor carrier)
+      hooks._onPreUpdateActor(linkedActor);
+      linkedActor.system.attributes.hp.value = 60;
+      hooks._onUpdateActor(linkedActor, {});
+      const afterHit2 = BL.getTokenBlood(linkedToken);
+
+      // Full heal: 60 -> 100 HP — blood MUST persist!
+      hooks._onPreUpdateActor(linkedActor);
+      linkedActor.system.attributes.hp.value = 100;
+      hooks._onUpdateActor(linkedActor, {});
+      const afterHeal = BL.getTokenBlood(linkedToken);
+
+      // Unlinked token stores blood on TokenDocument, not on shared Actor
+      await BL.addTokenBlood(unlinkedToken, 0.4);
+      const seedAfterHit1 = linkedActor.getFlag('showstopper', 'tokenBloodSeed');
+      const unlinkedSeed = unlinkedDoc.getFlag('showstopper', 'tokenBloodSeed');
+      // Cloning an unlinked token (new ID, copied flags) preserves the exact same splatter seed
+      const clonedFlags = makeFlagStore();
+      clonedFlags.flags.showstopper = { ...(unlinkedDoc.flags.showstopper ?? {}) };
+      const clonedToken = {
+        id: 'tok-unlinked-copy',
+        document: { id: 'tok-unlinked-copy', documentName: 'Token', actorLink: false, actor: unlinkedActor, ...clonedFlags }
+      };
+      const clonedSeed = BL.getTokenBloodSeed(clonedToken);
+      // Washing clears the seed; a fresh hit afterwards mints a new seed
+      await BL.clearTokenBlood(unlinkedToken);
+      const seedAfterWash = unlinkedDoc.getFlag('showstopper', 'tokenBloodSeed');
+      await BL.addTokenBlood(unlinkedToken, 0.4);
+      const freshSeedAfterRehit = unlinkedDoc.getFlag('showstopper', 'tokenBloodSeed');
+      check(
+        afterHit1 > 0 &&
+        afterHit2 > afterHit1 &&
+        afterHeal === afterHit2 &&
+        linkedActor.getFlag('showstopper', 'tokenBlood') === afterHit2 &&
+        unlinkedDoc.getFlag('showstopper', 'tokenBlood') === 0.4 &&
+        unlinkedActor.getFlag('showstopper', 'tokenBlood') === undefined &&
+        Boolean(seedAfterHit1) &&
+        Boolean(unlinkedSeed) &&
+        clonedSeed === unlinkedSeed &&
+        seedAfterWash === undefined &&
+        Boolean(freshSeedAfterRehit),
+        `persistent-blood: копится вне порога ХП (${afterHit1} -> ${afterHit2}), сохраняется после хила (${afterHeal}), linked→Actor / unlinked→Token, сид сохраняется при копировании (${unlinkedSeed} === ${clonedSeed}) и сбрасывается при смывке`
+      );
+
+      // 2) Wild Canvas integration: water at x in [200..400], bridge `cut` at y in [500..600]
+      const splashes = [];
+      const playedSounds = [];
+      game.audio = {
+        environment: {},
+        play: async (src, opts) => { playedSounds.push({ src, opts }); return { node: { playbackRate: { value: 1 } } }; }
+      };
+      const blmMock = {
+        id: 'burn-living-map',
+        active: true,
+        api: {
+          surfaceUnder: (_sc, p) => (p.x >= 200 && p.x <= 400 ? 'water' : null),
+          splash: (tok, info) => splashes.push({ id: tok.id, ...info })
+        }
+      };
+      game.modules = {
+        get: (id) => (id === 'burn-living-map' ? blmMock : prevModules.get(id))
+      };
+      scene.regions = [
+        {
+          flags: { 'burn-living-map': { effect: 'cut' } },
+          polygonTree: { testPoint: (p) => p.x >= 200 && p.x <= 400 && p.y >= 500 && p.y <= 600 }
+        }
+      ];
+
+      // Flying over water must NOT wash the token
+      linkedDoc.x = 50; linkedDoc.y = 200; linkedDoc.elevation = 10;
+      hooks._onPreUpdateToken(linkedDoc, { x: 450, y: 200, elevation: 10 }, { animation: { duration: 0 }, action: 'fly' });
+      const afterFly = BL.getTokenBlood(linkedToken);
+
+      // Walking across a `cut` bridge over water must NOT wash the token
+      linkedDoc.x = 50; linkedDoc.y = 500; linkedDoc.elevation = 0;
+      hooks._onPreUpdateToken(linkedDoc, { x: 450, y: 500 }, { animation: { duration: 0 }, action: 'walk' });
+      const afterBridge = BL.getTokenBlood(linkedToken);
+
+      // Jumping OVER water from dry bank to dry bank must NOT wash the token
+      linkedDoc.x = 50; linkedDoc.y = 200; linkedDoc.elevation = 0;
+      hooks._onPreUpdateToken(linkedDoc, { x: 450, y: 200 }, { animation: { duration: 0 }, jump: true });
+      const afterJumpOver = BL.getTokenBlood(linkedToken);
+
+      // Wading through water washes the token clean + clears bloody soles
+      hooks._trail._soles.set(linkedDoc.id, { m: 0, c: '#a51414d8', steps: 5, total: 5 });
+      hooks._onPreUpdateToken(linkedDoc, { x: 450, y: 200 }, { animation: { duration: 0 }, action: 'walk' });
+      const afterWade = BL.getTokenBlood(linkedToken);
+      const solesCleared = !hooks._trail._soles.has(linkedDoc.id);
+
+      // Jumping INTO water washes the token clean
+      await BL.setTokenBlood(unlinkedToken, 0.6);
+      unlinkedDoc.x = 50; unlinkedDoc.y = 200; unlinkedDoc.elevation = 0;
+      hooks._onPreUpdateToken(unlinkedDoc, { x: 250, y: 200 }, { animation: { duration: 0 }, jump: true });
+      const afterJumpInto = BL.getTokenBlood(unlinkedToken);
+
+      check(
+        afterFly === afterHeal &&
+        afterBridge === afterHeal &&
+        afterJumpOver === afterHeal &&
+        afterWade === 0 &&
+        solesCleared &&
+        afterJumpInto === 0,
+        `wild-canvas-wash: полёт(${afterFly})/мост(${afterBridge})/перепрыг(${afterJumpOver}) сохраняют кровь, вода(${afterWade}) и прыжок в воду(${afterJumpInto}) очищают`
+      );
+
+      // 3) Wild Canvas jump splash trigger
+      const drySplash = WC.triggerWildCanvasSplash(linkedToken, { x: 80, y: 250, elevation: 0, phase: 'land' });
+      const bridgeSplash = WC.triggerWildCanvasSplash(linkedToken, { x: 300, y: 550, elevation: 0, phase: 'land' });
+      const highSplash = WC.triggerWildCanvasSplash(linkedToken, { x: 300, y: 250, elevation: 10, phase: 'land' });
+      const waterSplash = WC.triggerWildCanvasSplash(linkedToken, { x: 300, y: 250, elevation: 0, phase: 'land' });
+
+      // End-to-end jump animation context landing in water triggers Wild Canvas splash at JUMP_LAND_T
+      const splashCountBeforeAnim = splashes.length;
+      const jumpAnimTok = {
+        id: 'tok-jump-anim',
+        w: 100,
+        h: 100,
+        visible: true,
+        center: { x: 100, y: 250 },
+        mesh: { position: { set() {} }, scale: { x: 1, y: 1, set() {} }, angle: 0 },
+        document: { id: 'tok-jump-anim', parent: scene, x: 50, y: 200, width: 1, height: 1, elevation: 0, hidden: false, movementAction: 'jump' }
+      };
+      const animCtx = { duration: 500, time: 0 };
+      const attached = TM.attachJumpAnimationToContext(
+        jumpAnimTok,
+        { x: 50, y: 200, elevation: 0 },
+        { x: 250, y: 200, elevation: 0 },
+        animCtx,
+        { jump: true }
+      );
+      if (attached && Array.isArray(animCtx.onAnimate)) {
+        animCtx.time = 250; // mid-air (u = 0.5 < JUMP_LAND_T): no landing splash yet
+        for (const fn of animCtx.onAnimate) fn(animCtx);
+        const midAirCount = splashes.length;
+        animCtx.time = 430; // touchdown (u = 0.86 >= JUMP_LAND_T): landing splash fires!
+        for (const fn of animCtx.onAnimate) fn(animCtx);
+        const landCount = splashes.length;
+        check(
+          !drySplash && !bridgeSplash && !highSplash && waterSplash &&
+          midAirCount === splashCountBeforeAnim &&
+          landCount === splashCountBeforeAnim + 1 &&
+          splashes.at(-1)?.phase === 'land' &&
+          playedSounds.some(s => String(s.src).includes('water_entry.wav')),
+          `wild-canvas-jump-splash: суша/мост/высота=false, вода=true, прыжок триггерит всплеск ровно на приземлении (${midAirCount} -> ${landCount})`
+        );
+      } else {
+        check(false, 'wild-canvas-jump-splash: attachJumpAnimationToContext не прицепился к прыжку');
+      }
+
+      hooks.dispose();
+    } finally {
+      scene.regions = prevRegions;
+      game.audio = prevAudio;
+      game.modules = prevModules;
+      canvas.tokens.placeables = prevCanvasTokens;
+    }
+  }
+
+  // --- Gradual rain washout for floor stains and tokens ---
+  {
+    const { RainWashEngine } = await import(`${root}/scripts/blood/rain-wash.mjs`);
+    const { getTokenBlood, setTokenBlood, TOKEN_BLOOD_FLAG, TOKEN_BLOOD_SEED_FLAG } = await import(`${root}/scripts/blood/bloodied.mjs`);
+    const { sceneWeatherInfo } = await import(`${root}/scripts/blood/util.mjs`);
+
+    const prevScene = canvas.scene;
+    const prevTiles = canvas.tiles.placeables;
+    const prevTokens = canvas.tokens.placeables;
+    const prevUsers = game.users;
+    const prevWeather = canvas.scene?.weather;
+    const prevRainWashSetting = settingsStore.get('bloodRainWash');
+    const prevAgingSetting = settingsStore.get('bloodAging');
+    const prevPrimaryFg = canvas.primary.foreground;
+
+    try {
+      game.users = [
+        { id: 'gm1', active: true, isGM: true },
+        { id: 'p1', active: true, isGM: false }
+      ];
+      game.user.id = 'gm1';
+      game.user.isGM = true;
+      settingsStore.set('bloodEnabled', true);
+      settingsStore.set('bloodRainWash', true);
+      settingsStore.set('bloodAging', false);
+
+      const mkFlagHolder = (id) => {
+        const flags = { showstopper: {} };
+        return {
+          id,
+          flags,
+          getFlag: (m, k) => flags[m]?.[k],
+          async setFlag(m, k, v) { (flags[m] ??= {})[k] = v; },
+          async unsetFlag(m, k) { if (flags[m]) delete flags[m][k]; },
+          async update(patch) {
+            for (const [path, val] of Object.entries(patch)) {
+              const mDel = path.match(/^flags\.([^.]+)\.-=(.+)$/);
+              if (mDel) { if (flags[mDel[1]]) delete flags[mDel[1]][mDel[2]]; continue; }
+              const mSet = path.match(/^flags\.([^.]+)\.(.+)$/);
+              if (mSet) { (flags[mSet[1]] ??= {})[mSet[2]] = val; }
+            }
+          }
+        };
+      };
+
+      const makeTok = (id, x, y, elev = 0, { linked = false } = {}) => {
+        const docBase = mkFlagHolder(id);
+        const actor = linked ? Object.assign(mkFlagHolder(`actor-${id}`), {
+          uuid: `Actor.actor-${id}`,
+          documentName: 'Actor',
+          getActiveTokens: () => [tok]
+        }) : null;
+        const doc = Object.assign(docBase, {
+          uuid: `Scene.scene1.Token.${id}`,
+          documentName: 'Token',
+          actorLink: linked,
+          actorId: actor?.id ?? null,
+          actor,
+          scene: canvas.scene,
+          x: x - 50,
+          y: y - 50,
+          width: 1,
+          height: 1,
+          elevation: elev,
+          hidden: false
+        });
+        const tok = {
+          id,
+          document: doc,
+          actor,
+          center: { x, y },
+          destroyed: false,
+          mesh: null
+        };
+        doc.object = tok;
+        return tok;
+      };
+
+      // Roof tile covering x:[400..600], y:[0..200] at elevation 10 with a transparent hole at (550, 100)
+      const roofTile = {
+        visible: true,
+        bounds: { contains: (x, y) => x >= 400 && x <= 600 && y >= 0 && y <= 200 },
+        document: { id: 'roof1', elevation: 10, hidden: false, restrictions: { weather: true }, texture: { alphaThreshold: 0.25 } },
+        mesh: {
+          visible: true,
+          _textureAlphaData: true,
+          containsCanvasPoint: (pt) => !(pt.x >= 530 && pt.x <= 570 && pt.y >= 80 && pt.y <= 120)
+        }
+      };
+      canvas.tiles.placeables = [roofTile];
+
+      // Interior snowZone (mode: 'none') covering x:[700..900], y:[0..200]
+      const shelterRegion = {
+        id: 'reg-shelter',
+        behaviors: [{ disabled: false, type: 'showstopper.snowZone', system: { mode: 'none' } }],
+        polygonTree: { testPoint: (p) => p.x >= 700 && p.x <= 900 && p.y >= 0 && p.y <= 200 }
+      };
+
+      const rainScene = {
+        id: 'scene1',
+        weather: 'rain',
+        regions: [shelterRegion],
+        flags: scene1Flags,
+        getFlag: (m, k) => scene1Flags[m]?.[k],
+        setFlag: async (m, k, v) => _setFlagPath(k, v)
+      };
+      canvas.scene = rainScene;
+
+      const store = new BloodStore(rainScene);
+      const stExposedPrint = store.createStain({ t: STAIN.FOOTPRINT, x: 100, y: 100, s: 40, a: 0.65 });
+      const stExposedSplat = store.createStain({ t: STAIN.SPLAT, x: 150, y: 100, s: 80, a: 0.85, f: 400, g: 1 });
+      const stExposedPool  = store.createStain({ t: STAIN.POOL, x: 200, y: 100, s: 120, a: 0.85 });
+      const stNoWash       = store.createStain({ t: STAIN.SPLAT, x: 250, y: 100, s: 80, a: 0.85, nw: 1 });
+      const stSnow         = store.createStain({ t: STAIN.SPLAT, x: 300, y: 100, s: 80, a: 0.85, m: 2 });
+      const stUnderRoof    = store.createStain({ t: STAIN.SPLAT, x: 450, y: 100, s: 80, a: 0.85, e: 0 });
+      const stUnderHole    = store.createStain({ t: STAIN.SPLAT, x: 550, y: 100, s: 80, a: 0.85, e: 0 });
+      const stOnRoof       = store.createStain({ t: STAIN.SPLAT, x: 450, y: 100, s: 80, a: 0.85, e: 10, tid: 'roof1' });
+      const stInShelter    = store.createStain({ t: STAIN.SPLAT, x: 800, y: 100, s: 80, a: 0.85, e: 0 });
+      store.add([
+        stExposedPrint, stExposedSplat, stExposedPool,
+        stNoWash, stSnow, stUnderRoof, stUnderHole, stOnRoof, stInShelter
+      ], { broadcast: false, persist: false });
+
+      const tokOpen    = makeTok('tok-open', 100, 100, 0, { linked: true });
+      const tokRoof    = makeTok('tok-roof', 450, 100, 10);
+      const tokCovered = makeTok('tok-cov', 450, 100, 0);
+      const tokShelter = makeTok('tok-shlt', 800, 100, 0);
+      canvas.tokens.placeables = [tokOpen, tokRoof, tokCovered, tokShelter];
+
+      await setTokenBlood(tokOpen, 0.8);
+      await setTokenBlood(tokRoof, 0.8);
+      await setTokenBlood(tokCovered, 0.8);
+      await setTokenBlood(tokShelter, 0.8);
+
+      const washedSoles = [];
+      const engine = new RainWashEngine(() => store, { onTokenWashed: (id) => washedSoles.push(id) });
+
+      // 1) Single 3s real-time tick under normal rain
+      const r1 = await engine.step({ dtRealSec: 3 });
+      const byId = (id) => store.stains.find(s => s.i === id);
+      const printA1 = byId(stExposedPrint.i)?.a;
+      const splatA1 = byId(stExposedSplat.i)?.a;
+      const poolA1  = byId(stExposedPool.i)?.a;
+      const splatNoFade = byId(stExposedSplat.i)?.f === undefined && byId(stExposedSplat.i)?.g === undefined;
+
+      check(
+        r1.stainsReplaced === 5 &&
+        r1.stainsRemoved === 0 &&
+        r1.tokensWashed === 2 &&
+        splatNoFade &&
+        (0.65 - printA1) > (0.85 - splatA1) &&
+        (0.85 - splatA1) > (0.85 - poolA1) &&
+        byId(stNoWash.i)?.a === 0.85 &&
+        byId(stSnow.i)?.a === 0.85 &&
+        byId(stUnderRoof.i)?.a === 0.85 &&
+        byId(stUnderHole.i)?.a < 0.85 &&
+        byId(stOnRoof.i)?.a < 0.85 &&
+        byId(stInShelter.i)?.a === 0.85,
+        `rain-wash-floor: отпечатки(${printA1}) тают быстрее клякс(${splatA1}) и луж(${poolA1}), дыра/крыша моются, под крышей/в укрытии/nw/снег целы`
+      );
+
+      check(
+        getTokenBlood(tokOpen) < 0.8 &&
+        getTokenBlood(tokRoof) < 0.8 &&
+        getTokenBlood(tokCovered) === 0.8 &&
+        getTokenBlood(tokShelter) === 0.8 &&
+        washedSoles.includes('tok-open') &&
+        washedSoles.includes('tok-roof') &&
+        !washedSoles.includes('tok-cov') &&
+        !washedSoles.includes('tok-shlt'),
+        `rain-wash-tokens: открытый(${getTokenBlood(tokOpen)}) и на крыше(${getTokenBlood(tokRoof)}) смываются + чистят подошвы, под крышей(${getTokenBlood(tokCovered)}) и в укрытии(${getTokenBlood(tokShelter)}) сухие`
+      );
+
+      // 2) Storm washes faster than normal rain
+      rainScene.weather = 'rainStorm';
+      const stormInfo = sceneWeatherInfo(rainScene);
+      const beforeStormSplat = byId(stExposedSplat.i).a;
+      const beforeStormTok = getTokenBlood(tokOpen);
+      await engine.step({ dtRealSec: 3 });
+      const stormSplatDrop = beforeStormSplat - byId(stExposedSplat.i).a;
+      const stormTokDrop = beforeStormTok - getTokenBlood(tokOpen);
+      const normalSplatDrop = 0.85 - splatA1;
+      check(
+        stormInfo.rain && stormInfo.storm && stormSplatDrop > normalSplatDrop * 1.4 && stormTokDrop > 0.06,
+        `rain-wash-storm: гроза смывает быстрее обычного дождя (пол -${stormSplatDrop.toFixed(3)} vs -${normalSplatDrop.toFixed(3)}, токен -${stormTokDrop.toFixed(3)})`
+      );
+
+      // 3) Disabled setting or clear weather does nothing
+      settingsStore.set('bloodRainWash', false);
+      const aDisabledBefore = byId(stExposedSplat.i).a;
+      const tDisabledBefore = getTokenBlood(tokOpen);
+      await engine.step({ dtRealSec: 10 });
+      const untouchedWhenOff = byId(stExposedSplat.i).a === aDisabledBefore && getTokenBlood(tokOpen) === tDisabledBefore;
+      settingsStore.set('bloodRainWash', true);
+      rainScene.weather = '';
+      await engine.step({ dtRealSec: 10 });
+      const untouchedWhenClear = byId(stExposedSplat.i).a === aDisabledBefore && getTokenBlood(tokOpen) === tDisabledBefore;
+      check(untouchedWhenOff && untouchedWhenClear, 'rain-wash-gates: при отключённой настройке или ясной погоде кровь не смывается');
+
+      // 4) World-time jump (2 hours of rain) completely washes away all exposed stains & tokens while sheltered survive
+      rainScene.weather = 'rain';
+      await engine.step({ dtWorldSec: 7200 });
+      check(
+        !byId(stExposedPrint.i) &&
+        !byId(stExposedSplat.i) &&
+        !byId(stExposedPool.i) &&
+        !byId(stUnderHole.i) &&
+        !byId(stOnRoof.i) &&
+        byId(stNoWash.i)?.a === 0.85 &&
+        byId(stSnow.i)?.a === 0.85 &&
+        byId(stUnderRoof.i)?.a === 0.85 &&
+        byId(stInShelter.i)?.a === 0.85 &&
+        getTokenBlood(tokOpen) === 0 &&
+        tokOpen.actor.getFlag('showstopper', TOKEN_BLOOD_SEED_FLAG) === undefined &&
+        getTokenBlood(tokRoof) === 0 &&
+        getTokenBlood(tokCovered) === 0.8 &&
+        getTokenBlood(tokShelter) === 0.8,
+        'rain-wash-complete: 2 игровых часа дождя полностью смывают открытую кровь с пола и токенов, не трогая укрытую и nw/снег'
+      );
+
+      // 5) Local FXMaster rain region washes ONLY stains/tokens inside that region
+      rainScene.weather = '';
+      const fxRainRegion = {
+        id: 'reg-fx-rain',
+        behaviors: [{ disabled: false, type: 'fxmaster.particleEffectsRegion', system: { rain_enabled: true } }],
+        polygonTree: { testPoint: (p) => p.x >= 0 && p.x <= 200 && p.y >= 400 && p.y <= 600 }
+      };
+      rainScene.regions = [fxRainRegion];
+      engine.resetScene();
+      const stInFx = store.createStain({ t: STAIN.SPLAT, x: 100, y: 500, s: 80, a: 0.85 });
+      const stOutFx = store.createStain({ t: STAIN.SPLAT, x: 350, y: 500, s: 80, a: 0.85 });
+      store.add([stInFx, stOutFx], { broadcast: false, persist: false });
+      const fxInfo = sceneWeatherInfo(rainScene);
+      await engine.step({ dtRealSec: 6 });
+      check(
+        fxInfo.rain && fxInfo.regionalRain &&
+        byId(stInFx.i)?.a < 0.85 &&
+        byId(stOutFx.i)?.a === 0.85,
+        `rain-wash-fxmaster-region: локальный регион дождя смывает только внутри (${byId(stInFx.i)?.a}) и не трогает снаружи (${byId(stOutFx.i)?.a})`
+      );
+
+      engine.dispose();
+    } finally {
+      canvas.scene = prevScene;
+      if (canvas.scene) canvas.scene.weather = prevWeather;
+      canvas.tiles.placeables = prevTiles;
+      canvas.tokens.placeables = prevTokens;
+      canvas.primary.foreground = prevPrimaryFg;
+      game.users = prevUsers;
+      settingsStore.set('bloodRainWash', prevRainWashSetting);
+      settingsStore.set('bloodAging', prevAgingSetting);
     }
   }
 }

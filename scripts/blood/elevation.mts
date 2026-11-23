@@ -340,6 +340,76 @@ export function surfaceElevationAt(x, y, upTo = Number.POSITIVE_INFINITY, levelO
 }
 
 /**
+ * Whether scene point `(x, y)` at elevation `elev` is sheltered from overhead
+ * rain by an opaque tile above it or by the scene/level foreground roof layer.
+ * Blood or tokens standing ON a roof share its elevation and are NOT covered.
+ */
+export function isPointUnderCover(
+  x: number,
+  y: number,
+  elev = 0,
+  { ignoreTileId = null, levelId = null }: { ignoreTileId?: string | null; levelId?: string | null } = {}
+): boolean {
+  const cv = (globalThis as any).canvas;
+  const lvl = resolveLevel(levelId);
+  const e0 = Number(elev) || 0;
+
+  // 1) Overhead tiles strictly above `elev`
+  const layer = cv?.tiles;
+  if (layer?.placeables?.length) {
+    let cands: any = null;
+    try {
+      const qt = layer.quadtree;
+      if (qt?.getObjects && PIXI?.Rectangle) {
+        if (!_surfRect) _surfRect = new PIXI.Rectangle(x - 1, y - 1, 2, 2);
+        else { _surfRect.x = x - 1; _surfRect.y = y - 1; _surfRect.width = 2; _surfRect.height = 2; }
+        cands = qt.getObjects(_surfRect);
+      }
+    } catch { cands = null; }
+    if (!cands) cands = layer.placeables;
+    for (const tile of cands) {
+      if (!tile) continue;
+      const doc = tile.document;
+      if (doc?.hidden || tile.visible === false || tile.mesh?.visible === false) continue;
+      if (ignoreTileId && doc?.id === ignoreTileId) continue;
+      const te = Number(doc?.elevation) || 0;
+      if (te <= e0 + EPSILON) continue;
+      if (lvl && typeof doc?.includedInLevel === 'function' && !doc.includedInLevel(lvl)) {
+        // A tile belonging to a higher level above `elev` still acts as a roof over lower levels
+        // only when it is actually rendered/visible on the active canvas or explicitly blocks weather
+        if (!doc?.restrictions?.weather) continue;
+      }
+      try {
+        if (tile.bounds && !tile.bounds.contains(x, y)) continue;
+      } catch { /* defer to pixel hit-test */ }
+      if (_isOpaque(tile, x, y)) return true;
+    }
+  }
+
+  // 2) Scene / Level foreground image (roof layer)
+  try {
+    const fg = cv?.primary?.foreground;
+    const fgSrc = lvl?.foreground?.src ?? cv?.scene?.foreground ?? null;
+    if (fg && fgSrc && fg.visible !== false && typeof fg.containsCanvasPoint === 'function') {
+      const fgElev = Number.isFinite(Number(fg.elevation))
+        ? Number(fg.elevation)
+        : (Number.isFinite(Number(lvl?.elevation?.top)) ? Number(lvl.elevation.top) : Infinity);
+      if (fgElev > e0 + EPSILON) {
+        const fgThresh = Math.max(
+          BLOOD_ALPHA_MIN,
+          Number(lvl?.foreground?.alphaThreshold ?? cv?.scene?.foregroundAlpha ?? 0) || 0
+        );
+        _ptScratch.x = x;
+        _ptScratch.y = y;
+        if (fg.containsCanvasPoint(_ptScratch, fgThresh) !== false) return true;
+      }
+    }
+  } catch { /* non-critical */ }
+
+  return false;
+}
+
+/**
  * Whether a stain's elevation matches a surface elevation (within half-unit tolerance)
  * or falls within a 3D region's `{ bottom, top }` elevation range.
  * Blood at a different elevation is "not underfoot": a token on a roof does not

@@ -105,6 +105,20 @@ export function undoLastBloodOp() {
  * back to direct patching only in worlds without libWrapper.
  */
 let _patched = false;
+const _undoInterceptors = [];
+/**
+ * Register a cooperative undo interceptor (e.g. from `showstopper-plus` tile slicer)
+ * so all Showstopper packages share a single `libWrapper` registration on
+ * `PlaceablesLayer.prototype.undoHistory` with zero libWrapper conflicts.
+ *
+ * Return `{ handled: true, result }` to consume the undo call, or null/undefined
+ * to fall through to blood brush undo / native Foundry undo.
+ */
+export function registerUndoInterceptor(fn) {
+    if (typeof fn === 'function' && !_undoInterceptors.includes(fn)) {
+        _undoInterceptors.push(fn);
+    }
+}
 export function patchNativeUndo() {
     try {
         if (_patched)
@@ -112,7 +126,15 @@ export function patchNativeUndo() {
         const proto = foundry.canvas?.layers?.PlaceablesLayer?.prototype;
         if (!proto?.undoHistory)
             return;
-        const handler = function (wrapped, ...args) {
+        const handler = async function (wrapped, ...args) {
+            for (const interceptor of _undoInterceptors) {
+                try {
+                    const res = await interceptor(this, args);
+                    if (res?.handled)
+                        return res.result;
+                }
+                catch { /* noop */ }
+            }
             if (!this.history?.length && game.user.isGM) {
                 undoLastBloodOp();
                 return [];
@@ -121,7 +143,7 @@ export function patchNativeUndo() {
         };
         const lw = globalThis.libWrapper;
         if (lw?.register) {
-            lw.register('showstopper', 'PlaceablesLayer.prototype.undoHistory', handler, 'MIXED');
+            lw.register('showstopper', 'foundry.canvas.layers.PlaceablesLayer.prototype.undoHistory', handler, 'MIXED');
         }
         else {
             if (proto.__ssBloodUndo)

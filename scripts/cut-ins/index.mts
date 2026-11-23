@@ -4,7 +4,7 @@ import { registerAPI, unregisterAPI, publishAPI } from '../core/runtime.mjs';
 import { getSocket, registerSocketHandler, unregisterSocketHandler, registerRawHandler, emitAll, emitRaw, emitGM } from '../core/socket-manager.mjs';
 import { getDangerLevel, getActorCR, getActorTitle } from '../utils.mjs';
 import { resizeImageTo1024, isAnimatedImage } from '../utils/image-utils.mjs';
-import { ringUpdateFields, tokenTextureScale, isRingToken } from '../general/token-ring.mjs';
+import { ringUpdateFields, tokenTextureScale, isRingToken, buildCloneBody, upgradeCloneBody } from '../general/token-ring.mjs';
 import { STAIN } from '../blood/stains.mjs';
 import { BaseEffect, normalizeExecOptions, resolveLocalizableText } from './base-effect.mjs';
 import { defineEffect } from './define-effect.mjs';
@@ -260,6 +260,8 @@ export function buildSDKAPI() {
     ringUpdateFields,
     tokenTextureScale,
     isRingToken,
+    buildCloneBody,
+    upgradeCloneBody,
     getActorIntroData,
     buildPortraitInlineStyle,
     resolveIntroTarget,

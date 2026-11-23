@@ -23,7 +23,6 @@ import { Rng } from './rng.mjs';
 import { STAIN, FP_KIND_BY_SUBTYPE } from './stains.mjs';
 import { spawnStepPuff } from './particles.mjs';
 import { parseColor, shadeHex } from './colors.mjs';
-import { sceneWeatherInfo } from './util.mjs';
 import { isStainVisibleOnLevel } from './elevation.mjs';
 const CHUNK = 1024;
 const KIND_BY_TYPE = ['splat', 'splash', 'smear', 'pool', 'droplet', 'footprint', 'drip', 'handprint'];
@@ -107,31 +106,6 @@ function _dryK(renderer, st) {
         return 0;
     return Math.min(1, dt / (age.hours * 3600));
 }
-/**
- * Rain washout multiplier 0.45..1 (blood pales in a downpour). Purely a RENDERING
- * multiplier, not stored data: once rain stops, blood is permanently "washed away"
- * only via data deletion, while surviving stains regain contrast — a pragmatic
- * decal trade-off versus rewriting thousands of records.
- * Evaluated once per full chunk bake (cached on `this._wash`), not per stain.
- */
-const RAIN_WASH_HOURS = 4; // hours of rain until minimum contrast
-const RAIN_WASH_MIN = 0.45;
-function _washK() {
-    try {
-        if (!sceneWeatherInfo(canvas.scene).rain)
-            return 1;
-        if (!(game.settings.get(MODULE_ID, 'bloodRainWash') ?? true))
-            return 1;
-        const t0 = canvas.scene?.getFlag?.(MODULE_ID, 'bloodRain')?.t;
-        if (!Number.isFinite(t0))
-            return 1;
-        const dt = Math.max(0, _worldTime() - t0);
-        return Math.max(RAIN_WASH_MIN, 1 - 0.55 * Math.min(1, dt / (RAIN_WASH_HOURS * 3600)));
-    }
-    catch {
-        return 1;
-    }
-}
 // Scratch RNG: allocation-free mulberry32 per stain (a full bake of 5-10k
 // stains previously allocated as many objects — causing GC sawtooth on scene load).
 // Reentrancy-safe: _drawStain is non-recursive.
@@ -207,7 +181,6 @@ export class BloodRenderer {
         this._elevContainers = new Map(); // elevation → PIXI.Container
         this._sortLayer = null; // TILES+1; null = primary sort unavailable, falls back to zIndex
         this._sort = 1e100;
-        this._wash = 1; // rain washout multiplier (recomputed in flush())
         this._age = { on: true, hours: 12, wt: 0 }; // aging snapshot (updated in flush())
         // tile-attached blood (st.tid): baked into an OVERLAY LAYER parented directly
         // to the tile's own mesh — dragging/rotating/hiding the tile moves the blood
@@ -478,6 +451,8 @@ export class BloodRenderer {
                 }
             }
             else {
+                if (!next.f)
+                    this._fading.delete(prev.i);
                 this._replaceStainInPlace(prev, next);
                 if (prev.tid || next.tid) {
                     if (prev.tid) {
@@ -1056,9 +1031,8 @@ export class BloodRenderer {
         this._flushScheduled = false;
         if (this._destroyed || !this._dirty.size)
             return;
-        // snapshot weather/aging context ONCE per flush (per-stain settings.get
+        // snapshot aging context ONCE per flush (per-stain settings.get
         // across a 5-10k stain bake was a measurable bottleneck)
-        this._wash = _washK();
         this._age = { on: _agingOn(), hours: _dryHours(), wt: _worldTime() };
         const keys = [...this._dirty];
         // start the wall-clock deadline AFTER the first bake: the first bake may
@@ -2851,7 +2825,6 @@ export class BloodRenderer {
         const dry = _dryK(this, st);
         const dryQ = Math.round(dry * 8) / 8;
         const drawColor = dryQ > 0 ? shadeHex(st.c, -0.45 * dryQ) : st.c;
-        const wash = (material === 0 && !st.nw) ? this._wash : 1;
         let size = st.s * rng.range(0.94, 1.06);
         // fade-in (f) and grow (g): progress-driven alpha and scale
         let alphaMul = 1, grow = 1;
@@ -2864,7 +2837,7 @@ export class BloodRenderer {
         }
         const stainA = st.a * colA;
         const dryFade = st.t === STAIN.FOOTPRINT ? 0.48 : 0.22;
-        const baseAlpha = stainA * rng.range(0.92, 1) * alphaMul * (1 - dryFade * dry) * wash;
+        const baseAlpha = stainA * rng.range(0.92, 1) * alphaMul * (1 - dryFade * dry);
         const rot = st.r + rng.range(-0.05, 0.05);
         const isPureSnow = material === 2 && !(col && (col.r > col.b + 16 || col.g > col.b + 16));
         const toneIdx = ((st.seed >>> 3) + (st.seed >>> 11) + variant) % 6;
@@ -2897,7 +2870,7 @@ export class BloodRenderer {
             return;
         }
         if (material === 2 && st.lv >= 2) {
-            const driftAlpha = alphaMul * (1 - 0.22 * dry) * wash;
+            const driftAlpha = alphaMul * (1 - 0.22 * dry);
             const wx = st.x + Math.sin(st.y * 0.0075 + 0.8) * 54 + Math.cos(st.x * 0.0058 - 1.2) * 38;
             const wy = st.y + Math.cos(st.x * 0.0072 - 0.5) * 54 + Math.sin(st.y * 0.0062 + 1.7) * 38;
             const uWind = (wx * 0.72 + wy * 0.69) * 0.0165 + 1.35;
@@ -3155,7 +3128,7 @@ export class BloodRenderer {
         if (!nDrops)
             return;
         const dropCount = BloodAtlas.kindCount('droplet');
-        ctx.globalAlpha = stainA * 0.9 * alphaMul * (1 - dryFade * dry) * wash;
+        ctx.globalAlpha = stainA * 0.9 * alphaMul * (1 - dryFade * dry);
         for (let i = 0; i < nDrops; i++) {
             const angle = isPrint ? st.r + rng.range(-0.9, 0.9)
                 : st.t === STAIN.SPLASH

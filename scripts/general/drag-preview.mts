@@ -301,7 +301,8 @@ export class DragPreviewManager {
       // onto a single variant forever. Calling the original re-rolls on EVERY drag —
       // preserving randomization while pinning the rolled variant below for the drop.
       const orig = this._origGetTokenDocument;
-      tokenData = orig ? await orig.call(character) : await character.getTokenDocument();
+      const docOpts = canvas.scene ? { parent: canvas.scene } : undefined;
+      tokenData = orig ? await orig.call(character, {}, docOpts) : await character.getTokenDocument({}, docOpts);
       // For compendium documents, `tokenData.actor` is `null` (not in `game.actors`):
       // attach the source actor so system size scaling (dnd5e Small = 0.8) and ring
       // flags/effects (Multiple Rings) resolve accurately.
@@ -358,11 +359,14 @@ export class DragPreviewManager {
     // `elevation -> sortLayer -> sort -> zIndex`. Token meshes carry `sortLayer = SORT_LAYERS.TOKENS` (700),
     // whereas a bare `PIXI.Container` defaults all sort fields to 0, burying it under every token.
     //
-    // Copy `elevation` from the token document (matching the dropped token) so higher-elevation
-    // objects legitimately occlude the preview while lower ones do not; maximize `sort`/`zIndex`
-    // so the preview stays above same-elevation scene objects.
-    const elevation = Number(tokenData.elevation);
-    container.elevation = Number.isFinite(elevation) ? elevation : 0;
+    // Match the active level's base elevation (Foundry v14 Levels / Boundless): `getTokenDocument()`
+    // defaults `tokenData.elevation` to 0, which buries the preview under upper floors (`elevation > 0`).
+    // `_positionDropPreview` further refines elevation from `Token._getDropActorPosition`.
+    const levelBase = Number(canvas.level?.elevation?.base);
+    const docElevation = Number(tokenData.elevation);
+    container.elevation = Number.isFinite(levelBase)
+      ? levelBase
+      : (Number.isFinite(docElevation) ? docElevation : 0);
     container.sortLayer = foundry.canvas?.groups?.PrimaryCanvasGroup?.SORT_LAYERS?.TOKENS ?? 700;
     container.sort = Number.MAX_SAFE_INTEGER;
     container.zIndex = Number.MAX_SAFE_INTEGER;
@@ -463,21 +467,31 @@ export class DragPreviewManager {
     let sx = x - ctx.w / 2;
     let sy = y - ctx.h / 2;
 
-    // Hold SHIFT for unsnapped free placement. Otherwise use the EXACT same native
-    // calculation as sidebar drops (`Token._getDropActorPosition`): token center under
-    // cursor + grid snap, ensuring pixel-perfect alignment between preview and drop on any grid.
+    // Hold SHIFT for unsnapped free placement. Always use the EXACT same native calculation
+    // as sidebar drops (`Token._getDropActorPosition` with `{ snap: !freePlace }`): token center
+    // under cursor, grid snap, and level/ceiling elevation, ensuring pixel-perfect alignment
+    // and correct elevation ordering on multi-level scenes.
     const freePlace = e.shiftKey === true;
     const TokenCls = CONFIG.Token?.objectClass;
-    if (!freePlace && TokenCls?._getDropActorPosition) {
-      const pos = TokenCls._getDropActorPosition(ctx.tokenData, { x, y }, { snap: true });
+    const levelBase = Number(canvas.level?.elevation?.base);
+    const docElev = Number(ctx.tokenData?.elevation);
+    let elev = Number.isFinite(levelBase) ? levelBase : (Number.isFinite(docElev) ? docElev : 0);
+    if (TokenCls?._getDropActorPosition) {
+      const pos = TokenCls._getDropActorPosition(ctx.tokenData, { x, y }, { snap: !freePlace });
       sx = pos.x;
       sy = pos.y;
+      const posElev = Number(pos.elevation);
+      if (Number.isFinite(posElev)) elev = posElev;
     } else if (!freePlace && typeof ctx.tokenData.getSnappedPosition === "function") {
       const snapped = ctx.tokenData.getSnappedPosition({ x: sx, y: sy });
       sx = snapped.x;
       sy = snapped.y;
     }
 
+    if (ctx.container.elevation !== elev) {
+      ctx.container.elevation = elev;
+      if (ctx.container.parent) ctx.container.parent.sortDirty = true;
+    }
     const baseAlpha = Number.isFinite(Number(ctx.tokenData?.alpha)) ? Number(ctx.tokenData.alpha) : 1;
     ctx.container.alpha = e.altKey === true ? baseAlpha * 0.5 : baseAlpha;
     ctx.container.position.set(sx + ctx.w / 2, sy + ctx.h / 2);
@@ -544,26 +558,31 @@ export class DragPreviewManager {
   // `dragend`. We render the preview; token creation remains 100% native.
 
   _onNativeDragStart(e) {
+    // Clear any stale preview left behind if a previous `dragend` was missed (e.g. pointer left window).
+    if (this._dropPreviewCtx) this._removeDropPreview();
+
     // A draggable actor entry carries only `data-entry-id`; the pack name is NOT set on it.
     // Resolve the actual pack from a directory ANCESTOR: compendium folders carry
     // `data-uuid="Compendium.<pack>.Folder.<id>"`, while directory lists carry
-    // `data-pack` / `data-collection`. Parse the pack name from `uuid` or read it from an ancestor.
+    // `data-pack` / `data-collection` or `id="Compendium-<pkg>_<pack>"`.
+    const targetEl = typeof e.target?.closest === "function" ? e.target : (e.target?.parentElement ?? null);
     let li = null;
     const liSel = "[data-document-id],[data-entry-id],[data-actor-id],[data-uuid]";
-    const sample = e.target?.closest?.(liSel);
+    const sample = targetEl?.closest?.(liSel) ?? null;
     if (sample) li = sample;
     else {
       // Sometimes the closest match is a folder rather than a document entry: query `[data-entry-id]` directly.
-      li = e.target?.closest?.("[data-entry-id],[data-document-id],[data-actor-id]") ?? null;
+      li = targetEl?.closest?.("[data-entry-id],[data-document-id],[data-actor-id]") ?? null;
     }
     const id = li?.dataset?.documentId || li?.dataset?.entryId || li?.dataset?.actorId;
     const uuid = li?.dataset?.uuid || null;
+    const isWorldActorUuid = Boolean(uuid && uuid.startsWith("Actor."));
 
     // If the element carries an explicit UUID for a non-Actor document (e.g. `Item.xxx`
     // or `Compendium.<pkg>.<pack>.Item.<id>`), bail out immediately without touching
     // the native drag's `setDragImage`.
     if (uuid) {
-      if (uuid.startsWith("Actor.")) {
+      if (isWorldActorUuid) {
         // World actor: `Actor.<id>` — handled below
       } else if (uuid.startsWith("Compendium.")) {
         const parts = uuid.split(".");
@@ -579,6 +598,8 @@ export class DragPreviewManager {
     }
 
     // Walk ancestors (compendium folders / lists / application wrappers) to find the pack collection ID.
+    // Skip when the dragged element carries an explicit world `Actor.<id>` UUID (e.g. a content link
+    // inside a compendium journal — its ancestor window points to the journal pack, not the actor).
     const packOf = (el) => {
       let n = el;
       while (n) {
@@ -589,18 +610,24 @@ export class DragPreviewManager {
           const m = /^Compendium\.([^.]+)\.([^.]+)\./.exec(ds.uuid);
           if (m) return `${m[1]}.${m[2]}`;
         }
-        // A Compendium application element has `id="compendium-<pack>"`
-        // (`collection.replaceAll(".", "_")`). Works even outside folders because
-        // the pack name is encoded directly in the application's DOM `id`.
-        if (typeof n.id === "string" && n.id.startsWith("compendium-")) {
-          const m = /^compendium-([^.]+)__([^.]+)$/.exec(n.id);
-          if (m) return `${m[1]}.${m[2]}`;
+        // A Compendium application element has `id="Compendium-<pack>"` (Foundry v14 uses
+        // `Compendium-${collection.replaceAll(".", "_")}`, older builds used lowercase/double underscore).
+        if (typeof n.id === "string" && /^compendium-/i.test(n.id)) {
+          const raw = n.id.slice(11);
+          if (game.packs?.get?.(raw)) return raw;
+          const matched = game.packs?.find?.((p) => {
+            const c = p.collection;
+            return c.replaceAll(".", "_") === raw
+              || c.replaceAll(".", "-") === raw
+              || c.replaceAll(".", "__") === raw;
+          });
+          if (matched) return matched.collection;
         }
         n = n.parentElement;
       }
       return null;
     };
-    const packCollection = packOf(sample ?? li ?? e.target) || null;
+    const packCollection = isWorldActorUuid ? null : (packOf(sample ?? li ?? targetEl) || null);
     // If an ancestor points to a non-Actor compendium pack (Items, Spells, Journals,
     // RollTables, etc.), do not intercept the drag.
     if (packCollection) {
@@ -613,9 +640,10 @@ export class DragPreviewManager {
       setTimeout(() => { this._suppressNativeDragImage = false; }, 0);
     };
 
-    // 1. World actor: dragged from the Actor Directory (or Fameosity, which tags its
-    // nav items with `data-actor-id` specifically for our preview).
-    let actor = (!packCollection && id) ? (game.actors.get(id) ?? null) : null;
+    // 1. World actor: dragged from the Actor Directory, an `@UUID[Actor.<id>]` content link,
+    // or Fameosity (which tags its nav items with `data-actor-id` specifically for our preview).
+    const worldActorId = isWorldActorUuid ? uuid.slice(6) : (!packCollection ? id : null);
+    let actor = worldActorId ? (game.actors.get(worldActorId) ?? null) : null;
     if (actor) {
       this._nativeDragUUID = null;
       if (!actor.isOwner) {
@@ -647,7 +675,7 @@ export class DragPreviewManager {
       let pack = packCollection ? game.packs.get(packCollection) : null;
       if (!pack && !packCollection) {
         // Do not scan Actor packs when dragging from a non-Actor sidebar tab (Items/Journal/RollTables/Macros).
-        const nonActorTab = e.target?.closest?.("#items, #journal, #tables, #macros, #cards, #playlists");
+        const nonActorTab = targetEl?.closest?.("#items, #journal, #tables, #macros, #cards, #playlists");
         if (!nonActorTab) {
           pack = game.packs.find(p => p.documentName === "Actor" && p.index.has(id));
         }

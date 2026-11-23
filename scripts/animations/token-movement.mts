@@ -32,46 +32,31 @@
  */
 
 import { registerAPI } from '../core/runtime.mjs';
-import {
-  MOVEMENT_STYLE_IDS,
-  MOVEMENT_STYLE_PROFILES,
-  detectAutoMovementStyle,
-  getTokenMovementStyleFlag,
-  resolveTokenMovementProfile,
-  type MovementStyleOptionId,
-  type MovementStyleProfile,
-  type ResolvedMovementProfile
-} from './movement-styles.mjs';
+import { triggerWildCanvasSplash } from '../integrations/wild-canvas.mjs';
 
 const MODULE_ID = 'showstopper';
 const SETTING_NS = 'tokenMovement';
 
 export interface TokenMovementSettings {
   walk: boolean;
-  walkStyles: boolean;
-  walkLimp: boolean;
   jump: boolean;
   fly: boolean;
   fall: boolean;
   vertical: boolean;
   verticalBlur: boolean;
   verticalCameraZoom: boolean;
-  verticalTiles: boolean;
 }
 
 export type TokenMovementSettingKey = keyof TokenMovementSettings;
 
 export const TOKEN_MOVEMENT_DEFAULTS: Readonly<TokenMovementSettings> = {
   walk: true,
-  walkStyles: true,
-  walkLimp: true,
   jump: true,
   fly: true,
   fall: true,
   vertical: true,
   verticalBlur: true,
-  verticalCameraZoom: true,
-  verticalTiles: false
+  verticalCameraZoom: true
 };
 
 /** Read a single token-movement setting safely, falling back to `true` when unregistered (e.g. headless tests). */
@@ -87,15 +72,12 @@ export function getTokenMovementSetting(key: TokenMovementSettingKey): boolean {
 export function getTokenMovementSettings(): TokenMovementSettings {
   return {
     walk: getTokenMovementSetting('walk'),
-    walkStyles: getTokenMovementSetting('walkStyles'),
-    walkLimp: getTokenMovementSetting('walkLimp'),
     jump: getTokenMovementSetting('jump'),
     fly: getTokenMovementSetting('fly'),
     fall: getTokenMovementSetting('fall'),
     vertical: getTokenMovementSetting('vertical'),
     verticalBlur: getTokenMovementSetting('verticalBlur'),
-    verticalCameraZoom: getTokenMovementSetting('verticalCameraZoom'),
-    verticalTiles: getTokenMovementSetting('verticalTiles')
+    verticalCameraZoom: getTokenMovementSetting('verticalCameraZoom')
   };
 }
 
@@ -302,6 +284,20 @@ export function getViewedLevelBaseElevation(): number {
 }
 
 /**
+ * Read a token's Actor without triggering Foundry v14 lazy `ActorDelta` materialization (`doc.isLazyDelta`).
+ * Touching `token.actor` while `doc.isLazyDelta` is true (especially inside `applyTokenStatusEffect` fired during
+ * `new ActorDelta() -> prepareData()`) re-enters the `delta` getter before `Object.defineProperty` caches the instance,
+ * causing infinite recursion (`RangeError: Maximum call stack size exceeded`).
+ */
+function _getTokenActorSafe(token: any, { allowBaseFallback = false }: { allowBaseFallback?: boolean } = {}): any {
+  const doc = token?.document ?? token;
+  if (doc?.isLazyDelta) {
+    return allowBaseFallback ? (doc.baseActor ?? null) : null;
+  }
+  return token?.actor ?? doc?.actor ?? null;
+}
+
+/**
  * Whether the token is currently in a falling state (`Falling` / `statusId: "falling"` or `movementAction === 'fall'`).
  * Checks:
  *  - `actor.statuses.has('falling')` (standard D&D 5e / Foundry v14 status set);
@@ -313,16 +309,32 @@ export function isTokenFalling(token: any): boolean {
   if (!token) return false;
   try {
     const doc = token.document ?? token;
-    const actor = token.actor ?? doc?.actor;
-    if (actor?.statuses?.has?.('falling')) return true;
-    if (doc?.statuses?.has?.('falling')) return true;
-    if (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('falling')) return true;
-    const effects = actor?.effects;
-    if (effects) {
-      const iter = typeof effects.values === 'function' ? effects.values() : (Array.isArray(effects) ? effects : []);
-      for (const eff of iter) {
-        if (!eff || eff.disabled || eff.isSuppressed) continue;
-        if (eff.statuses?.has?.('falling') || eff._id === 'dnd5efalling0000') return true;
+    if (doc?.isLazyDelta) {
+      // Never touch `token.actor` / `doc.actor` / `doc.hasStatusEffect` while `isLazyDelta` is true (prevents re-entrant ActorDelta construction)
+      const deltaEffects = doc._source?.delta?.effects;
+      if (Array.isArray(deltaEffects)) {
+        for (let i = 0; i < deltaEffects.length; i++) {
+          const eff = deltaEffects[i];
+          if (!eff || eff.disabled) continue;
+          const sts = eff.statuses;
+          if (eff._id === 'dnd5efalling0000' || (Array.isArray(sts) ? sts.includes('falling') : Boolean(sts?.has?.('falling')))) {
+            return true;
+          }
+        }
+      }
+      if (doc.baseActor?.statuses?.has?.('falling')) return true;
+    } else {
+      const actor = token.actor ?? doc?.actor;
+      if (actor?.statuses?.has?.('falling')) return true;
+      if (doc?.statuses?.has?.('falling')) return true;
+      if (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('falling')) return true;
+      const effects = actor?.effects;
+      if (effects) {
+        const iter = typeof effects.values === 'function' ? effects.values() : (Array.isArray(effects) ? effects : []);
+        for (const eff of iter) {
+          if (!eff || eff.disabled || eff.isSuppressed) continue;
+          if (eff.statuses?.has?.('falling') || eff._id === 'dnd5efalling0000') return true;
+        }
       }
     }
     const docAction = doc?.movementAction ?? doc?._source?.movementAction;
@@ -343,8 +355,7 @@ export function isTokenFalling(token: any): boolean {
 export function getActorSheetFlySpeedFt(token: any): number {
   if (!token) return 0;
   try {
-    const doc = token.document ?? token;
-    const actor = token.actor ?? doc?.actor;
+    const actor = _getTokenActorSafe(token, { allowBaseFallback: true });
     const mov = actor?.system?.attributes?.movement;
     if (!mov) return 0;
     const speeds = mov.speeds ?? mov;
@@ -367,8 +378,7 @@ export function getActorSheetFlySpeedFt(token: any): number {
 export function hasActorSheetFlySpeed(token: any): boolean {
   if (!token) return false;
   try {
-    const doc = token.document ?? token;
-    const actor = token.actor ?? doc?.actor;
+    const actor = _getTokenActorSafe(token, { allowBaseFallback: true });
     if (!actor) return false;
     const mov = actor?.system?.attributes?.movement;
     const canHover = Boolean(mov?.hover);
@@ -688,6 +698,41 @@ export function resolveSupportingSurface(
           sourceType: 'scene',
           sourceId: baseRes.region?.id ?? baseRes.level?.id ?? null
         };
+      } else if (!baseRes && (doc.parent.levels?.size ?? 0) > 0 && typeof doc.parent.getSurfaces === 'function') {
+        // Fallback when `defineSurface` exists only on upper floors/roofs (e.g. Kartograf exports), leaving the lowest
+        // ground level with no explicit surface polygon on its `base` floor: treat its `base` as an implied ground plane.
+        const lvlList: any[] = Array.isArray(doc.parent.levels.contents)
+          ? doc.parent.levels.contents
+          : Array.from(doc.parent.levels.values?.() ?? []);
+        let lowestLvl: any = null;
+        let lowestBase = Infinity;
+        for (let li = 0; li < lvlList.length; li++) {
+          const candLvl = lvlList[li];
+          if (!candLvl) continue;
+          const cBase = Number.isFinite(Number(candLvl.elevation?.base))
+            ? Number(candLvl.elevation.base)
+            : Number(candLvl.elevation?.bottom);
+          if (Number.isFinite(cBase) && cBase < lowestBase) {
+            lowestBase = cBase;
+            lowestLvl = candLvl;
+          }
+        }
+        if (lowestLvl && lowestBase <= elev + 0.05) {
+          const lvlSurfaces: any[] = doc.parent.getSurfaces({ level: lowestLvl, type: 'move' }) ?? [];
+          const hasExplicitBaseFloor = lvlSurfaces.some(
+            (s: any) => Number.isFinite(Number(s?.elevation)) && Number(s.elevation) <= lowestBase + 0.05
+          );
+          if (!hasExplicitBaseFloor) {
+            bestElev = lowestBase;
+            bestSurface = {
+              elevation: lowestBase,
+              level: lowestLvl,
+              region: null,
+              sourceType: 'scene',
+              sourceId: lowestLvl.id ?? null
+            };
+          }
+        }
       }
     } catch { /* ignore */ } finally {
       _inSupportingSurfaceLookup = false;
@@ -719,7 +764,10 @@ export function resolveSupportingSurface(
       if (surfMode === 'ignore' || explicitWalkable === false) continue;
 
       if (hasSceneMoveSurfaces && surfMode !== 'solid' && explicitWalkable !== true) {
-        const occMode = Number(tileDoc.occlusion?.mode) || Number(tileDoc.occlusion?.modes?.size) || 0;
+        const occ = tileDoc.occlusion;
+        const occMode = occ?.modes !== undefined
+          ? (Number(occ.modes?.size) || 0)
+          : (Number(occ?.mode) || 0);
         if (occMode > 0) continue;
       }
 
@@ -778,18 +826,63 @@ export function resolveSupportingSurface(
     }
   }
 
+  // 2.5) Boundless virtual roofs & virtual tiles (streamed directly into `canvas.primary` outside `canvas.tiles.placeables`)
+  const boundless = (globalThis as any).Boundless ?? (globalThis as any).game?.modules?.get?.('boundless')?.api;
+  if (boundless?.active && typeof boundless.getSupportingSurfaceAt === 'function') {
+    try {
+      const bSurf = boundless.getSupportingSurfaceAt(cx, cy, elev, level, rCore);
+      const bElev = Number(bSurf?.elevation);
+      if (bSurf && Number.isFinite(bElev) && bElev <= elev + 0.05 && bElev > bestElev + 0.001) {
+        bestElev = bElev;
+        const bLvl = bSurf.level
+          ?? _resolveRestingLevelForElevation(scene, bElev, level ? [level] : null, level)
+          ?? bestSurface?.level
+          ?? null;
+        bestSurface = {
+          elevation: bElev,
+          level: bLvl,
+          region: null,
+          sourceType: 'tile',
+          sourceId: bSurf.sourceId ?? null,
+          isLargePlatform: bSurf.isLargePlatform !== false
+        };
+      }
+    } catch { /* ignore */ }
+  }
+
   // 3) Other tokens (`canvas.tokens.placeables`) — support on their top surface (`other.elevation + verticalHeight`)
   const tokens: any[] | undefined = ignoreTokens ? undefined : (globalThis as any).canvas?.tokens?.placeables;
   if (Array.isArray(tokens) && tokens.length > 0) {
     const selfId = doc.id ?? null;
     const selfArea = tokW * tokH;
+    const minTestX = cx - rCore;
+    const maxTestX = cx + rCore;
+    const minTestY = cy - rCore;
+    const maxTestY = cy + rCore;
     for (let i = 0; i < tokens.length; i++) {
       const otherTok = tokens[i];
       const otherDoc = otherTok?.document ?? otherTok;
       if (!otherDoc || otherTok?.destroyed || otherTok?.isPreview || otherDoc.hidden) continue;
       if (otherDoc === doc || (selfId && otherDoc.id === selfId)) continue;
+
+      // Fast AABB rejection first: skips ~99.5% of tokens before status/level/alpha checks
+      const ox = Number(otherDoc._source?.x ?? otherDoc.x ?? 0);
+      const oy = Number(otherDoc._source?.y ?? otherDoc.y ?? 0);
+      const owG = Math.abs(Number(otherDoc._source?.width ?? otherDoc.width ?? 1)) || 1;
+      const ohG = Math.abs(Number(otherDoc._source?.height ?? otherDoc.height ?? 1)) || 1;
+      const owPx = owG * gridSize;
+      const ohPx = ohG * gridSize;
+      if (maxTestX < ox || minTestX > ox + owPx || maxTestY < oy || minTestY > oy + ohPx) continue;
+
+      const otherBaseElev = _readTokenRawElevation(otherTok);
+      const otherVertH = getTokenVerticalHeightFt(otherTok, gridDist);
+      const topElev = otherBaseElev + otherVertH;
+      if (!Number.isFinite(topElev) || topElev > elev + 0.05 || topElev <= bestElev + 0.001) continue;
+
       const surfMode = otherDoc.flags?.showstopper?.surfaceMode;
       if (surfMode === 'ignore' || otherDoc.flags?.showstopper?.walkable === false) continue;
+      const otherArea = owPx * ohPx;
+      if (surfMode !== 'solid' && otherArea < selfArea * 0.49) continue;
       if (isTokenFalling(otherTok)) continue;
       // Guard against mutual A <-> B support cycles
       if (selfId && otherTok?._ssSupportCache?.sourceType === 'token' && otherTok._ssSupportCache.sourceId === selfId) continue;
@@ -799,22 +892,6 @@ export function resolveSupportingSurface(
           if (!otherDoc.includedInLevel(level)) continue;
         } catch { /* ignore */ }
       }
-
-      const otherBaseElev = _readTokenRawElevation(otherTok);
-      const otherVertH = getTokenVerticalHeightFt(otherTok, gridDist);
-      const topElev = otherBaseElev + otherVertH;
-      if (!Number.isFinite(topElev) || topElev > elev + 0.05 || topElev <= bestElev + 0.001) continue;
-
-      const owG = Math.abs(Number(otherDoc._source?.width ?? otherDoc.width ?? 1)) || 1;
-      const ohG = Math.abs(Number(otherDoc._source?.height ?? otherDoc.height ?? 1)) || 1;
-      const owPx = owG * gridSize;
-      const ohPx = ohG * gridSize;
-      const otherArea = owPx * ohPx;
-      if (surfMode !== 'solid' && otherArea < selfArea * 0.49) continue;
-
-      const ox = Number(otherDoc._source?.x ?? otherDoc.x ?? 0);
-      const oy = Number(otherDoc._source?.y ?? otherDoc.y ?? 0);
-      if (cx + rCore < ox || cx - rCore > ox + owPx || cy + rCore < oy || cy - rCore > oy + ohPx) continue;
 
       let hitWeight = 0;
       let remainingWeight = 10;
@@ -1204,7 +1281,7 @@ const _movementSpeedConfig = {
  * converted to grid cells per round (where the `30 ft` reference equals `6 cells`).
  */
 export function getActorSheetMovementCells(token: any, actionOverride?: string): number {
-  const mov = token?.actor?.system?.attributes?.movement ?? token?.document?.actor?.system?.attributes?.movement;
+  const mov = _getTokenActorSafe(token, { allowBaseFallback: true })?.system?.attributes?.movement;
   if (!mov) return REFERENCE_ACTOR_SPEED_CELLS;
 
   const rawAct = String(actionOverride ?? token?.document?.movementAction ?? token?.document?._source?.movementAction ?? 'walk')
@@ -1543,20 +1620,39 @@ function _isTokenBlockedByRegionTransition(tok: any): boolean {
 }
 
 /**
+ * Compute adaptive segment progress threshold `readyU` at which the next held-WASD step
+ * should be dispatched so it arrives and chains into `context.chain` right before `u = 1`
+ * without inter-cell pauses (accounting for network RTT and token movement speed).
+ */
+function _getWasdReadyThresholdU(durMs: number): number {
+  const dur = Math.max(80, Number(durMs) || 310);
+  const avgLatency = Math.max(0, Number((globalThis as any).game?.time?.averageLatency) || 0);
+  const rttMs = avgLatency * 2;
+  const leadMs = Math.max(95, Math.min(dur * 0.52, rttMs + 80));
+  return Math.max(0.45, Math.min(0.75, 1 - leadMs / dur));
+}
+
+/**
  * Check whether a token is ready to accept the next WASD step:
  *  - for an explicit single tap (`isExplicitTap = true`), allow chaining/redirecting much earlier (`u >= 0.35`)
  *    so rapid key taps are never dropped;
- *  - for held-key auto-repeat (`isExplicitTap = false`), feed the next step at `u >= 0.76`
- *    so it arrives right as the current cell finishes without queuing extra steps after key release.
+ *  - for held-key auto-repeat (`isExplicitTap = false`), wait until no next step is already queued in `context.chain`
+ *    and feed the next step at `u >= _getWasdReadyThresholdU(dur)` so it chains seamlessly at `u = 1`
+ *    without pauses or queued overshoot after key release.
  */
 function _isTokenReadyForNextWasdStep(tok: any, isExplicitTap = false): boolean {
   if (!tok) return false;
   if (_isTokenBlockedByRegionTransition(tok)) return false;
-  if (!isExplicitTap && tok._preventKeyboardMovement) return false;
+  if (!isExplicitTap) {
+    if (tok._preventKeyboardMovement) return false;
+    if (tok._ssMoveHasChain) return false;
+  }
   const hasTrackU = tok._ssMoveTrackU !== undefined && tok._ssMoveTrackU !== null;
   if (!tok._ssActiveMoveAnim && !hasTrackU) return true;
   const u = hasTrackU ? Number(tok._ssMoveTrackU) : Number(tok._ssJumpState?.u ?? 1);
-  return u >= (isExplicitTap ? 0.35 : 0.76);
+  if (isExplicitTap) return u >= 0.35;
+  const dur = Number(tok._ssMoveAnimDurMs) || 310;
+  return u >= _getWasdReadyThresholdU(dur);
 }
 
 /**
@@ -1583,16 +1679,27 @@ function _dispatchWasdStepNow(explicitDirs?: string[], isExplicitTap = false): b
 
     const controlled = Array.isArray(layer.controlled) ? layer.controlled : [];
     if (!controlled.length) return false;
-    if (!controlled.some((t: any) => _isTokenReadyForNextWasdStep(t, isExplicitTap))) return false;
+    const readyCheck = isExplicitTap
+      ? controlled.some((t: any) => _isTokenReadyForNextWasdStep(t, true))
+      : controlled.every((t: any) => _isTokenReadyForNextWasdStep(t, false));
+    if (!readyCheck) return false;
 
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const sampleTok = controlled[0];
     const grid = c?.dimensions?.size ?? c?.grid?.size ?? 100;
-    const stepDur = isTokenInFlyMode(sampleTok)
-      ? computeFlyDurationMs(grid, grid, undefined, { token: sampleTok, keyboard: true })
-      : computeWalkDurationMs(grid, grid, undefined, { token: sampleTok, keyboard: true });
-    // Minimal debounce for explicit taps (55 ms), or 65% of single-cell duration for held auto-repeat
-    const minInterval = isExplicitTap ? 55 : Math.max(110, Math.round(stepDur * 0.65));
+    const stepDist = (dx && dy) ? grid * Math.SQRT2 : grid;
+    let stepDur = 0;
+    for (const tok of controlled) {
+      const tokAction = String(tok?.document?.movementAction ?? tok?.document?._source?.movementAction ?? 'walk').trim() || 'walk';
+      const dur = isJumpActionName(tokAction)
+        ? computeJumpDurationMs(stepDist, grid, undefined, { token: tok })
+        : (isTokenInFlyMode(tok)
+          ? computeFlyDurationMs(stepDist, grid, undefined, { token: tok, keyboard: true })
+          : computeWalkDurationMs(stepDist, grid, undefined, { token: tok, action: tokAction, keyboard: true }));
+      if (dur > stepDur) stepDur = dur;
+    }
+    // Minimal debounce for explicit taps (55 ms), or adaptive threshold matching `_getWasdReadyThresholdU` for held auto-repeat
+    const adaptiveMin = Math.round(stepDur * Math.max(0.35, _getWasdReadyThresholdU(stepDur) - 0.12));
+    const minInterval = isExplicitTap ? 55 : Math.max(70, adaptiveMin);
     if (_lastWasdDispatchMs > 0 && (now - _lastWasdDispatchMs) < minInterval) return false;
 
     if (isExplicitTap) {
@@ -1636,6 +1743,7 @@ function _tickWasdRepeatPump() {
     _stopWasdRepeatPump();
     return;
   }
+  if (_wasdFirstStepTimer !== null) return;
   _dispatchWasdStepNow();
 }
 
@@ -1795,19 +1903,46 @@ export function isKeyboardMovement(token: any, options: any = {}): boolean {
  * Smooth calibrated progress curve `p(u)` over `u ∈ [0..1]` with boundary velocities `v0` (at `u = 0`), `v1` (at `u = 1`),
  * and path length in grid cells `cells`:
  *  - `v0 = 0, v1 = 0`: C²-smoothed trapezoidal velocity profile where ease-in and ease-out ramps
- *    span a fixed physical distance (`rampCells`, ~0.22–0.32 cells at start and end)
- *    while the main cruise segment runs at nearly constant velocity (`dp/du ≈ 1`),
- *    avoiding the 1.77x mid-drag speed spike of a naive ease-in-out curve;
- *  - `v0 = 0, v1 = 1`: smooth acceleration from rest up to cruise velocity `1.0` by the end of the cell (first WASD step);
+ *    span a fixed physical distance (`rampCells`, ~0.16–0.32 cells at start and end)
+ *    while the main cruise segment runs at nearly constant velocity (`dp/du ≈ 1`);
+ *  - `v0 = 0, v1 = 1`: C²-smooth acceleration over the exact same `rampCells` launch distance up to cruise velocity `1.0`
+ *    (matching drag takeoff identically);
  *  - `v0 = 1, v1 = 1`: seamless constant-speed glide (`p(u) === u`, `paceOffset === 0`) while WASD remains held;
- *  - `v0 = 1, v1 = 0`: smooth inertial deceleration from `1.0` to a full stop when WASD is released.
+ *  - `v0 = 1, v1 = 0`: exact mirror C²-smooth deceleration over the last `rampCells` distance to a full stop
+ *    (matching drag braking identically without a mid-cell cubic speed spike).
  */
+function _accelRampProgress(u: number, r: number): number {
+  const vPeak = 1 + r;
+  if (u <= r) {
+    const t = u / r;
+    const t3 = t * t * t;
+    const t4 = t3 * t;
+    return r * vPeak * (t3 - 0.5 * t4);
+  }
+  const rem = Math.max(1e-6, 1 - r);
+  const s = (u - r) / rem;
+  const s3 = s * s * s;
+  const s4 = s3 * s;
+  return 0.5 * r * vPeak + rem * (vPeak * s - r * (s3 - 0.5 * s4));
+}
+
+function _accelRampVelocity(u: number, r: number): number {
+  const vPeak = 1 + r;
+  if (u <= r) {
+    const t = u / r;
+    return vPeak * (3 * t * t - 2 * t * t * t);
+  }
+  const rem = Math.max(1e-6, 1 - r);
+  const s = (u - r) / rem;
+  return vPeak - r * (3 * s * s - 2 * s * s * s);
+}
+
 function _hermiteProgress(u: number, v0: number, v1: number, cells = 1, rampCells = 0.28): number {
   const s0 = Math.max(0, Math.min(1.6, Number(v0) || 0));
   const s1 = Math.max(0, Math.min(1.6, Number(v1) || 0));
+  const c = Math.max(0.25, Number(cells) || 1);
   if (s0 < 1e-4 && s1 < 1e-4) {
-    const c = Math.max(0.5, Number(cells) || 1);
-    const r = Math.max(0.02, Math.min(0.32, rampCells / c));
+    const r = Math.max(0.02, Math.min(0.32, rampCells / Math.max(0.5, c)));
     const vCruise = 1 / (1 - r);
     if (u <= r) {
       const t = u / r;
@@ -1826,14 +1961,18 @@ function _hermiteProgress(u: number, v0: number, v1: number, cells = 1, rampCell
   if (Math.abs(s0 - 1) < 1e-4 && Math.abs(s1 - 1) < 1e-4) {
     return u;
   }
-  // Instant first-frame response on the initial WASD step (`v0 < 0.35, v1 >= 0.8`):
-  // launch with a brisk initial slope (`minStart = 0.42`) instead of a zero Hermite derivative
-  // so the token visibly moves on the very first frame after pressing a key
-  const effS0 = (s0 < 0.42 && s1 >= 0.8) ? 0.42 : s0;
+  if (s0 < 1e-4 && Math.abs(s1 - 1) < 1e-4) {
+    const r = Math.max(0.04, Math.min(0.32, rampCells / c));
+    return Math.max(0, Math.min(1, _accelRampProgress(u, r)));
+  }
+  if (Math.abs(s0 - 1) < 1e-4 && s1 < 1e-4) {
+    const r = Math.max(0.04, Math.min(0.32, rampCells / c));
+    return Math.max(0, Math.min(1, 1 - _accelRampProgress(1 - u, r)));
+  }
   const u2 = u * u;
   const u3 = u2 * u;
   // h10(u)*v0 + h01(u)*1 + h11(u)*v1
-  const h = (u3 - 2 * u2 + u) * effS0 + (-2 * u3 + 3 * u2) + (u3 - u2) * s1;
+  const h = (u3 - 2 * u2 + u) * s0 + (-2 * u3 + 3 * u2) + (u3 - u2) * s1;
   return Math.max(0, Math.min(1, h));
 }
 
@@ -1841,9 +1980,9 @@ function _hermiteProgress(u: number, v0: number, v1: number, cells = 1, rampCell
 function _hermiteVelocity(u: number, v0: number, v1: number, cells = 1, rampCells = 0.28): number {
   const s0 = Math.max(0, Math.min(1.6, Number(v0) || 0));
   const s1 = Math.max(0, Math.min(1.6, Number(v1) || 0));
+  const c = Math.max(0.25, Number(cells) || 1);
   if (s0 < 1e-4 && s1 < 1e-4) {
-    const c = Math.max(0.5, Number(cells) || 1);
-    const r = Math.max(0.02, Math.min(0.32, rampCells / c));
+    const r = Math.max(0.02, Math.min(0.32, rampCells / Math.max(0.5, c)));
     const vCruise = 1 / (1 - r);
     if (u <= r) {
       const t = u / r;
@@ -1858,9 +1997,47 @@ function _hermiteVelocity(u: number, v0: number, v1: number, cells = 1, rampCell
   if (Math.abs(s0 - 1) < 1e-4 && Math.abs(s1 - 1) < 1e-4) {
     return 1;
   }
-  const effS0 = (s0 < 0.42 && s1 >= 0.8) ? 0.42 : s0;
+  if (s0 < 1e-4 && Math.abs(s1 - 1) < 1e-4) {
+    const r = Math.max(0.04, Math.min(0.32, rampCells / c));
+    return _accelRampVelocity(u, r);
+  }
+  if (Math.abs(s0 - 1) < 1e-4 && s1 < 1e-4) {
+    const r = Math.max(0.04, Math.min(0.32, rampCells / c));
+    return _accelRampVelocity(1 - u, r);
+  }
   const u2 = u * u;
-  return (3 * u2 - 4 * u + 1) * effS0 + (-6 * u2 + 6 * u) + (3 * u2 - 2 * u) * s1;
+  return (3 * u2 - 4 * u + 1) * s0 + (-6 * u2 + 6 * u) + (3 * u2 - 2 * u) * s1;
+}
+
+/**
+ * Physically calibrated C² posture/motion envelope over `u ∈ [0..1]`:
+ * ramps in over `envCells` at segment start (`startHold -> 1`), holds steady `1.0` across multi-cell drags
+ * and continuous WASD cell boundaries, and ramps out over the final `envCells` on arrival or key release.
+ */
+function _computeMoveEnvelope(
+  u: number,
+  startHold: number,
+  endHold: number,
+  cells: number,
+  envCells = 0.26,
+  releaseU = -1
+): number {
+  const c = Math.max(0.5, Number(cells) || 1);
+  const span = Math.max(0.03, Math.min(0.28, envCells / c));
+  if (u <= 0) return startHold;
+  if (u >= 1) return releaseU >= 0 ? 0 : endHold;
+  const inPart = u < span ? (startHold + (1 - startHold) * _smootherstep(u / span)) : 1;
+  if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
+    const fadeStart = Math.max(releaseU, 1 - span);
+    if (u <= fadeStart) return inPart;
+    const baseAtFade = fadeStart < span
+      ? (startHold + (1 - startHold) * _smootherstep(fadeStart / span))
+      : 1;
+    const tRel = Math.max(0, Math.min(1, (u - fadeStart) / Math.max(1e-4, 1 - fadeStart)));
+    return baseAtFade * (1 - _smootherstep(tRel));
+  }
+  const outPart = u > (1 - span) ? (1 + (endHold - 1) * _smootherstep((u - (1 - span)) / span)) : 1;
+  return Math.min(inPart, outPart);
 }
 
 export interface JumpFrameState {
@@ -1879,42 +2056,8 @@ export interface JumpFrameState {
   tiltAngle: number;
   shadowScale: number;
   shadowAlpha: number;
-  alphaMult?: number;
-}
-
-type StyleProfileInput = ResolvedMovementProfile | MovementStyleProfile | null | undefined;
-
-function _unwrapStyleProfile(input: StyleProfileInput): {
-  profile: MovementStyleProfile;
-  limpIntensity: number;
-  cadenceJitter: number;
-  ampJitter: number;
-  isDefaultStandard: boolean;
-} {
-  if (!input) {
-    return {
-      profile: MOVEMENT_STYLE_PROFILES.standard,
-      limpIntensity: 0,
-      cadenceJitter: 1,
-      ampJitter: 1,
-      isDefaultStandard: true
-    };
-  }
-  if ('profile' in input) {
-    const p = input.profile ?? MOVEMENT_STYLE_PROFILES.standard;
-    const limp = Math.max(0, Math.min(1, Number(input.limpIntensity) || 0));
-    const cad = Number(input.cadenceJitter) || 1;
-    const amp = Number(input.ampJitter) || 1;
-    const isStd = p.id === 'standard' && input.actionMode === 'walk' && limp <= 0 && Math.abs(cad - 1) < 1e-4 && Math.abs(amp - 1) < 1e-4;
-    return { profile: p, limpIntensity: limp, cadenceJitter: cad, ampJitter: amp, isDefaultStandard: isStd };
-  }
-  return {
-    profile: input,
-    limpIntensity: 0,
-    cadenceJitter: 1,
-    ampJitter: 1,
-    isDefaultStandard: input.id === 'standard'
-  };
+  stepPhase?: number;
+  forwardLean?: number;
 }
 
 /* --------------------- Frame Curves: Jump, Air-Jump, Fly, Hover, Fall & Walk --------------------- */
@@ -1937,8 +2080,7 @@ export function computeJumpFrame(
     gridSize = 100,
     tokenSize = 100,
     endInAir = false,
-    endInFalling = false,
-    styleProfile = null
+    endInFalling = false
   }: {
     dx?: number;
     dy?: number;
@@ -1946,7 +2088,6 @@ export function computeJumpFrame(
     tokenSize?: number;
     endInAir?: boolean;
     endInFalling?: boolean;
-    styleProfile?: StyleProfileInput;
   } = {}
 ): JumpFrameState {
   const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
@@ -2012,16 +2153,10 @@ export function computeJumpFrame(
     arcFactor = Math.pow(parabola, 0.82) * (0.85 + 0.15 * envelope);
   }
 
-  const { profile: stProf, isDefaultStandard } = _unwrapStyleProfile(styleProfile);
-  const arcMult = isDefaultStandard ? 1 : stProf.jumpArcMult;
-  const sqMult = isDefaultStandard ? 1 : stProf.jumpSquashMult;
-  const strMult = isDefaultStandard ? 1 : stProf.jumpStretchMult;
-  const tiltMult = isDefaultStandard ? 1 : stProf.jumpTiltMult;
-
   const arcHeight = Math.min(
     Math.max(g * 0.44, tsize * 0.36, dist * 0.32),
     Math.max(g * 1.55, tsize * 1.25)
-  ) * arcMult;
+  );
 
   const horizRatio = dist > 1 ? Math.abs(dx) / dist : 1;
   const vertRatio = dist > 1 ? Math.abs(dy) / dist : 0;
@@ -2035,79 +2170,70 @@ export function computeJumpFrame(
 
   // 3) C²-smooth Squash & Stretch + airborne altitude perspective scale
   //    (when a jump ends in mid-air `endInAir = true`, settle weightlessly at the apex instead of slamming into an invisible floor)
-  const peakBoost = Math.min(0.32, Math.max(0.18, 0.15 + (dist / (g * 4.8)) * 0.15)) * (0.75 + 0.25 * arcMult);
+  const peakBoost = Math.min(0.32, Math.max(0.18, 0.15 + (dist / (g * 4.8)) * 0.15));
   const airScaleX = 1 + peakBoost;
   const airScaleY = (1 + peakBoost) * 1.04;
   const finalScaleX = endInAir && endInFalling ? (1 - 0.056 * 0.65) : 1.00;
   const finalScaleY = endInAir && endInFalling ? (1 + 0.056) : 1.00;
 
-  const crouchX = 1 + 0.13 * sqMult;
-  const crouchY = Math.max(0.68, 1 - 0.14 * sqMult);
-  const takeoffX = Math.max(0.75, 1 - 0.09 * strMult);
-  const takeoffY = 1 + (0.13 + peakBoost * 0.30) * strMult;
-  const preLandX = Math.max(0.78, 1 - 0.07 * strMult);
-  const preLandY = 1 + (0.09 + peakBoost * 0.15) * strMult;
-  const landX = 1 + 0.15 * sqMult;
-  const landY = Math.max(0.68, 1 - 0.15 * sqMult);
-
   const scaleX = endInAir
     ? _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, crouchX],
-        [0.19, takeoffX],
+        [0.08, 1.13],
+        [0.19, 0.91],
         [0.52, airScaleX],
         [0.82, 0.97],
         [1.00, finalScaleX]
       ])
     : _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, crouchX],                   // deep pre-jump crouch (squash)
-        [0.19, takeoffX],                  // upward takeoff stretch
+        [0.08, 1.13],                      // deep pre-jump crouch (squash)
+        [0.19, 0.91],                      // upward takeoff stretch
         [0.48, airScaleX],                 // arc apex — closest perspective approach to camera
-        [0.77, preLandX],                  // pre-touchdown stretch
-        [0.89, landX],                     // shock-absorbing landing squash
-        [0.95, 1 - 0.03 * sqMult],         // subtle elastic rebound overshoot
+        [0.77, 0.93],                      // pre-touchdown stretch
+        [0.89, 1.15],                      // shock-absorbing landing squash
+        [0.95, 0.97],                      // subtle elastic rebound overshoot
         [1.00, 1.00]
       ]);
 
   const scaleY = endInAir
     ? _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, crouchY],
-        [0.19, takeoffY],
+        [0.08, 0.86],
+        [0.19, 1.13 + peakBoost * 0.30],
         [0.52, airScaleY],
         [0.82, 1.05],
         [1.00, finalScaleY]
       ])
     : _evalKeyframes(u, [
         [0.00, 1.00],
-        [0.08, crouchY],                   // deep pre-jump crouch
-        [0.19, takeoffY],                  // upward takeoff stretch
+        [0.08, 0.86],                      // deep pre-jump crouch
+        [0.19, 1.13 + peakBoost * 0.30],   // upward takeoff stretch
         [0.48, airScaleY],                 // arc apex
-        [0.77, preLandY],                  // stretch along descent trajectory
-        [0.89, landY],                     // touchdown compression
-        [0.95, 1 + 0.04 * sqMult],         // elastic upward rebound
+        [0.77, 1.09 + peakBoost * 0.15],   // stretch along descent trajectory
+        [0.89, 0.85],                      // touchdown compression
+        [0.95, 1.04],                      // elastic upward rebound
         [1.00, 1.00]
       ]);
 
   // 4) Smooth dynamic body pitch/lean
   const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-  const maxTiltDeg = Math.min(11.0, Math.max(5.5, (dist / g) * 2.5)) * tiltMult;
+  const maxTiltDeg = Math.min(11.0, Math.max(5.5, (dist / g) * 2.5));
   const tiltAngle = endInAir
     ? _evalKeyframes(u, [
         [0.00, 0],
-        [0.08, -3.5 * tiltMult * dirSign],
+        [0.08, -3.5 * dirSign],
         [0.26, maxTiltDeg * dirSign],
         [0.62, maxTiltDeg * 0.25 * dirSign],
         [1.00, 0]
       ])
     : _evalKeyframes(u, [
         [0.00, 0],
-        [0.08, -3.5 * tiltMult * dirSign],   // slight wind-up lean back during crouch
-        [0.24, maxTiltDeg * dirSign],        // forward-upward lean on takeoff
-        [0.49, 0],                           // level out across the apex
+        [0.08, -3.5 * dirSign],               // slight wind-up lean back during crouch
+        [0.24, maxTiltDeg * dirSign],         // forward-upward lean on takeoff
+        [0.49, 0],                            // level out across the apex
         [0.75, -maxTiltDeg * 0.85 * dirSign], // forward pitch during descent
-        [0.89, 2.8 * tiltMult * dirSign],    // absorb forward momentum on touchdown
+        [0.89, 2.8 * dirSign],                // absorb forward momentum on touchdown
         [1.00, 0]
       ]);
 
@@ -2384,8 +2510,7 @@ export function computeFlyFrame(
     releaseU = -1,
     releaseProgress = 0,
     releaseVelocity = 1,
-    releaseTilt,
-    styleProfile = null
+    releaseTilt
   }: {
     dx?: number;
     dy?: number;
@@ -2402,7 +2527,6 @@ export function computeFlyFrame(
     releaseProgress?: number;
     releaseVelocity?: number;
     releaseTilt?: number;
-    styleProfile?: StyleProfileInput;
   } = {}
 ): JumpFrameState {
   const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
@@ -2413,9 +2537,6 @@ export function computeFlyFrame(
   const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
   const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
   const initLiftOff = Number(startLiftOffset) || 0;
-  const { profile: flyStyle, isDefaultStandard: flyDefault } = _unwrapStyleProfile(styleProfile);
-  const bankMult = flyDefault ? 1 : flyStyle.flyBankMult;
-  const soarAmpMult = flyDefault ? 1 : flyStyle.flyHoverAmp;
 
   const baseHoverHeight = Math.min(g * 0.28, tsize * 0.24);
   const steadyTooltipHoverLift = baseHoverHeight + tsize * 0.05;
@@ -2423,33 +2544,46 @@ export function computeFlyFrame(
   const cells = Math.max(1, dist / g);
 
   const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-  // Distance-invariant bank angle (5.8° peak * style bankMult, ~4.76° during cruise) regardless of flight span
-  const maxBankDeg = dist >= 4 ? 5.8 * bankMult : 0;
+  // Distance-invariant bank angle (5.8° peak, ~4.76° during cruise) regardless of flight span
+  const maxBankDeg = dist >= 4 ? 5.8 : 0;
   const cruiseTilt = maxBankDeg * 0.82 * dirSign;
   const tilt0 = Number.isFinite(Number(startTilt)) ? Number(startTilt) : (v0 * cruiseTilt);
   const tilt1 = Number.isFinite(Number(endTilt)) ? Number(endTilt) : (v1 * cruiseTilt);
 
+  const startHold = Math.min(1, v0);
+  const endHold = Math.min(1, releaseU >= 0 ? 0 : v1);
+  const isAloftCruise = dist >= 4 && sh >= 0.8 && eh >= 0.8;
+  const airTransitionFactor = Math.max(0, 1 - Math.min(sh, eh) * 0.82);
+  // Distance-invariant `soarHeight` independent of total flight `dist`
+  const soarHeight = Math.min(g * 0.34, tsize * 0.30) * airTransitionFactor;
+
   if (u <= 0 || u >= 1) {
     const isEnd = u >= 1;
     const hEnd = isEnd ? eh : sh;
+    const bEnv = isEnd ? endHold : startHold;
+    const boundarySoar = isAloftCruise ? bEnv : 0;
     const extraStartLift = isEnd ? 0 : initLiftOff;
     const endTiltVal = isEnd ? (releaseU >= 0 ? 0 : tilt1) : tilt0;
+    const totalLiftB = baseHoverHeight * hEnd + soarHeight * boundarySoar - extraStartLift;
+    const scaleB = 1 + 0.10 * hEnd + 0.045 * boundarySoar * airTransitionFactor;
+    const shScaleB = Math.max(0.48, 1 - 0.24 * hEnd - 0.10 * boundarySoar * airTransitionFactor);
+    const shAlphaB = Math.max(0, (0.32 * hEnd + 0.04 * boundarySoar) * (1 - 0.16 * boundarySoar * airTransitionFactor));
     return {
       u,
       flightProgress: isEnd ? 1 : 0,
-      arcFactor: hEnd * 0.45,
+      arcFactor: Math.max(0, Math.min(1, 0.42 * hEnd + 0.32 * boundarySoar * airTransitionFactor)),
       paceOffsetX: 0,
       paceOffsetY: 0,
       offsetX: 0,
-      offsetY: -baseHoverHeight * hEnd + extraStartLift,
-      steadyLiftY: -steadyTooltipHoverLift * hEnd,
-      steadyCenterY: -baseHoverHeight * hEnd + extraStartLift,
-      steadyScale: 1 + 0.10 * hEnd,
-      scaleX: 1 + 0.10 * hEnd,
-      scaleY: 1 + 0.10 * hEnd,
+      offsetY: -totalLiftB,
+      steadyLiftY: -(steadyTooltipHoverLift * hEnd + soarHeight * boundarySoar),
+      steadyCenterY: -totalLiftB,
+      steadyScale: scaleB,
+      scaleX: scaleB,
+      scaleY: scaleB,
       tiltAngle: endTiltVal,
-      shadowScale: 1 - 0.24 * hEnd,
-      shadowAlpha: 0.32 * hEnd
+      shadowScale: shScaleB,
+      shadowAlpha: shAlphaB
     };
   }
 
@@ -2514,7 +2648,7 @@ export function computeFlyFrame(
 
   // 1) Aerodynamic horizontal progress:
   //    - point-to-point flight (`v0 = 0, v1 = 0`): gentle liftoff, brisk cruise, and smooth braking;
-  //    - continuous WASD flight (`v1 = 1`): smooth ramp-up on the first cell and constant glide across cell boundaries;
+  //    - continuous WASD flight (`v1 = 1`): identical ramp-up on the first cell and constant glide across cell boundaries;
   //    - mid-segment WASD release (`releaseU >= 0 && u > releaseU`):
   //      smooth braking from `(releaseU, releaseProgress, releaseVelocity)` to a full stop at `u = 1`.
   let flightProgress: number;
@@ -2526,7 +2660,7 @@ export function computeFlyFrame(
     } else {
       const t = Math.max(0, Math.min(1, (u - releaseU) / span));
       const scaledV0 = Math.max(0.15, Math.min(1.6, (releaseVelocity * span) / remP));
-      flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0);
+      flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0, Math.max(0.25, cells * remP), 0.28);
     }
   } else {
     flightProgress = _hermiteProgress(u, v0, v1, cells, 0.28);
@@ -2536,21 +2670,15 @@ export function computeFlyFrame(
   const paceOffsetX = dx * paceDelta;
   const paceOffsetY = dy * paceDelta;
 
-  // 2) Hover altitude and clean aerodynamic glide envelope (no multi-wave stepping `wingWave` or X sway):
+  // 2) Hover altitude and clean aerodynamic glide envelope:
   const sU = _smootherstep(u);
   const sinEnv = Math.sin(u * Math.PI);
   const hoverBaseline = sh * (1 - sU) + eh * sU;
   const hoverFactor = sh > 0.05 || eh > 0.05 ? hoverBaseline : Math.pow(sinEnv, 0.55);
-  const soarEnv = sinEnv * sinEnv;
-  // When already cruising aloft (`sh >= 0.85 && eh >= 0.85`), glide level at altitude
-  // instead of bobbing up and down on every grid cell.
-  const isContinuousStep = (v0 > 0.4 || v1 > 0.4) && sh >= 0.8 && eh >= 0.8;
-  const airTransitionFactor = isContinuousStep
-    ? 0
-    : Math.max(0, 1 - Math.min(sh, eh) * 0.82);
-
-  // Distance-invariant `soarHeight` independent of total flight `dist`
-  const soarHeight = Math.min(g * 0.34, tsize * 0.30) * airTransitionFactor * soarAmpMult;
+  // For aloft flight (`sh >= 0.8 && eh >= 0.8`), use the continuous motion envelope so drag and held WASD
+  // share the exact same subtle cruise lift and scale without per-cell bobbing.
+  const moveEnv = _computeMoveEnvelope(u, startHold, endHold, cells, 0.28, releaseU);
+  const soarEnv = isAloftCruise ? moveEnv : (sinEnv * sinEnv);
 
   // Smoothly decay initial idle-hover phase offset `startLiftOffset` to zero without a startup pop
   const startLiftDecay = initLiftOff * (1 - sU);
@@ -2570,24 +2698,33 @@ export function computeFlyFrame(
 
   // 4) Smooth aerodynamic bank/lean along the flight heading:
   //    - if WASD is released mid-step (`releaseU >= 0 && u > releaseU`), smoothly return bank from `releaseTilt` to `0`;
-  //    - if movement continues (`v1 > 0`), ease into `tilt1` and hold it across cell boundaries without resetting to 0;
+  //    - if movement continues (`v1 > 0`), ease into `tilt1` over the same `0.35`-cell lead as drag and hold across boundaries;
   //    - for a standalone flight (`v0 = 0, v1 = 0`), lean in over the first ~0.35 cells,
   //      hold a steady cruise bank along the path, and level out smoothly on arrival.
   let tiltAngle: number;
+  const bankLeadU = Math.min(0.45, 0.35 / cells);
   if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
-    const tRel = Math.max(0, Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)));
+    const fadeStart = Math.max(releaseU, 1 - bankLeadU);
     const rTilt = Number.isFinite(Number(releaseTilt)) ? Number(releaseTilt) : cruiseTilt;
-    tiltAngle = rTilt * (1 - _smootherstep(tRel));
+    if (u <= fadeStart) {
+      tiltAngle = rTilt;
+    } else {
+      const tRel = Math.max(0, Math.min(1, (u - fadeStart) / Math.max(1e-4, 1 - fadeStart)));
+      tiltAngle = rTilt * (1 - _smootherstep(tRel));
+    }
   } else if (v0 > 0.05 || v1 > 0.05) {
     if (v0 < 0.2 && v1 >= 0.5) {
-      // WASD launch from rest: ease smoothly into cruise bank `tilt1`
-      tiltAngle = tilt0 + (tilt1 - tilt0) * _smootherstep(Math.min(1, u / 0.65));
+      // WASD launch from rest: match drag bank-in over `0.35` cells into cruise bank `tilt1`
+      tiltAngle = tilt0 + (tilt1 - tilt0) * _smootherstep(Math.min(1, u / bankLeadU));
     } else if (v0 >= 0.5 && v1 < 0.2) {
-      // Smooth braking at end of step (key was already released before the step began)
-      tiltAngle = tilt0 * (1 - _smootherstep(u));
+      // Smooth braking at end of step: hold bank through cruise and level out over the final `0.35` cells like drag
+      const outStart = 1 - bankLeadU;
+      tiltAngle = u <= outStart
+        ? tilt0
+        : tilt0 * (1 - _smootherstep((u - outStart) / Math.max(1e-4, bankLeadU)));
     } else {
       // Continuous inter-cell cruise glide (including smooth heading transitions when turning with WASD)
-      tiltAngle = tilt0 + (tilt1 - tilt0) * sU;
+      tiltAngle = tilt0 + (tilt1 - tilt0) * _smootherstep(Math.min(1, u / 0.45));
     }
   } else {
     const tIn = Math.min(0.26, 0.35 / cells);
@@ -2603,7 +2740,8 @@ export function computeFlyFrame(
 
   // 5) Diffused ground shadow beneath the flying token
   const shadowScale = Math.max(0.48, 1 - 0.24 * hoverFactor - 0.10 * soarEnv * airTransitionFactor);
-  const shadowAlpha = Math.max(0, (0.32 * hoverFactor + 0.04 * sinEnv) * (1 - 0.16 * soarEnv * airTransitionFactor));
+  const shadowPulse = isAloftCruise ? moveEnv : sinEnv;
+  const shadowAlpha = Math.max(0, (0.32 * hoverFactor + 0.04 * shadowPulse) * (1 - 0.16 * soarEnv * airTransitionFactor));
 
   return {
     u,
@@ -2984,10 +3122,14 @@ export function computeWalkFrame(
     startSpeed = 0,
     endSpeed = 0,
     stepParity = 1,
+    stepPhaseOffset = 0,
+    continuousPhase = false,
     releaseU = -1,
     releaseProgress = 0,
     releaseVelocity = 1,
-    styleProfile = null
+    releaseStepPhase = -1,
+    targetEndStepPhase = -1,
+    startLean
   }: {
     dx?: number;
     dy?: number;
@@ -2996,39 +3138,52 @@ export function computeWalkFrame(
     startSpeed?: number;
     endSpeed?: number;
     stepParity?: number;
+    stepPhaseOffset?: number;
+    continuousPhase?: boolean;
     releaseU?: number;
     releaseProgress?: number;
     releaseVelocity?: number;
-    styleProfile?: StyleProfileInput;
+    releaseStepPhase?: number;
+    targetEndStepPhase?: number;
+    startLean?: number;
   } = {}
 ): JumpFrameState {
   const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
-  if (u <= 0 || u >= 1) {
-    return {
-      u,
-      flightProgress: u >= 1 ? 1 : 0,
-      arcFactor: 0,
-      paceOffsetX: 0,
-      paceOffsetY: 0,
-      offsetX: 0,
-      offsetY: 0,
-      steadyLiftY: 0,
-      scaleX: 1,
-      scaleY: 1,
-      tiltAngle: 0,
-      shadowScale: 1,
-      shadowAlpha: 0,
-      alphaMult: 1
-    };
-  }
-
   const g = Math.max(20, Number(gridSize) || 100);
   const tsize = Math.max(20, Number(tokenSize) || g);
   const dist = Math.hypot(dx, dy);
-  if (dist < 4) {
+  const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
+  const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
+  const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
+  const rawCells = dist / g;
+  const cells = Math.max(1, rawCells);
+
+  const endStopped = releaseU >= 0 ? 1 : (1 - Math.min(1, v1));
+  const startHold = Math.min(1, v0);
+  const endHold = Math.min(1, releaseU >= 0 ? 0 : v1);
+  const phase0 = Math.max(0, Number(stepPhaseOffset) || 0);
+  const isContinuous = Boolean(continuousPhase) || v0 > 0.05 || v1 > 0.05;
+
+  // At true rest boundaries (`u = 0` from standstill, `u = 1` at full stop, or zero-distance), return clean neutral state.
+  // For active continuous cell boundaries (`startHold > 0` at `u = 0` or `endHold > 0` at `u = 1`), fall through to the
+  // unified formula so `u = 1` of cell N and `u = 0` of cell N+1 match bit-for-bit with zero discontinuity.
+  if (dist < 4 || (u <= 0 && startHold <= 0.001) || (u >= 1 && endHold <= 0.001)) {
+    const isEnd = u >= 1 && dist >= 4;
+    let restPhase = phase0;
+    if (isEnd) {
+      if (!isContinuous) {
+        restPhase = Math.max(1, Math.round(rawCells));
+      } else if (targetEndStepPhase > 0) {
+        restPhase = targetEndStepPhase;
+      } else {
+        const refPhase = releaseStepPhase >= 0 ? releaseStepPhase : phase0;
+        const minEnd = Math.ceil(refPhase + 0.05);
+        restPhase = Math.max(minEnd, Math.round(phase0 + rawCells));
+      }
+    }
     return {
       u,
-      flightProgress: u,
+      flightProgress: isEnd ? 1 : 0,
       arcFactor: 0,
       paceOffsetX: 0,
       paceOffsetY: 0,
@@ -3040,17 +3195,16 @@ export function computeWalkFrame(
       tiltAngle: 0,
       shadowScale: 1,
       shadowAlpha: 0,
-      alphaMult: 1
+      stepPhase: restPhase,
+      forwardLean: 0
     };
   }
 
-  const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
-  const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
-  const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
-  const cells = Math.max(1, dist / g);
-
-  const { profile: p, limpIntensity, cadenceJitter, ampJitter, isDefaultStandard } = _unwrapStyleProfile(styleProfile);
-  const rampCells = 0.16 * p.rampMult;
+  // Continuous physically-calibrated motion envelope:
+  // identical ramp-in/ramp-out distance (`0.26` cells) for both multi-cell drag and held WASD,
+  // holding steady `1.0` across WASD cell boundaries.
+  const moveEnv = _computeMoveEnvelope(u, startHold, endHold, cells, 0.26, releaseU);
+  const rampCells = 0.16;
 
   // 1) Horizontal progress:
   let flightProgress: number;
@@ -3062,137 +3216,88 @@ export function computeWalkFrame(
     } else {
       const t = Math.max(0, Math.min(1, (u - releaseU) / span));
       const scaledV0 = Math.max(0.15, Math.min(1.6, (releaseVelocity * span) / remP));
-      flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0);
+      flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0, Math.max(0.25, cells * remP), rampCells);
     }
   } else {
     flightProgress = _hermiteProgress(u, v0, v1, cells, rampCells);
   }
 
   const paceDelta = flightProgress - u;
-  let paceOffsetX = dx * paceDelta;
-  let paceOffsetY = dy * paceDelta;
+  const paceOffsetX = dx * paceDelta;
+  const paceOffsetY = dy * paceDelta;
 
-  // 2) Step cadence scaled by personality profile & deterministic squad jitter
-  const steps = Math.max(1, Math.round((dist / g) * p.stepRate * cadenceJitter));
-  const stepPhase = u * steps;
-  const stepIdx = Math.min(steps - 1, Math.floor(stepPhase));
-  let localU = stepPhase - stepIdx; // [0..1] within the current step
+  // 2) Continuous distance-proportional step cadence (1 step per grid cell) matching multi-cell drag across WASD boundaries
+  let stepPhase: number;
+  if (!isContinuous) {
+    const steps = Math.max(1, Math.round(rawCells));
+    stepPhase = u * steps;
+  } else if (releaseU >= 0 && releaseU < 0.98 && u > releaseU && releaseStepPhase >= 0) {
+    const projectedEnd = phase0 + rawCells;
+    const minEnd = Math.ceil(releaseStepPhase + 0.05);
+    const endPhase = targetEndStepPhase > 0
+      ? targetEndStepPhase
+      : Math.max(minEnd, Math.round(projectedEnd));
+    const tRel = Math.max(0, Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)));
+    stepPhase = releaseStepPhase + (endPhase - releaseStepPhase) * tRel;
+  } else if (endHold < 0.5 && releaseU < 0) {
+    const projectedEnd = phase0 + rawCells;
+    const minEnd = Math.ceil(phase0 + 0.15);
+    const endPhase = targetEndStepPhase > 0
+      ? targetEndStepPhase
+      : Math.max(minEnd, Math.round(projectedEnd));
+    stepPhase = phase0 + u * (endPhase - phase0);
+  } else {
+    stepPhase = phase0 + u * rawCells;
+  }
+
+  const stepIdx = Math.floor(stepPhase);
+  const localU = stepPhase - stepIdx; // [0..1) within the current step
   const footSign = ((stepIdx % 2 === 0) ? 1 : -1) * parity;
 
-  // Mechanical / climbing staccato phase shaping: brisk snap followed by brief weight lock
-  if (p.mode === 'staccato' && p.staccatoSnap > 0) {
-    const snap = Math.max(0, Math.min(0.85, p.staccatoSnap));
-    const smoothStep = localU * localU * (3 - 2 * localU);
-    const sharpStep = Math.pow(smoothStep, 0.72);
-    localU = localU * (1 - snap) + sharpStep * snap;
-  }
-
-  // Asymmetric injury limp on one side (`footSign < 0`)
-  const isLimpingSide = limpIntensity > 0.01 && footSign < 0;
-  const limpLiftScale = isLimpingSide ? (1 - 0.42 * limpIntensity) : (limpIntensity > 0.01 ? 1 + 0.12 * limpIntensity : 1);
-  const limpSquashScale = isLimpingSide ? (1 + 0.95 * limpIntensity) : 1;
-
   // Single-step foot-lift envelope
-  const rawSin = Math.sin(localU * Math.PI);
-  const stepSin = p.stepPower !== 1 ? Math.pow(Math.max(0, rawSin), p.stepPower) : rawSin;
+  const stepSin = Math.sin(localU * Math.PI);
   const stepArch = stepSin * (0.85 + 0.15 * stepSin);
-  const baseStepHeight = Math.min(g * 0.088, tsize * 0.078);
-  const stepHeight = baseStepHeight * p.liftMult * ampJitter * limpLiftScale;
-
-  // Subtle drag/hesitation along path when putting weight on the injured leg
-  if (isLimpingSide && p.mode !== 'glide') {
-    const limpDrag = Math.sin(localU * Math.PI) * g * 0.045 * limpIntensity;
-    const ux = dx / dist;
-    const uy = dy / dist;
-    paceOffsetX -= ux * limpDrag;
-    paceOffsetY -= uy * limpDrag;
-  }
+  const stepHeight = Math.min(g * 0.088, tsize * 0.078);
 
   // Soft shock-absorbing `settle dip` on initial push-off (`v0 === 0`) and final foot plant (`v1 === 0`)
-  const dipStartSpan = Math.min(0.22, (0.18 * Math.max(0.8, p.rampMult)) / cells);
-  const dipEndSpan = Math.min(0.25, (0.20 * Math.max(0.8, p.rampMult)) / cells);
+  const dipStartSpan = Math.min(0.22, 0.18 / cells);
+  const dipEndSpan = Math.min(0.25, 0.20 / cells);
+  const effDipEndSpan = releaseU >= 0 ? Math.min(dipEndSpan, Math.max(0.04, 1 - releaseU)) : dipEndSpan;
   const startDipEnv = (1 - Math.min(1, v0)) * Math.sin(Math.min(1, u / dipStartSpan) * Math.PI) * (u < dipStartSpan ? 1 : 0);
-  const endStopped = releaseU >= 0 ? 1 : (1 - Math.min(1, v1));
-  const endDipEnv = endStopped * Math.sin(Math.max(0, (u - (1 - dipEndSpan)) / dipEndSpan) * Math.PI) * (u > (1 - dipEndSpan) ? 1 : 0);
+  const endDipEnv = endStopped * Math.sin(Math.max(0, (u - (1 - effDipEndSpan)) / effDipEndSpan) * Math.PI) * (u > (1 - effDipEndSpan) ? 1 : 0);
 
-  const dipAmount = baseStepHeight * 0.16 * p.dipMult * (startDipEnv + endDipEnv);
+  const dipAmount = stepHeight * 0.16 * (startDipEnv + endDipEnv);
 
-  // Continuous-safe envelope for posture changes (crouch / hover glide) across WASD segments
-  const edgeFade = Math.sin(u * Math.PI);
-  const holdStart = Math.min(1, v0) * (1 - _smootherstep(Math.min(1, u / 0.25)));
-  const holdEnd = Math.min(1, endStopped ? 0 : v1) * _smootherstep(Math.max(0, (u - 0.75) / 0.25));
-  const postureEnv = Math.max(Math.min(1, edgeFade * 2.1), holdStart, holdEnd);
+  const liftY = stepHeight * stepArch - dipAmount;
+  const offsetX = paceOffsetX;
+  const offsetY = paceOffsetY - liftY;
+  const steadyLiftY = paceOffsetY;
 
-  const hoverLift = p.hoverFloat > 0
-    ? Math.min(g, tsize) * p.hoverFloat * (postureEnv + 0.16 * Math.sin(stepPhase * Math.PI * 2) * edgeFade)
-    : 0;
-  const crouchDrop = p.crouchOffsetY !== 0 ? Math.min(g, tsize) * p.crouchOffsetY * postureEnv : 0;
-
-  // Lateral sinusoidal wave perpendicular to heading (used by `ooze`, `swim`, `ghost`)
-  let lateralOffsetX = 0;
-  let lateralOffsetY = 0;
-  if (p.lateralWave > 0 && dist > 4) {
-    const wave = Math.sin(stepPhase * Math.PI * 2) * Math.min(g, tsize) * p.lateralWave * edgeFade * ampJitter;
-    lateralOffsetX = (-dy / dist) * wave;
-    lateralOffsetY = (dx / dist) * wave;
-  }
-
-  const liftY = stepHeight * stepArch - dipAmount + hoverLift - crouchDrop;
-  const offsetX = paceOffsetX + lateralOffsetX;
-  const offsetY = paceOffsetY - liftY + lateralOffsetY;
-  const steadyLiftY = paceOffsetY - hoverLift + crouchDrop;
-
-  // 3) Elastic gait Squash & Stretch + Slither + Crouch
+  // 3) Elastic gait Squash & Stretch
   const contactWave = Math.cos(localU * Math.PI * 2); // +1 on ground contact, -1 at mid-step apex
-  const stepSquash = (contactWave * 0.016 * p.squashMult * limpSquashScale * edgeFade) + (startDipEnv + endDipEnv) * 0.014 * p.dipMult;
-  const stepStretch = stepArch * 0.022 * p.stretchMult;
-  let scaleX = 1 + stepSquash - stepArch * 0.008 * p.stretchMult;
-  let scaleY = 1 - stepSquash * 0.90 + stepStretch;
+  const stepSquash = (contactWave * 0.016 * moveEnv) + (startDipEnv + endDipEnv) * 0.014;
+  const stepStretch = stepArch * 0.022;
+  const scaleX = 1 + stepSquash - stepArch * 0.008;
+  const scaleY = 1 - stepSquash * 0.90 + stepStretch;
 
-  if (p.slitherSquash > 0) {
-    const dirAbsX = Math.abs(dx) / dist;
-    const dirAbsY = Math.abs(dy) / dist;
-    const axisBias = dirAbsX * dirAbsX - dirAbsY * dirAbsY; // +1 horiz, -1 vert
-    const pulse = Math.sin(stepPhase * Math.PI * 2) * p.slitherSquash * edgeFade * ampJitter;
-    const along = 1 + pulse;
-    const across = 1 - pulse * 0.78;
-    const horizFactor = 0.5 + 0.5 * axisBias;
-    scaleX *= horizFactor * along + (1 - horizFactor) * across;
-    scaleY *= (1 - horizFactor) * along + horizFactor * across;
-  }
-
-  if (p.crouchScaleX !== 1 || p.crouchScaleY !== 1) {
-    scaleX *= 1 + (p.crouchScaleX - 1) * postureEnv;
-    scaleY *= 1 + (p.crouchScaleY - 1) * postureEnv;
-  }
-
-  // 4) Dynamic body sway & forward lean
+  // 4) Dynamic body sway & forward lean (smoothly interpolates lean on WASD direction reversals)
   const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
-  const forwardLean = dirSign * 1.8 * p.leanMult * edgeFade;
-  let strideSway = footSign * 2.8 * p.swayMult * stepSin * ampJitter;
-  if (p.mode === 'slither') {
-    strideSway = Math.cos(stepPhase * Math.PI * 2) * 3.2 * p.swayMult * edgeFade * ampJitter;
-  } else if (p.mode === 'glide') {
-    strideSway = Math.sin(stepPhase * Math.PI * 2) * 2.0 * p.swayMult * edgeFade;
-  }
-  const limpTiltBias = isLimpingSide ? (-3.6 * limpIntensity * stepSin * dirSign) : 0;
-  const tiltAngle = forwardLean + strideSway + limpTiltBias;
+  const targetForwardLean = dirSign * 1.8 * moveEnv;
+  const hasStartLean = startHold > 0.05 && Number.isFinite(Number(startLean));
+  const forwardLean = hasStartLean
+    ? (Number(startLean) + (targetForwardLean - Number(startLean)) * _smootherstep(Math.min(1, u / 0.35)))
+    : targetForwardLean;
+  const strideSway = footSign * 2.8 * stepSin;
+  const tiltAngle = forwardLean + strideSway;
 
-  // 5) Contact shadow beneath the walking token
-  const airNorm = p.hoverFloat > 0 ? Math.min(1, p.hoverFloat * 3.5 * postureEnv) : 0;
-  const shadowScale = Math.max(0.55, 1 - 0.10 * stepArch - 0.18 * airNorm);
-  const shadowAlpha = isDefaultStandard
-    ? 0.22 * edgeFade * (1 - 0.25 * stepArch)
-    : (p.mode === 'glide'
-        ? 0.10 * edgeFade
-        : 0.22 * edgeFade * (1 - 0.25 * stepArch) * (p.mode === 'slither' ? 0.65 : 1));
-
-  const alphaMult = p.alphaDip > 0 ? Math.max(0.45, 1 - p.alphaDip * postureEnv) : 1;
+  // 5) Contact shadow beneath the walking token (steady across WASD boundaries, zero per-cell flicker)
+  const shadowScale = Math.max(0.55, 1 - 0.10 * stepArch);
+  const shadowAlpha = 0.22 * moveEnv * (1 - 0.25 * stepArch);
 
   return {
     u,
     flightProgress,
-    arcFactor: Math.max(stepArch * 0.22, airNorm * 0.35),
+    arcFactor: stepArch * 0.22,
     paceOffsetX,
     paceOffsetY,
     offsetX,
@@ -3203,7 +3308,8 @@ export function computeWalkFrame(
     tiltAngle,
     shadowScale,
     shadowAlpha,
-    alphaMult
+    stepPhase,
+    forwardLean
   };
 }
 
@@ -3366,6 +3472,7 @@ export function computeElevationPerspective(
   const deltaElevation = tokElev - obsElev;
   const deltaCells = deltaElevation / gridDist;
   const groundCells = options.isGroundedOnSurface ? 0 : (Math.max(0, relTokElev) / gridDist);
+  const belowCells = Math.max(0, -relTokElev) / gridDist;
   const shadowCells = options.isGroundedOnSurface ? 0 : (Math.max(0, tokElev - surfElev) / gridDist);
   const obsCells = Math.max(0, relObsElev) / gridDist;
 
@@ -3384,10 +3491,13 @@ export function computeElevationPerspective(
     cameraOcclusionAlpha = 1 - tOcc * occHeightGate;
   }
 
-  // 2) `worldScale` with dynamic 3D camera looming, lift above the shadow, and ground-shadow perspective
+  // 2) `worldScale` with dynamic 3D camera looming (or subtle depth shrink below `baseElev`), lift above the shadow, and ground-shadow perspective
   const groundHighNorm = _altitudeNorm(groundCells);
   const shadowHighNorm = shadowCells === groundCells ? groundHighNorm : _altitudeNorm(shadowCells);
-  const { worldScale, loomCurve, loomGate } = _computeWorldScaleAtAltitude(groundCells, relTokElev, cameraAltitudeFt);
+  const { worldScale: aboveWorldScale, loomCurve, loomGate } = _computeWorldScaleAtAltitude(groundCells, relTokElev, cameraAltitudeFt);
+  const worldScale = groundCells > 0
+    ? aboveWorldScale
+    : (belowCells > 0 ? (1 / (1 + 0.22 * Math.tanh(belowCells / 10))) : 1);
   const shadowScaleMult = 1 - 0.48 * shadowHighNorm;
   const shadowAlphaMult = 1 - 0.54 * shadowHighNorm;
 
@@ -3403,14 +3513,14 @@ export function computeElevationPerspective(
   const perspectiveScale = worldScale * cameraZoom;
 
   // 4) Optical `Depth of Field` (background + foreground + near-lens bokeh):
-  //    starts cleanly above 20 ft so low altitudes stay sharp, and gently softens high-altitude planes.
-  const zoomAperture = Math.max(0.75, Math.min(1.18, Math.pow(clampedCamScale, 0.24)));
+  //    starts cleanly above 20 ft so low altitudes stay sharp, and caps softly (~1.35 px) so tactical grids and ground tokens remain readable even at 120+ ft.
+  const zoomAperture = Math.max(0.75, Math.min(1.05, Math.pow(clampedCamScale, 0.20)));
   let bgDofBlurPx = 0;
   if (deltaCells < 0) {
     const dShift = Math.max(0, -deltaCells - 4.0);
     if (dShift > 0) {
-      const dq = dShift / 12;
-      bgDofBlurPx = 2.15 * Math.tanh((dq * dq * 1.20) / (0.55 + dq)) * zoomAperture;
+      const dq = dShift / 10;
+      bgDofBlurPx = 1.35 * Math.tanh((dq * dq * 1.45) / (0.45 + dq)) * zoomAperture;
     }
   }
   let fgPlaneBlurPx = 0;
@@ -3418,15 +3528,19 @@ export function computeElevationPerspective(
     const uShift = Math.max(0, deltaCells - 8.0);
     if (uShift > 0) {
       const uq = uShift / 14;
-      fgPlaneBlurPx = 0.60 * Math.tanh((uq * uq * 1.0) / (0.62 + uq)) * zoomAperture;
+      fgPlaneBlurPx = 0.45 * Math.tanh((uq * uq * 1.0) / (0.62 + uq)) * zoomAperture;
     }
   }
   let nearLensBlurPx = 0;
   if (rho > 0.70 && bokehHeightGate > 0) {
     const tBokeh = _smootherstep(Math.min(1, (rho - 0.70) / (1.05 - 0.70)));
-    nearLensBlurPx = 2.6 * (tBokeh * tBokeh * 0.35 + tBokeh * 0.65) * bokehHeightGate;
+    nearLensBlurPx = 2.2 * (tBokeh * tBokeh * 0.35 + tBokeh * 0.65) * bokehHeightGate;
   }
-  const dofBlurPx = Math.max(bgDofBlurPx, fgPlaneBlurPx + nearLensBlurPx);
+  // Smoothly clear DoF on macro/orbital zooms (`scale < 0.22`, e.g. Boundless world maps) so continental views stay crisp
+  const macroDofFade = rawCamScale < 0.22
+    ? _smootherstep(Math.max(0, Math.min(1, (rawCamScale - 0.10) / 0.12)))
+    : 1;
+  const dofBlurPx = Math.max(bgDofBlurPx, fgPlaneBlurPx + nearLensBlurPx) * macroDofFade;
 
   // 5) Live radial 3D parallax relative to `cameraCenter` with linear onset at low flight altitudes
   let parallaxOffsetX = 0;
@@ -3479,7 +3593,6 @@ const _activeJumpTokens = new Set<any>();
 const _hoveringTokens = new Set<any>();
 const _elevAnimatingTokens = new Set<any>();
 const _perspectiveTokens = new Set<any>();
-const _perspectiveTiles = new Set<any>();
 const _dofFilteredObjects = new Set<any>();
 let _hoverTickerAttached = false;
 let _lastHoverTickMs = 0;
@@ -3513,22 +3626,21 @@ function _getActiveObserverToken(): any | null {
     : controlled[controlled.length - 1];
 }
 
-function _resolveBaseScale(placeable: any): { x: number; y: number } {
-  if (placeable?._ssJumpState?.baseScaleX != null && placeable?._ssJumpState?.baseScaleY != null) {
-    return { x: placeable._ssJumpState.baseScaleX, y: placeable._ssJumpState.baseScaleY };
+function _resolveBaseScale(token: any): { x: number; y: number } {
+  if (token?._ssJumpState?.baseScaleX != null && token?._ssJumpState?.baseScaleY != null) {
+    return { x: token._ssJumpState.baseScaleX, y: token._ssJumpState.baseScaleY };
   }
-  const persp = placeable?._ssPerspState ?? placeable?._ssTilePerspState;
-  if (persp?.baseScaleX != null && persp?.baseScaleY != null) {
-    return { x: persp.baseScaleX, y: persp.baseScaleY };
+  if (token?._ssPerspState?.baseScaleX != null && token?._ssPerspState?.baseScaleY != null) {
+    return { x: token._ssPerspState.baseScaleX, y: token._ssPerspState.baseScaleY };
   }
-  if (placeable?._ssBaseScaleX != null && placeable?._ssBaseScaleY != null) {
-    return { x: placeable._ssBaseScaleX, y: placeable._ssBaseScaleY };
+  if (token?._ssBaseScaleX != null && token?._ssBaseScaleY != null) {
+    return { x: token._ssBaseScaleX, y: token._ssBaseScaleY };
   }
-  const sx = placeable?.mesh?.scale?.x ?? 1;
-  const sy = placeable?.mesh?.scale?.y ?? 1;
-  if (placeable) {
-    placeable._ssBaseScaleX = sx;
-    placeable._ssBaseScaleY = sy;
+  const sx = token?.mesh?.scale?.x ?? 1;
+  const sy = token?.mesh?.scale?.y ?? 1;
+  if (token) {
+    token._ssBaseScaleX = sx;
+    token._ssBaseScaleY = sy;
   }
   return { x: sx, y: sy };
 }
@@ -4241,6 +4353,471 @@ function _flushFinalAltitudePanSync() {
   }
 }
 
+/* --------------------- Airborne Token Selection Camera Auto-Positioning --------------------- */
+
+export interface AirborneCameraTargetPlan {
+  needsAdjust: boolean;
+  needsPan: boolean;
+  needsZoom: boolean;
+  x: number;
+  y: number;
+  scale: number;
+  projectedScale: number;
+  maxVisibleScale: number;
+  desiredCamZoom: number;
+}
+
+interface AirborneCameraTween {
+  token: any;
+  x: number | null;
+  y: number | null;
+  maxScale: number | null;
+  desiredBaseScale: number | null;
+  lastPivotX: number;
+  lastPivotY: number;
+  lastScale: number;
+  stalledFrames: number;
+}
+
+let _airborneCameraTarget: AirborneCameraTween | null = null;
+let _airborneCameraPendingToken: any = null;
+let _airborneCameraMicrotaskQueued = false;
+
+/**
+ * Maximum camera zoom (`canvas.stage.scale.x`) at which an airborne token at `relTokElev` above the level floor
+ * (when viewed as the active observer) stays comfortably below the near-lens bokeh (`rho <= 0.70`) and
+ * camera occlusion fade-out (`rho <= 0.80`) thresholds, ensuring `cameraOcclusionAlpha === 1` and sharp focus.
+ */
+export function computeMaxVisibleAirborneScale(
+  relTokElev: number,
+  gridDist: number = 5,
+  targetRho: number = 0.68
+): number {
+  if (!(relTokElev > 0.05)) return 4.0;
+  const gDist = Math.max(0.5, Number(gridDist) || 5);
+  const groundCells = relTokElev / gDist;
+  if (groundCells <= 4.0) return 4.0;
+  const rhoCap = Math.max(0.45, Math.min(0.78, Number(targetRho) || 0.68));
+  const neededLensDistFt = relTokElev * (1 / rhoCap - 0.48);
+  if (!(neededLensDistFt > 0)) return 4.0;
+  const baseLensFt = 92 * (gDist / 5);
+  const rawMaxScale = Math.pow(baseLensFt / neededLensDistFt, 1 / 1.30);
+  return Math.max(0.22, Math.min(4.0, rawMaxScale));
+}
+
+function _getViewportScreenSize(cv: any): { width: number; height: number } | null {
+  const dims = cv?.screenDimensions;
+  if (Array.isArray(dims) && Number(dims[0]) > 0 && Number(dims[1]) > 0) {
+    return { width: Number(dims[0]), height: Number(dims[1]) };
+  }
+  const screen = cv?.app?.screen ?? cv?.app?.renderer?.screen;
+  if (screen && Number(screen.width) > 0 && Number(screen.height) > 0) {
+    return { width: Number(screen.width), height: Number(screen.height) };
+  }
+  if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+    return { width: window.innerWidth, height: window.innerHeight };
+  }
+  return null;
+}
+
+function _getRightSidebarOcclusionPx(viewportWidth: number): number {
+  try {
+    if (typeof document === 'undefined') return 0;
+    const sidebar = document.getElementById('sidebar');
+    if (!sidebar) return 0;
+    if (sidebar.classList?.contains('collapsed')) return 0;
+    const rect = sidebar.getBoundingClientRect?.();
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return 0;
+    if (rect.left > viewportWidth * 0.5 && rect.width < viewportWidth * 0.45) {
+      return Math.max(0, Math.min(viewportWidth * 0.4, viewportWidth - rect.left));
+    }
+  } catch { /* ignore in headless environments */ }
+  return 0;
+}
+
+function _cancelExternalCameraPan(cv: any, cancelPanXY: boolean, cancelScale: boolean) {
+  if (!cancelPanXY && !cancelScale) return;
+  if (cancelPanXY) {
+    try {
+      (globalThis as any).foundry?.canvas?.animation?.CanvasAnimation?.terminateAnimation?.('canvas.animatePan');
+    } catch { /* ignore */ }
+    if (canZoomZoomStage(cv)) {
+      _inInternalAltitudePan = true;
+      try {
+        cv.pan({
+          x: Number(cv.stage.pivot.x) || 0,
+          y: Number(cv.stage.pivot.y) || 0,
+          scale: Number(cv.stage.scale.x) || 1
+        });
+      } catch { /* ignore */ } finally {
+        _inInternalAltitudePan = false;
+      }
+    }
+  }
+  if (cancelScale) {
+    (globalThis as any).showstopper?.smoothCamera?.cancelZoom?.();
+  }
+}
+
+/**
+ * Compute whether selecting an airborne `token` requires repositioning and/or zooming out the camera
+ * so that the token becomes unobstructed (`cameraOcclusionAlpha === 1`, sharp focus) and fully visible inside the viewport.
+ */
+export function computeAirborneCameraTarget(
+  token: any,
+  options: {
+    viewportWidth?: number;
+    viewportHeight?: number;
+    sidebarWidth?: number;
+  } = {}
+): AirborneCameraTargetPlan | null {
+  if (!token || token.destroyed || token.isPreview) return null;
+  if (!getTokenMovementSetting('vertical')) return null;
+  if ((globalThis as any).Boundless?.isCameraFlying) return null;
+
+  const cv = (globalThis as any).canvas;
+  if (!canZoomZoomStage(cv)) return null;
+
+  const tokElev = _readTokenRawElevation(token);
+  const baseElev = getViewedLevelBaseElevation();
+  const relTokElev = tokElev - baseElev;
+  const surfElev = _resolveTokenFloorSurfaceElev(token, tokElev, baseElev);
+  const clearance = tokElev - surfElev;
+  const isAirborne = relTokElev > 0.05 && (clearance > 0.05 || (Number(token._ssHoverBlend) || 0) > 0.01);
+  if (!isAirborne) return null;
+
+  const grid = cv?.grid?.size ?? 100;
+  const sceneDist = Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5;
+  const tokenW = Number(token.w) || ((Math.abs(token.document?.width ?? 1) || 1) * grid);
+  const tokenH = Number(token.h) || ((Math.abs(token.document?.height ?? 1) || 1) * grid);
+  const tokenSize = Math.max(tokenW, tokenH);
+  const linearCenter = token.center ?? {
+    x: (Number(token.document?.x) || 0) + tokenW * 0.5,
+    y: (Number(token.document?.y) || 0) + tokenH * 0.5
+  };
+
+  const curPivot = {
+    x: Number(cv.stage.pivot.x) || 0,
+    y: Number(cv.stage.pivot.y) || 0
+  };
+  const curScale = Math.max(0.002, Number(cv.stage.scale.x) || 1);
+  const zoomEnabled = getTokenMovementSetting('verticalCameraZoom');
+  const bgElev = Number.isFinite(Number(cv?.primary?.background?.elevation))
+    ? Number(cv.primary.background.elevation)
+    : baseElev;
+  const targetGroundPersp = computeElevationPerspective(bgElev, tokElev, {
+    gridSize: grid,
+    gridDistance: sceneDist,
+    tokenSize: grid,
+    hoverBlend: 0,
+    baseElevation: baseElev
+  });
+  const desiredCamZoom = zoomEnabled ? targetGroundPersp.cameraZoom : 1;
+  const prevApplied = _appliedAltitudeCameraZoom || 1;
+  const projectedScale = curScale * (desiredCamZoom / prevApplied);
+
+  const maxVisibleScale = computeMaxVisibleAirborneScale(relTokElev, sceneDist, 0.68);
+  let needsZoom = projectedScale > maxVisibleScale + 0.005;
+  let targetScale = needsZoom ? maxVisibleScale : projectedScale;
+
+  if (typeof cv._constrainView === 'function') {
+    try {
+      const constrainedScale = Number(cv._constrainView({
+        x: curPivot.x,
+        y: curPivot.y,
+        scale: targetScale
+      })?.scale);
+      if (Number.isFinite(constrainedScale) && constrainedScale > 0) {
+        targetScale = constrainedScale;
+      }
+    } catch { /* ignore */ }
+  }
+  if (needsZoom && targetScale >= projectedScale - 0.005) {
+    needsZoom = false;
+  }
+
+  const vp = (options.viewportWidth && options.viewportHeight)
+    ? { width: Number(options.viewportWidth), height: Number(options.viewportHeight) }
+    : _getViewportScreenSize(cv);
+
+  const targetPersp = computeElevationPerspective(tokElev, tokElev, {
+    gridSize: grid,
+    gridDistance: sceneDist,
+    tokenSize,
+    baseElevation: baseElev,
+    surfaceElevation: surfElev,
+    isGroundedOnSurface: false,
+    hoverBlend: 1,
+    cameraScale: targetScale,
+    tokenCenter: linearCenter,
+    cameraCenter: curPivot
+  });
+  const hoverLiftY = Number.isFinite(Number(token._ssJumpState?.steadyLiftY))
+    ? Number(token._ssJumpState.steadyLiftY)
+    : (Number.isFinite(Number(token._ssJumpState?.offsetY))
+        ? Number(token._ssJumpState.offsetY)
+        : (isTokenInFlyMode(token) && getTokenMovementSetting('fly')
+            ? computeIdleHoverFrame(1, 0, { gridSize: grid, tokenSize, verticalBoost: 0 }).steadyLiftY
+            : 0));
+
+  let needsPan = false;
+  let targetX = curPivot.x;
+  let targetY = curPivot.y;
+
+  if (vp && vp.width > 0 && vp.height > 0) {
+    const sidebarW = options.sidebarWidth !== undefined
+      ? Math.max(0, Number(options.sidebarWidth) || 0)
+      : _getRightSidebarOcclusionPx(vp.width);
+    const visX = linearCenter.x + targetPersp.parallaxOffsetX;
+    const visY = linearCenter.y + targetPersp.perspectiveOffsetY + targetPersp.parallaxOffsetY + hoverLiftY;
+    const visHalfW = tokenW * 0.5 * targetPersp.worldScale;
+    const visHalfH = tokenH * 0.5 * targetPersp.worldScale;
+
+    const safeLeft = Math.min(96, vp.width * 0.07);
+    const safeRight = Math.max(safeLeft + 100, vp.width - sidebarW - Math.min(72, vp.width * 0.05));
+    const safeTop = Math.min(84, vp.height * 0.08);
+    const safeBottom = Math.max(safeTop + 100, vp.height - Math.min(96, vp.height * 0.09));
+
+    const sLeft = vp.width * 0.5 + (visX - visHalfW - curPivot.x) * targetScale;
+    const sRight = vp.width * 0.5 + (visX + visHalfW - curPivot.x) * targetScale;
+    const sTop = vp.height * 0.5 + (visY - visHalfH - curPivot.y) * targetScale;
+    const sBottom = vp.height * 0.5 + (visY + visHalfH - curPivot.y) * targetScale;
+
+    const isFullyVisible = sLeft >= safeLeft && sRight <= safeRight && sTop >= safeTop && sBottom <= safeBottom;
+    if (!isFullyVisible) {
+      const focusX = linearCenter.x + (sidebarW * 0.5) / Math.max(0.05, targetScale);
+      const focusY = linearCenter.y + (targetPersp.perspectiveOffsetY + hoverLiftY) * 0.65;
+      let rawTargetX = focusX;
+      let rawTargetY = focusY;
+      if (typeof cv._constrainView === 'function') {
+        try {
+          const constrained = cv._constrainView({ x: rawTargetX, y: rawTargetY, scale: targetScale });
+          if (Number.isFinite(constrained?.x)) rawTargetX = Number(constrained.x);
+          if (Number.isFinite(constrained?.y)) rawTargetY = Number(constrained.y);
+        } catch { /* ignore */ }
+      }
+      if (Math.hypot(rawTargetX - curPivot.x, rawTargetY - curPivot.y) >= 2) {
+        needsPan = true;
+        targetX = rawTargetX;
+        targetY = rawTargetY;
+      }
+    }
+  }
+
+  return {
+    needsAdjust: needsPan || needsZoom,
+    needsPan,
+    needsZoom,
+    x: targetX,
+    y: targetY,
+    scale: targetScale,
+    projectedScale,
+    maxVisibleScale,
+    desiredCamZoom
+  };
+}
+
+/**
+ * Ensure the camera smoothly zooms out above and/or pans to an airborne `token` so it becomes clearly visible
+ * (`cameraOcclusionAlpha === 1`, sharp focus, and fully within the viewport).
+ */
+export function ensureAirborneTokenVisible(
+  token: any,
+  options: {
+    immediate?: boolean;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    sidebarWidth?: number;
+  } = {}
+): boolean {
+  const plan = computeAirborneCameraTarget(token, options);
+  if (!plan || !plan.needsAdjust) {
+    if (_airborneCameraTarget && _airborneCameraTarget.token === token) {
+      _airborneCameraTarget = null;
+    }
+    return false;
+  }
+
+  const cv = (globalThis as any).canvas;
+  if (!canZoomZoomStage(cv)) return false;
+
+  _cancelExternalCameraPan(cv, plan.needsPan, plan.needsZoom);
+
+  const ticker = _getTicker();
+  if (options.immediate || !ticker || typeof ticker.add !== 'function') {
+    _airborneCameraTarget = null;
+    const tokElev = _readTokenRawElevation(token);
+    _targetObserverElevation = tokElev;
+    _currentObserverElevation = tokElev;
+    _appliedAltitudeCameraZoom = plan.desiredCamZoom;
+    _pendingFinalAltitudePanSync = false;
+    _inInternalAltitudePan = true;
+    try {
+      cv.pan({
+        x: plan.needsPan ? plan.x : (Number(cv.stage.pivot.x) || 0),
+        y: plan.needsPan ? plan.y : (Number(cv.stage.pivot.y) || 0),
+        scale: plan.scale,
+        __sstInternal: true
+      });
+    } catch { /* ignore */ } finally {
+      _inInternalAltitudePan = false;
+    }
+    _updateSceneTokensPerspective(false);
+    return true;
+  }
+
+  const desiredBaseScale = plan.needsZoom
+    ? (plan.scale / Math.max(0.05, plan.desiredCamZoom))
+    : null;
+  _airborneCameraTarget = {
+    token,
+    x: plan.needsPan ? plan.x : null,
+    y: plan.needsPan ? plan.y : null,
+    maxScale: plan.needsZoom ? plan.scale : null,
+    desiredBaseScale,
+    lastPivotX: Number(cv.stage.pivot.x) || 0,
+    lastPivotY: Number(cv.stage.pivot.y) || 0,
+    lastScale: Number(cv.stage.scale.x) || 1,
+    stalledFrames: 0
+  };
+  _ensureHoverTicker();
+  return true;
+}
+
+function _scheduleAirborneTokenVisibility(token: any) {
+  _airborneCameraPendingToken = token;
+  if (_airborneCameraMicrotaskQueued) return;
+  _airborneCameraMicrotaskQueued = true;
+  const run = () => {
+    _airborneCameraMicrotaskQueued = false;
+    const pending = _airborneCameraPendingToken;
+    _airborneCameraPendingToken = null;
+    if (!pending || pending.destroyed) return;
+    const activeObs = _getActiveObserverToken();
+    const targetTok = activeObs ?? pending;
+    if (!targetTok || targetTok.destroyed || !targetTok.controlled) return;
+    ensureAirborneTokenVisible(targetTok);
+  };
+  if (typeof queueMicrotask === 'function') {
+    queueMicrotask(run);
+  } else {
+    Promise.resolve().then(run);
+  }
+}
+
+function _stepAirborneCameraTarget(dtSec: number, obsStillMoving: boolean): { moved: boolean; stillMoving: boolean } {
+  const target = _airborneCameraTarget;
+  if (!target) return { moved: false, stillMoving: false };
+  const cv = (globalThis as any).canvas;
+  if ((globalThis as any).Boundless?.isCameraFlying) {
+    _airborneCameraTarget = null;
+    return { moved: false, stillMoving: false };
+  }
+  if (!canZoomZoomStage(cv) || !target.token || target.token.destroyed || !target.token.controlled) {
+    _airborneCameraTarget = null;
+    return { moved: false, stillMoving: false };
+  }
+
+  const curX = Number(cv.stage.pivot.x) || 0;
+  const curY = Number(cv.stage.pivot.y) || 0;
+  const curScale = Math.max(0.002, Number(cv.stage.scale.x) || 1);
+  const appliedZoom = _appliedAltitudeCameraZoom || 1;
+  const factor = 1 - Math.exp(-9.5 * dtSec);
+
+  let nextX = curX;
+  let nextY = curY;
+  let panDone = true;
+  if (target.x !== null && target.y !== null) {
+    const dx = target.x - curX;
+    const dy = target.y - curY;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 1.2) {
+      nextX = target.x;
+      nextY = target.y;
+    } else {
+      nextX = curX + dx * factor;
+      nextY = curY + dy * factor;
+      panDone = false;
+    }
+  }
+
+  let nextScale = curScale;
+  let zoomDone = true;
+  if (target.desiredBaseScale !== null) {
+    const curBaseScale = curScale / appliedZoom;
+    if (curBaseScale <= target.desiredBaseScale + 0.002) {
+      nextScale = Math.min(curScale, target.desiredBaseScale * appliedZoom);
+    } else {
+      const nextBaseScale = curBaseScale + (target.desiredBaseScale - curBaseScale) * factor;
+      nextScale = nextBaseScale * appliedZoom;
+      zoomDone = false;
+    }
+  }
+
+  const transient = !panDone || !zoomDone || obsStillMoving;
+  if (transient && typeof cv._constrainView === 'function') {
+    const constrained = cv._constrainView({ x: nextX, y: nextY, scale: nextScale });
+    const appliedX = Number.isFinite(constrained?.x) ? Number(constrained.x) : nextX;
+    const appliedY = Number.isFinite(constrained?.y) ? Number(constrained.y) : nextY;
+    const appliedS = (Number.isFinite(constrained?.scale) && Number(constrained.scale) > 0)
+      ? Number(constrained.scale)
+      : nextScale;
+    cv.stage.pivot.set(appliedX, appliedY);
+    cv.stage.scale.set(appliedS, appliedS);
+    if (cv.scene?._viewPosition) {
+      cv.scene._viewPosition.x = appliedX;
+      cv.scene._viewPosition.y = appliedY;
+      cv.scene._viewPosition.scale = appliedS;
+    }
+    if (cv.hud?.rendered) {
+      try { cv.hud.align?.(); } catch { /* ignore */ }
+    }
+    try { (globalThis as any).Boundless?.updatePyramid?.(); } catch { /* ignore */ }
+    _pendingFinalAltitudePanSync = true;
+  } else {
+    _pendingFinalAltitudePanSync = false;
+    _inInternalAltitudePan = true;
+    try {
+      cv.pan({
+        x: nextX,
+        y: nextY,
+        scale: nextScale,
+        __sstInternal: true
+      });
+    } catch { /* ignore */ } finally {
+      _inInternalAltitudePan = false;
+    }
+  }
+
+  const actualX = Number(cv.stage.pivot.x) || 0;
+  const actualY = Number(cv.stage.pivot.y) || 0;
+  const actualScale = Number(cv.stage.scale.x) || curScale;
+  const moved =
+    Math.abs(actualX - curX) > 1e-4 ||
+    Math.abs(actualY - curY) > 1e-4 ||
+    Math.abs(actualScale - curScale) > 1e-5;
+
+  target.lastPivotX = actualX;
+  target.lastPivotY = actualY;
+  target.lastScale = actualScale;
+
+  if (!moved && (!panDone || !zoomDone)) {
+    target.stalledFrames += 1;
+    if (target.stalledFrames >= 3) {
+      panDone = true;
+      zoomDone = true;
+    }
+  } else {
+    target.stalledFrames = 0;
+  }
+
+  if (panDone && zoomDone) {
+    _airborneCameraTarget = null;
+    return { moved, stillMoving: false };
+  }
+  return { moved, stillMoving: true };
+}
+
 function _neutralElevationPerspective(tokElev: number, obsElev: number, gridDistance: number): ElevationPerspectiveState {
   const gridDist = Math.max(0.5, Number(gridDistance) || 5);
   const deltaElevation = (Number(tokElev) || 0) - (Number(obsElev) || 0);
@@ -4305,7 +4882,8 @@ function _updateSceneCameraAndDepthOfField(
   const dofAttenuation = observerPersp ? observerPersp.cameraOcclusionAlpha : 1;
 
   // 1) Smooth camera zoom scaling (`canvas.stage.scale`) relative to observer altitude
-  if (applyCameraZoom || (!zoomEnabled && Math.abs((_appliedAltitudeCameraZoom || 1) - 1) > 0.0004)) {
+  const boundlessFlying = Boolean((globalThis as any).Boundless?.isCameraFlying);
+  if (!boundlessFlying && (applyCameraZoom || (!zoomEnabled && Math.abs((_appliedAltitudeCameraZoom || 1) - 1) > 0.0004))) {
     const desiredCamZoom = zoomEnabled ? groundPersp.cameraZoom : 1;
     if (canZoomZoomStage(cv)) {
       const prevApplied = _appliedAltitudeCameraZoom || 1;
@@ -4313,9 +4891,7 @@ function _updateSceneCameraAndDepthOfField(
       if (Math.abs(ratio - 1) > 0.0004) {
         const curScale = Number(cv.stage.scale.x) || 1;
         const nextScale = curScale * ratio;
-        if (typeof window !== 'undefined' && (window as any).__sstTargetScale !== undefined) {
-          (window as any).__sstTargetScale *= ratio;
-        }
+        (globalThis as any).showstopper?.smoothCamera?.scaleGoalBy?.(ratio);
         if (transientTick && typeof cv._constrainView === 'function') {
           const constrained = cv._constrainView({
             x: cv.stage.pivot.x,
@@ -4335,6 +4911,7 @@ function _updateSceneCameraAndDepthOfField(
           if (cv.hud?.rendered) {
             try { cv.hud.align?.(); } catch { /* ignore */ }
           }
+          try { (globalThis as any).Boundless?.updatePyramid?.(); } catch { /* ignore */ }
           _pendingFinalAltitudePanSync = true;
         } else {
           _pendingFinalAltitudePanSync = false;
@@ -4386,6 +4963,8 @@ function _updateSceneCameraAndDepthOfField(
   } else if (primary.foreground && (primary.foreground._ssDofBlurFilter || primary.foreground._ssDofBlurPx)) {
     _setObjectDofBlur(primary.foreground, 0, false);
   }
+  if (Math.abs(observerElevation - baseElev) <= 0.05 && _dofFilteredObjects.size === 0) return;
+
   const children: any[] | undefined = primary.children;
   if (Array.isArray(children)) {
     for (let i = 0; i < children.length; i++) {
@@ -4395,7 +4974,8 @@ function _updateSceneCameraAndDepthOfField(
         if (ch._ssDofBlurFilter || ch._ssDofBlurPx) _setObjectDofBlur(ch, 0, false);
         continue;
       }
-      const chName = String(ch.name || '');
+      const chName = ch.name;
+      if (typeof chName !== 'string' || !chName) continue;
       if (
         chName.startsWith('Tile.') ||
         chName.startsWith('Level.') ||
@@ -4418,7 +4998,7 @@ function _updateSceneCameraAndDepthOfField(
   }
   if (_dofFilteredObjects.size > 0) {
     for (const obj of Array.from(_dofFilteredObjects)) {
-      if (!obj || obj.destroyed) _dofFilteredObjects.delete(obj);
+      if (!obj || obj.destroyed || obj.parent === null) _dofFilteredObjects.delete(obj);
     }
   }
 }
@@ -4427,12 +5007,39 @@ function canZoomZoomStage(cv: any): boolean {
   return Boolean(cv?.stage?.scale && cv?.stage?.pivot && typeof cv?.pan === 'function');
 }
 
+/** Resolve the supporting surface elevation for `token`, clamping safely when below every scene floor. */
+function _resolveTokenFloorSurfaceElev(token: any, tokElev: number, baseElev: number): number {
+  const rawFloorElev = getTokenSupportElevation(token, tokElev);
+  return Number.isFinite(rawFloorElev) ? rawFloorElev : Math.min(baseElev, tokElev);
+}
+
+/** Check whether a scene is a single flat level without `defineSurface` move regions, allowing O(1) base-floor fast-paths. */
+function _canAssumeBaseFloor(cv: any): boolean {
+  try {
+    return (cv?.scene?.levels?.size ?? 1) <= 1 && !(cv?.scene?.getSurfaces?.({ type: 'move' })?.length > 0);
+  } catch {
+    return false;
+  }
+}
+
 /** Apply stationary elevation perspective to a token that does NOT currently have an active jump/fly/walk state (`!token._ssJumpState`). */
-function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspectiveState) {
+function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspectiveState, batchCtx?: {
+  vertEnabled: boolean;
+  blurEnabled: boolean;
+  grid: number;
+  sceneDist: number;
+  baseElev: number;
+  hasLiveStage: boolean;
+  liveCamCenter: { x: number; y: number } | null;
+  obsOccAlpha: number;
+  observerAtBase: boolean;
+  canAssumeBaseFloor: boolean;
+}) {
   const mesh = token?.mesh;
   if (!token || token.destroyed || token.isPreview || !mesh || mesh.destroyed) return;
   if (token._ssJumpState) return;
-  if (!getTokenMovementSetting('vertical')) {
+  const vertEnabled = batchCtx ? batchCtx.vertEnabled : getTokenMovementSetting('vertical');
+  if (!vertEnabled) {
     if (token._ssPerspState || token._ssJumpShadow || mesh._ssDofBlurFilter || mesh._ssDofBlurPx) {
       _clearStationaryPerspectiveForToken(token);
     }
@@ -4440,23 +5047,42 @@ function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspec
   }
 
   const cv = (globalThis as any).canvas;
-  const grid = cv?.grid?.size ?? 100;
-  const sceneDist = Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5;
+  const baseElev = batchCtx ? batchCtx.baseElev : getViewedLevelBaseElevation();
+  const tokElev = _getTokenVisualElevation(token);
+  const observerAtBase = batchCtx ? batchCtx.observerAtBase : (Math.abs(_currentObserverElevation - baseElev) <= 0.05);
+  const canAssumeBaseFloor = batchCtx ? batchCtx.canAssumeBaseFloor : _canAssumeBaseFloor(cv);
+
+  // Safe fast-path: grounded idle token on base elevation of a flat/single-floor level while camera is at base elevation
+  if (
+    observerAtBase &&
+    canAssumeBaseFloor &&
+    Math.abs(tokElev - baseElev) <= 0.05 &&
+    !persp &&
+    !token._ssPerspState &&
+    !token._ssJumpShadow &&
+    !mesh._ssDofBlurFilter &&
+    !(Number(mesh._ssDofBlurPx) > 0.01) &&
+    !(Number(token._ssHoverBlend) > 0.01)
+  ) {
+    return;
+  }
+
+  const grid = batchCtx ? batchCtx.grid : (cv?.grid?.size ?? 100);
+  const sceneDist = batchCtx ? batchCtx.sceneDist : (Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5);
   const wGrids = Math.abs(token.document?.width ?? 1);
   const hGrids = Math.abs(token.document?.height ?? 1);
   const tokenSize = Math.max(wGrids, hGrids) * grid;
-  const tokElev = _getTokenVisualElevation(token);
-  const baseElev = getViewedLevelBaseElevation();
-  const rawFloorElev = getTokenSupportElevation(token, tokElev);
-  const surfElev = Number.isFinite(rawFloorElev) ? rawFloorElev : baseElev;
+  const surfElev = (canAssumeBaseFloor && tokElev <= baseElev + 0.05)
+    ? baseElev
+    : _resolveTokenFloorSurfaceElev(token, tokElev, baseElev);
   const clearance = tokElev - surfElev;
   const isGrounded = clearance <= 0.05 && (Number(token._ssHoverBlend) || 0) <= 0.01;
   const linearCenter = token.center ?? {
     x: (token.document?.x ?? 0) + ((token.w ?? 100) * 0.5),
     y: (token.document?.y ?? 0) + ((token.h ?? 100) * 0.5)
   };
-  const hasLiveStage = canZoomZoomStage(cv);
-  const liveCamCenter = hasLiveStage ? _getCameraCenter() : null;
+  const hasLiveStage = batchCtx ? batchCtx.hasLiveStage : canZoomZoomStage(cv);
+  const liveCamCenter = batchCtx ? batchCtx.liveCamCenter : (hasLiveStage ? _getCameraCenter() : null);
   const p = persp ?? computeElevationPerspective(tokElev, _currentObserverElevation, {
     gridSize: grid,
     gridDistance: sceneDist,
@@ -4477,16 +5103,18 @@ function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspec
   const totalOffY = p.perspectiveOffsetY + p.parallaxOffsetY;
   const isObserverSelf = Boolean(token.controlled || token === _primaryObserverToken);
 
-  const obsOccAlpha = _currentObserverElevation > baseElev + 0.05
-    ? computeElevationPerspective(_currentObserverElevation, _currentObserverElevation, {
-        gridSize: grid,
-        gridDistance: sceneDist,
-        tokenSize,
-        hoverBlend: 1,
-        baseElevation: baseElev
-      }).cameraOcclusionAlpha
-    : 1;
-  const blurEnabled = getTokenMovementSetting('verticalBlur');
+  const obsOccAlpha = batchCtx
+    ? batchCtx.obsOccAlpha
+    : (_currentObserverElevation > baseElev + 0.05
+        ? computeElevationPerspective(_currentObserverElevation, _currentObserverElevation, {
+            gridSize: grid,
+            gridDistance: sceneDist,
+            tokenSize,
+            hoverBlend: 1,
+            baseElevation: baseElev
+          }).cameraOcclusionAlpha
+        : 1);
+  const blurEnabled = batchCtx ? batchCtx.blurEnabled : getTokenMovementSetting('verticalBlur');
   const meshBlurPx = !blurEnabled || p.cameraOcclusionAlpha <= 0.01
     ? 0
     : (isObserverSelf
@@ -4605,166 +5233,37 @@ function _clearStationaryPerspectiveForToken(token: any) {
   } catch { /* ignore */ }
 }
 
-function _isOverheadParallaxTile(tile: any, baseElev: number): boolean {
-  const doc = tile?.document;
-  const mesh = tile?.mesh;
-  if (!tile || tile.destroyed || tile.isPreview || !doc || !mesh || mesh.destroyed) return false;
-  if (doc.hidden || tile.visible === false) return false;
-  const parallaxFlag = doc.flags?.showstopper?.parallax;
-  if (parallaxFlag === false) return false;
-
-  const tileElev = Number(doc._source?.elevation ?? doc.elevation ?? 0);
-  if (!Number.isFinite(tileElev) || tileElev <= baseElev + 0.05) return false;
-
-  const explicitOptIn = parallaxFlag === true;
-  const occMode = Number(doc.occlusion?.mode) || Number(doc.occlusion?.modes?.size) || 0;
-  if (!explicitOptIn && occMode <= 0) return false;
-
-  const cv = (globalThis as any).canvas;
-  const sceneW = Number(cv?.dimensions?.sceneWidth ?? cv?.scene?.width) || 0;
-  const sceneH = Number(cv?.dimensions?.sceneHeight ?? cv?.scene?.height) || 0;
-  if (!explicitOptIn && sceneW > 0 && sceneH > 0) {
-    const tw = Math.abs(Number(doc.width) || 0);
-    const th = Math.abs(Number(doc.height) || 0);
-    if (tw >= sceneW * 0.92 && th >= sceneH * 0.92) return false;
-  }
-  return true;
-}
-
-function _clearElevationPerspectiveForTile(tile: any) {
-  if (!tile) return;
-  const prev = tile._ssTilePerspState;
-  tile._ssTilePerspState = null;
-  _perspectiveTiles.delete(tile);
-  if (!prev) return;
-  if (tile.mesh && !tile.mesh.destroyed) {
-    const shape = tile.document?.shape;
-    const basePosX = Number.isFinite(Number(shape?.x)) ? Number(shape.x) : prev.basePosX;
-    const basePosY = Number.isFinite(Number(shape?.y)) ? Number(shape.y) : prev.basePosY;
-    tile.mesh.position?.set?.(basePosX, basePosY);
-    if (prev.baseScaleX != null && prev.baseScaleY != null) {
-      tile.mesh.scale?.set?.(prev.baseScaleX, prev.baseScaleY);
-    }
-  }
-}
-
-function _applyElevationPerspectiveToTile(tile: any) {
-  const mesh = tile?.mesh;
-  if (!tile || tile.destroyed || tile.isPreview || !mesh || mesh.destroyed) return;
-  const cv = (globalThis as any).canvas;
-  const baseElev = getViewedLevelBaseElevation();
-  if (!getTokenMovementSetting('vertical') || !getTokenMovementSetting('verticalTiles') || !_isOverheadParallaxTile(tile, baseElev)) {
-    if (tile._ssTilePerspState) _clearElevationPerspectiveForTile(tile);
-    return;
-  }
-
-  const doc = tile.document;
-  const shape = doc?.shape;
-  const basePosX = Number.isFinite(Number(shape?.x))
-    ? Number(shape.x)
-    : (Number.isFinite(Number(doc?.x)) ? Number(doc.x) : (Number(tile.center?.x) || 0));
-  const basePosY = Number.isFinite(Number(shape?.y))
-    ? Number(shape.y)
-    : (Number.isFinite(Number(doc?.y)) ? Number(doc.y) : (Number(tile.center?.y) || 0));
-  const hasLiveStage = canZoomZoomStage(cv);
-  const liveCamCenter = hasLiveStage ? _getCameraCenter() : null;
-  if (!liveCamCenter) {
-    if (tile._ssTilePerspState) _clearElevationPerspectiveForTile(tile);
-    return;
-  }
-
-  const grid = cv?.grid?.size ?? 100;
-  const sceneDist = Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5;
-  const tileElev = Number(doc?._source?.elevation ?? doc?.elevation ?? 0);
-  const tileCenter = tile.center ?? { x: basePosX, y: basePosY };
-  const p = computeElevationPerspective(tileElev, _currentObserverElevation, {
-    gridSize: grid,
-    gridDistance: sceneDist,
-    tokenSize: grid,
-    baseElevation: baseElev,
-    surfaceElevation: baseElev,
-    isGroundedOnSurface: false,
-    hoverBlend: 0,
-    tokenCenter: tileCenter,
-    cameraCenter: liveCamCenter
-  });
-
-  const groundCells = Math.max(0, p.groundCells);
-  const altNorm = Math.tanh(groundCells / 9.0);
-  const effScale = Math.max(
-    1 + 0.16 * altNorm,
-    1 + Math.max(0, p.worldScale - 1) * 0.45
-  );
-
-  // Keep edge-supported roofs anchored over their perimeter walls by bounding low-altitude
-  // parallax inside the scale overscan margin, while smoothly releasing high canopies/cranes.
-  const tileW = Math.max(1, Math.abs(Number(doc?.width) || Number(mesh.width) || grid));
-  const tileH = Math.max(1, Math.abs(Number(doc?.height) || Number(mesh.height) || grid));
-  const edgeBoundX = (effScale - 1) * tileW * 0.5 * 0.65;
-  const edgeBoundY = (effScale - 1) * tileH * 0.5 * 0.65;
-  const pMode = doc?.flags?.showstopper?.parallaxMode;
-  const freeBlend = pMode === 'free'
-    ? 1
-    : (pMode === 'clamped' ? 0 : _smootherstep(Math.max(0, Math.min(1, (groundCells - 4.0) / 4.0))));
-
-  const capX = edgeBoundX + Math.max(0, Math.abs(p.parallaxOffsetX) - edgeBoundX) * freeBlend;
-  const capY = edgeBoundY + Math.max(0, Math.abs(p.parallaxOffsetY) - edgeBoundY) * freeBlend;
-  const offX = freeBlend >= 0.999
-    ? p.parallaxOffsetX
-    : (capX > 0.25 ? capX * Math.tanh(p.parallaxOffsetX / capX) : 0);
-  const offY = freeBlend >= 0.999
-    ? p.parallaxOffsetY
-    : (capY > 0.25 ? capY * Math.tanh(p.parallaxOffsetY / capY) : 0);
-
-  if (Math.abs(effScale - 1) <= 0.001 && Math.abs(offX) <= 0.05 && Math.abs(offY) <= 0.05) {
-    if (tile._ssTilePerspState) _clearElevationPerspectiveForTile(tile);
-    return;
-  }
-
-  const { x: baseScaleX, y: baseScaleY } = _resolveBaseScale(tile);
-  tile._ssTilePerspState = {
-    baseScaleX,
-    baseScaleY,
-    basePosX,
-    basePosY,
-    scale: effScale,
-    offsetX: offX,
-    offsetY: offY
-  };
-  _perspectiveTiles.add(tile);
-  mesh.position?.set?.(basePosX + offX, basePosY + offY);
-  mesh.scale?.set?.(baseScaleX * effScale, baseScaleY * effScale);
-}
-
-function _updateSceneTilesPerspective() {
-  const tiles: any[] | undefined = (globalThis as any).canvas?.tiles?.placeables;
-  const active = getTokenMovementSetting('vertical') && getTokenMovementSetting('verticalTiles');
-  if (active && Array.isArray(tiles)) {
-    for (let i = 0; i < tiles.length; i++) {
-      _applyElevationPerspectiveToTile(tiles[i]);
-    }
-  }
-  for (const tile of Array.from(_perspectiveTiles)) {
-    if (!tile || tile.destroyed) {
-      _perspectiveTiles.delete(tile);
-      continue;
-    }
-    if (!active || !Array.isArray(tiles) || !tiles.includes(tile)) {
-      _clearElevationPerspectiveForTile(tile);
-    }
-  }
-}
-
 function _updateSceneTokensPerspective(applyCameraZoom: boolean = true, transientTick: boolean = false) {
   _updateSceneCameraAndDepthOfField(_currentObserverElevation, applyCameraZoom, transientTick);
-  const placeables: any[] | undefined = (globalThis as any).canvas?.tokens?.placeables;
+  const cv = (globalThis as any).canvas;
+  const placeables: any[] | undefined = cv?.tokens?.placeables;
+  const vertEnabled = getTokenMovementSetting('vertical');
+  const blurEnabled = vertEnabled && getTokenMovementSetting('verticalBlur');
+  const grid = cv?.grid?.size ?? 100;
+  const sceneDist = Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5;
+  const baseElev = getViewedLevelBaseElevation();
+  const hasLiveStage = canZoomZoomStage(cv);
+  const liveCamCenter = hasLiveStage ? _getCameraCenter() : null;
+  const observerAtBase = Math.abs(_currentObserverElevation - baseElev) <= 0.05;
+  const canAssumeBaseFloor = _canAssumeBaseFloor(cv);
+  const obsOccAlpha = !observerAtBase && _currentObserverElevation > baseElev + 0.05
+    ? computeElevationPerspective(_currentObserverElevation, _currentObserverElevation, {
+        gridSize: grid,
+        gridDistance: sceneDist,
+        tokenSize: grid,
+        hoverBlend: 1,
+        baseElevation: baseElev
+      }).cameraOcclusionAlpha
+    : 1;
+  const batchCtx = { vertEnabled, blurEnabled, grid, sceneDist, baseElev, hasLiveStage, liveCamCenter, obsOccAlpha, observerAtBase, canAssumeBaseFloor };
+
   if (Array.isArray(placeables)) {
     for (const tok of placeables) {
       if (!tok || tok.destroyed || tok.isPreview || !tok.mesh || tok.mesh.destroyed) continue;
       if (tok._ssJumpState) {
         applyJumpStateToToken(tok);
       } else {
-        _applyStationaryPerspectiveToToken(tok);
+        _applyStationaryPerspectiveToToken(tok, undefined, batchCtx);
       }
     }
   }
@@ -4774,16 +5273,54 @@ function _updateSceneTokensPerspective(applyCameraZoom: boolean = true, transien
       continue;
     }
     if (!Array.isArray(placeables) || !placeables.includes(tok)) {
-      _applyStationaryPerspectiveToToken(tok);
+      _applyStationaryPerspectiveToToken(tok, undefined, batchCtx);
     }
   }
-  _updateSceneTilesPerspective();
+}
+
+/** Check whether any non-token scene object (background, foreground, level, tile, door) currently carries DoF blur. */
+function _hasNonTokenSceneDof(): boolean {
+  if (_dofFilteredObjects.size === 0) return false;
+  for (const obj of Array.from(_dofFilteredObjects)) {
+    if (!obj || obj.destroyed || obj.parent === null) {
+      _dofFilteredObjects.delete(obj);
+      continue;
+    }
+    const docName = obj.object?.document?.documentName;
+    if (docName !== 'Token') return true;
+  }
+  return false;
 }
 
 /** On camera pan/zoom (`canvasPan`), refresh 3D looming (`worldScale`), bokeh, altitude fade (`cameraOcclusionAlpha`), and 3D parallax. */
 function _onCanvasPanPerspective() {
   if (_inInternalAltitudePan) return;
-  if (Math.abs(_currentObserverElevation - getViewedLevelBaseElevation()) > 0.05 || _dofFilteredObjects.size > 0) {
+  if (_airborneCameraTarget) {
+    const cv = (globalThis as any).canvas;
+    const curPx = Number(cv?.stage?.pivot?.x);
+    const curPy = Number(cv?.stage?.pivot?.y);
+    const curSc = Number(cv?.stage?.scale?.x);
+    if (
+      _airborneCameraTarget.x !== null &&
+      Number.isFinite(curPx) && Number.isFinite(curPy) &&
+      Math.hypot(curPx - _airborneCameraTarget.lastPivotX, curPy - _airborneCameraTarget.lastPivotY) > 1.5
+    ) {
+      _airborneCameraTarget.x = null;
+      _airborneCameraTarget.y = null;
+    }
+    if (
+      _airborneCameraTarget.desiredBaseScale !== null &&
+      Number.isFinite(curSc) &&
+      Math.abs(curSc - _airborneCameraTarget.lastScale) > 0.003
+    ) {
+      _airborneCameraTarget.desiredBaseScale = null;
+      _airborneCameraTarget.maxScale = null;
+    }
+    if (_airborneCameraTarget.x === null && _airborneCameraTarget.desiredBaseScale === null) {
+      _airborneCameraTarget = null;
+    }
+  }
+  if (Math.abs(_currentObserverElevation - getViewedLevelBaseElevation()) > 0.05 || _hasNonTokenSceneDof()) {
     _updateSceneTokensPerspective(false);
     return;
   }
@@ -4798,7 +5335,6 @@ function _onCanvasPanPerspective() {
   for (const tok of _perspectiveTokens) {
     if (tok && !tok.destroyed && !tok._ssJumpState) _applyStationaryPerspectiveToToken(tok);
   }
-  _updateSceneTilesPerspective();
 }
 
 /**
@@ -4847,8 +5383,7 @@ export function applyJumpStateToToken(token: any) {
   const tokenSize = Math.max(wGrids, hGrids) * grid;
   const tokElev = _getTokenVisualElevation(token);
   const baseElev = getViewedLevelBaseElevation();
-  const rawFloorElev = getTokenSupportElevation(token, tokElev);
-  const surfElev = Number.isFinite(rawFloorElev) ? rawFloorElev : baseElev;
+  const surfElev = _resolveTokenFloorSurfaceElev(token, tokElev, baseElev);
   const clearance = tokElev - surfElev;
   const hoverBlend = token._ssHoverBlend !== undefined ? Number(token._ssHoverBlend) : (clearance > 0.05 ? 1 : 0);
   const isGrounded = clearance <= 0.05 && hoverBlend <= 0.01 && !token._ssAirJump && !token._ssFallPlunge;
@@ -4937,10 +5472,6 @@ export function applyJumpStateToToken(token: any) {
     : (((state.scaleX ?? 1) + (state.scaleY ?? 1)) * 0.5);
   const steadyBoxScale = steadyStateScale * effectivePerspScale;
   _applyTokenOcclusionAlpha(token, persp.cameraOcclusionAlpha, steadyCenterOffX, steadyCenterOffY, steadyBoxScale);
-  if (state.alphaMult != null && state.alphaMult < 0.999 && mesh && !mesh.destroyed) {
-    const baseAlpha = Number.isFinite(Number(token.document?.alpha)) ? Number(token.document.alpha) : 1;
-    mesh.alpha = baseAlpha * persp.cameraOcclusionAlpha * Math.max(0.1, Math.min(1, Number(state.alphaMult)));
-  }
 
   // 5) Ground shadow tracks the supporting floor line (`surfElev`) with non-linear pacing `(paceOffsetX, paceOffsetY)`
   //    and altitude compression/diffusion (`shadowScaleMult`, `shadowAlphaMult`, `shadowOffsetY`)
@@ -4995,8 +5526,7 @@ function _syncDragPreviewFromToken(token: any) {
   const tokenSize = Math.max(wGrids, hGrids) * grid;
   const tokElev = _getTokenVisualElevation(token);
   const baseElev = getViewedLevelBaseElevation();
-  const rawFloorElev = getTokenSupportElevation(token, tokElev);
-  const surfElev = Number.isFinite(rawFloorElev) ? rawFloorElev : baseElev;
+  const surfElev = _resolveTokenFloorSurfaceElev(token, tokElev, baseElev);
   const clearance = tokElev - surfElev;
   const hoverBlend = token._ssHoverBlend !== undefined ? Number(token._ssHoverBlend) : (clearance > 0.05 ? 1 : 0);
   const isGrounded = clearance <= 0.05 && hoverBlend <= 0.01 && !token._ssAirJump && !token._ssFallPlunge;
@@ -5058,6 +5588,8 @@ export function clearJumpStateForToken(token: any, { destroyShadow = false }: { 
   token._ssJumpState = null;
   token._ssActiveMoveAnim = false;
   token._ssMoveTrackU = undefined;
+  token._ssMoveAnimDurMs = undefined;
+  token._ssMoveHasChain = false;
   token._ssVerticalFlight = null;
   token._ssFallPlunge = null;
   token._ssAirJump = null;
@@ -5072,7 +5604,16 @@ export function clearJumpStateForToken(token: any, { destroyShadow = false }: { 
   token._ssFlyCruiseSpeed = 0;
   token._ssFlyTilt = 0;
   token._ssFlyDecel = null;
+  token._ssFlyHoldUntil = 0;
   token._ssWalkCruiseSpeed = 0;
+  token._ssWalkStepPhase = 0;
+  token._ssWalkLean = 0;
+  token._ssWalkLastEndMs = 0;
+  token._ssWalkSettle = null;
+  if (token._ssWalkHoldTimer) {
+    clearTimeout(token._ssWalkHoldTimer);
+    token._ssWalkHoldTimer = null;
+  }
   if (destroyShadow) {
     token._ssPerspState = null;
     token._ssLandedPlungeElev = undefined;
@@ -5252,6 +5793,26 @@ function _tickHoverTokens() {
       });
       token._ssVisualElevation = frame.visualElevation;
       token._ssHoverBlend = Math.max(0, 1 - frame.fallProgress);
+      if (!plunge._splashFired && (frame.fallProgress >= 0.98 || u >= 1)) {
+        plunge._splashFired = true;
+        if (typeof plunge._onImpactHandoff === 'function') {
+          const handoff = plunge._onImpactHandoff;
+          plunge._onImpactHandoff = null;
+          token._ssFallPlunge = null;
+          token._ssVisualElevation = rawElev;
+          clearJumpStateForToken(token);
+          token._ssLastElevation = rawElev;
+          token._ssTargetElevation = rawElev;
+          if (!isTokenFalling(token)) token._ssLandedPlungeElev = undefined;
+          try { handoff(token); } catch { /* noop */ }
+          continue;
+        }
+        triggerWildCanvasSplash(token, {
+          elevation: plunge.toElevation,
+          phase: 'land',
+          scale: 1.25
+        });
+      }
       if (token === obsTok) {
         if (Math.abs(_currentObserverElevation - frame.visualElevation) > 1e-7) {
           _currentObserverElevation = frame.visualElevation;
@@ -5326,6 +5887,13 @@ function _tickHoverTokens() {
       });
       token._ssVisualElevation = frame.visualElevation;
       token._ssHoverBlend = frame.climbProgress;
+      if (!airJump._splashFired && u >= AIR_JUMP_LAUNCH_T) {
+        airJump._splashFired = true;
+        triggerWildCanvasSplash(token, {
+          elevation: airJump.fromElevation,
+          phase: 'takeoff'
+        });
+      }
       if (token === obsTok) {
         if (Math.abs(_currentObserverElevation - frame.visualElevation) > 1e-7) {
           _currentObserverElevation = frame.visualElevation;
@@ -5421,6 +5989,52 @@ function _tickHoverTokens() {
     // In Foundry VTT v14, `PlaceableObject#draw()` temporarily sets `this.visible = false` BEFORE `Hooks.callAll("drawToken")`
     // and across `await this._draw()`. Checking `token.visible` would trigger a bogus landing on every mid-air token redraw!
     const wantFly = isTokenInFlyMode(token) && !token.document?.hidden;
+    const walkSettle = token._ssWalkSettle;
+    if (walkSettle && !wantFly) {
+      walkSettle.elapsed = (Number(walkSettle.elapsed) || 0) + dtSec;
+      const durSec = Math.max(0.05, Number(walkSettle.duration) || 0.14);
+      const tSettle = Math.min(1, walkSettle.elapsed / durSec);
+      const decay = 1 - _smootherstep(tSettle);
+      if (tSettle >= 1 || !walkSettle.startState) {
+        token._ssWalkSettle = null;
+        const savedElev = token._ssLastElevation;
+        clearJumpStateForToken(token);
+        token._ssLastElevation = savedElev;
+        continue;
+      }
+      const st = walkSettle.startState;
+      const settledFrame: JumpFrameState = {
+        u: 1,
+        flightProgress: 1,
+        arcFactor: (Number(st.arcFactor) || 0) * decay,
+        paceOffsetX: (Number(st.paceOffsetX) || 0) * decay,
+        paceOffsetY: (Number(st.paceOffsetY) || 0) * decay,
+        offsetX: (Number(st.offsetX) || 0) * decay,
+        offsetY: (Number(st.offsetY) || 0) * decay,
+        steadyLiftY: (Number(st.steadyLiftY) || 0) * decay,
+        scaleX: 1 + ((Number(st.scaleX) || 1) - 1) * decay,
+        scaleY: 1 + ((Number(st.scaleY) || 1) - 1) * decay,
+        tiltAngle: (Number(st.tiltAngle) || 0) * decay,
+        shadowScale: 1 + ((Number(st.shadowScale) || 1) - 1) * decay,
+        shadowAlpha: (Number(st.shadowAlpha) || 0) * decay
+      };
+      token._ssJumpState = {
+        ...settledFrame,
+        elevation: rawElev,
+        baseScaleX,
+        baseScaleY
+      };
+      _activeJumpTokens.add(token);
+      applyJumpStateToToken(token);
+      continue;
+    }
+    if (walkSettle && wantFly) {
+      token._ssWalkSettle = null;
+    }
+    if (wantFly && token._ssFlyHoldUntil && now < Number(token._ssFlyHoldUntil)) {
+      continue;
+    }
+    token._ssFlyHoldUntil = 0;
     const target = wantFly ? 1 : 0;
     token._ssHoverTarget = target;
 
@@ -5471,13 +6085,19 @@ function _tickHoverTokens() {
     applyJumpStateToToken(token);
   }
 
+  const hasAirborneCamBefore = Boolean(_airborneCameraTarget);
   if (obsChangedThisTick) {
-    _updateSceneTokensPerspective(true, obsStillMoving);
-  } else if (!obsStillMoving && _pendingFinalAltitudePanSync) {
+    _updateSceneCameraAndDepthOfField(_currentObserverElevation, true, obsStillMoving || hasAirborneCamBefore);
+  }
+  const camStep = _stepAirborneCameraTarget(dtSec, obsStillMoving);
+  const anyCamStillMoving = obsStillMoving || camStep.stillMoving;
+  if (obsChangedThisTick || camStep.moved) {
+    _updateSceneTokensPerspective(false, anyCamStillMoving);
+  } else if (!anyCamStillMoving && _pendingFinalAltitudePanSync) {
     _flushFinalAltitudePanSync();
   }
 
-  if (!_hoveringTokens.size && !_elevAnimatingTokens.size && !obsStillMoving) _stopHoverTicker();
+  if (!_hoveringTokens.size && !_elevAnimatingTokens.size && !anyCamStillMoving) _stopHoverTicker();
 }
 
 let _attachedTickerInstance: any = null;
@@ -5931,6 +6551,8 @@ export function clearAllJumpAnimations() {
   _targetObserverElevation = baseElev;
   _appliedAltitudeCameraZoom = 1;
   _pendingFinalAltitudePanSync = false;
+  _airborneCameraTarget = null;
+  _airborneCameraPendingToken = null;
   _primaryObserverToken = null;
   _observerElevationOverride = null;
   _clearAllDofFilters();
@@ -5947,10 +6569,6 @@ export function clearAllJumpAnimations() {
     _clearStationaryPerspectiveForToken(token);
   }
   _perspectiveTokens.clear();
-  for (const tile of Array.from(_perspectiveTiles)) {
-    _clearElevationPerspectiveForTile(tile);
-  }
-  _perspectiveTiles.clear();
 }
 
 /**
@@ -6040,7 +6658,16 @@ export function attachJumpAnimationToContext(
   }
 
   context._ssJumpAttached = true;
+  if (token._ssWalkHoldTimer) {
+    clearTimeout(token._ssWalkHoldTimer);
+    token._ssWalkHoldTimer = null;
+  }
+  token._ssWalkSettle = null;
+  token._ssFlyHoldUntil = 0;
   token._ssActiveMoveAnim = true;
+  token._ssMoveTrackU = 0;
+  token._ssMoveAnimDurMs = Number(context?.duration) || undefined;
+  token._ssMoveHasChain = Array.isArray(context.chain) && context.chain.length > 0;
   token._ssVerticalFlight = null;
   token._ssFallPlunge = null;
   token._ssAirJump = null;
@@ -6058,54 +6685,69 @@ export function attachJumpAnimationToContext(
   let startSpeed = 0;
   let startTilt = 0;
   let stepParity = 1;
+  let stepPhaseOffset = 0;
+  let startLean: number | undefined = undefined;
   const isKbMove = (isFly || isWalk) && isKeyboardMovement(token, options);
+  const nowStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const prevEndAgeMs = token._ssWalkLastEndMs ? Math.max(0, nowStartMs - Number(token._ssWalkLastEndMs)) : Infinity;
 
-  const rawSegAction = String(
-    (typeof options?.action === 'string' && !INPUT_METHOD_RE.test(options.action.trim()) ? options.action : '')
-    || changes?.movementAction
-    || token?.document?.movementAction
-    || token?.document?._source?.movementAction
-    || 'walk'
-  ).trim();
-  const styleProfile = resolveTokenMovementProfile({
-    token,
-    action: rawSegAction,
-    enableStyles: getTokenMovementSetting('walkStyles'),
-    enableLimp: getTokenMovementSetting('walkLimp')
-  });
-  const walkRampCells = 0.16 * styleProfile.profile.rampMult;
-  const flyMaxBankDeg = distXY >= 4 ? 5.8 * styleProfile.profile.flyBankMult : 0;
+  const walkRampCells = 0.16;
+  const flyMaxBankDeg = distXY >= 4 ? 5.8 : 0;
 
   if (isFly) {
     const prevBlend = Number(token._ssHoverBlend);
     startHover = (Number.isFinite(prevBlend) && prevBlend > 0)
       ? Math.min(1, prevBlend)
       : (!_isSupportedAtElevation(token, fromElev, x0, y0, origLevel) ? 1 : 0);
-    const baseHoverHeight = Math.min(grid * 0.28, tokenSize * 0.24);
-    const liveOffsetY = Number(token._ssJumpState?.offsetY);
-    if (Number.isFinite(liveOffsetY) && startHover > 0.05) {
-      startLiftOffset = Math.max(-baseHoverHeight * 0.35, Math.min(baseHoverHeight * 0.35, liveOffsetY - (-baseHoverHeight * startHover)));
-    }
     const prevCruise = Number(token._ssFlyCruiseSpeed) || 0;
     const prevTilt = Number(token._ssFlyTilt ?? token._ssJumpState?.tiltAngle) || 0;
-    startSpeed = isKbMove ? Math.max(0, Math.min(1, prevCruise)) : 0;
+    startSpeed = (isKbMove || prevCruise > 0.05) ? Math.max(0, Math.min(1, prevCruise)) : 0;
     startTilt = prevTilt;
+    // Only apply idle-hover vertical phase offset when launching from stationary hover (`startSpeed <= 0.05`);
+    // chained / continuous WASD flight segments already start from the exact aloft cruise altitude.
+    if (startSpeed <= 0.05 && startHover > 0.05) {
+      const baseHoverHeight = Math.min(grid * 0.28, tokenSize * 0.24);
+      const liveOffsetY = Number(token._ssJumpState?.offsetY);
+      if (Number.isFinite(liveOffsetY)) {
+        startLiftOffset = Math.max(-baseHoverHeight * 0.35, Math.min(baseHoverHeight * 0.35, liveOffsetY - (-baseHoverHeight * startHover)));
+      }
+    }
     token._ssFlyDecel = null;
   } else if (isWalk) {
-    stepParity = (token._ssWalkStepParity === -1) ? -1 : 1;
-    token._ssWalkStepParity = -stepParity;
     const prevWalkCruise = Number(token._ssWalkCruiseSpeed) || 0;
-    startSpeed = isKbMove ? Math.max(0, Math.min(1, prevWalkCruise)) : 0;
+    const isFreshContinuation = prevWalkCruise > 0.05 && (prevEndAgeMs <= 240 || isKbMove);
+    if (isFreshContinuation) {
+      // Preserve step parity & continuous phase seamlessly across WASD / chained waypoint boundaries
+      stepParity = (token._ssWalkStepParity === -1) ? -1 : 1;
+      startSpeed = Math.max(0, Math.min(1, prevWalkCruise));
+      stepPhaseOffset = Math.max(0, Number(token._ssWalkStepPhase) || 0);
+      if (Number.isFinite(Number(token._ssWalkLean))) {
+        startLean = Number(token._ssWalkLean);
+      }
+    } else {
+      stepParity = (token._ssWalkStepParity === -1) ? -1 : 1;
+      token._ssWalkStepParity = -stepParity;
+      startSpeed = 0;
+      stepPhaseOffset = 0;
+      startLean = undefined;
+    }
   }
 
   let releaseU = -1;
   let releaseProgress = 0;
   let releaseVelocity = 1;
   let releaseTilt = 0;
+  let releaseStepPhase = -1;
+  let targetEndStepPhase = -1;
   let lastProgress = 0;
   let lastVel = startSpeed;
   let lastTilt = startTilt;
-  let wasContinual = isKbMove && (isMoveKeyHeld() || (Array.isArray(context.chain) && context.chain.length > 0));
+  let lastStepPhase = stepPhaseOffset;
+  let lastWalkLean = startLean ?? 0;
+  const initHasChain = Array.isArray(context.chain) && context.chain.length > 0;
+  let sawChainedNext = initHasChain;
+  let wasContinual = initHasChain || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight));
+  let isWalkContinuous = isWalk && (startSpeed > 0.05 || wasContinual);
 
   const { x: initBaseX, y: initBaseY } = _resolveBaseScale(token);
 
@@ -6142,8 +6784,7 @@ export function attachJumpAnimationToContext(
               startSpeed,
               endSpeed: initEndSpeed,
               startTilt,
-              startLiftOffset,
-              styleProfile
+              startLiftOffset
             })
           : (isWalk
               ? computeWalkFrame(0, {
@@ -6154,7 +6795,9 @@ export function attachJumpAnimationToContext(
                   startSpeed,
                   endSpeed: initEndSpeed,
                   stepParity,
-                  styleProfile
+                  stepPhaseOffset,
+                  continuousPhase: isWalkContinuous,
+                  startLean
                 })
               : computeJumpFrame(0, {
                   dx,
@@ -6162,8 +6805,7 @@ export function attachJumpAnimationToContext(
                   gridSize: grid,
                   tokenSize,
                   endInAir: jumpEndsInAir,
-                  endInFalling: jumpEndsInAir && isTokenFalling(token),
-                  styleProfile
+                  endInFalling: jumpEndsInAir && isTokenFalling(token)
                 })));
     token._ssJumpState = {
       ...initFrame,
@@ -6178,12 +6820,36 @@ export function attachJumpAnimationToContext(
   context.onAnimate ??= [];
   context.postAnimate ??= [];
   let handedOffToFalling = false;
+  const fromCenterX = x0 + wGrids * grid * 0.5;
+  const fromCenterY = y0 + hGrids * grid * 0.5;
+  const toCenterX = x1 + wGrids * grid * 0.5;
+  const toCenterY = y1 + hGrids * grid * 0.5;
+  let takeoffSplashFired = false;
+  let landSplashFired = false;
 
   context.onAnimate.push((ctx: any) => {
     if (!token.mesh || token.mesh.destroyed) return;
     const dur = Number(ctx?.duration ?? context.duration) || 1;
     const elapsed = Number(ctx?.time ?? context.time) || 0;
     const u = Math.max(0, Math.min(1, elapsed / dur));
+    const hasChain = Array.isArray(context.chain) && context.chain.length > 0;
+    if (hasChain) sawChainedNext = true;
+    token._ssMoveTrackU = u;
+    token._ssMoveAnimDurMs = dur;
+    token._ssMoveHasChain = hasChain;
+
+    // Frame-accurate WASD step dispatch: fire the next step on the exact render frame `u` crosses
+    // `_getWasdReadyThresholdU(dur)` instead of waiting up to 20 ms for the interval pump.
+    if (
+      token.controlled &&
+      isMoveKeyHeld() &&
+      !hasChain &&
+      !_wasdMoveManyInFlight &&
+      !token._preventKeyboardMovement &&
+      u >= _getWasdReadyThresholdU(dur)
+    ) {
+      _dispatchWasdStepNow();
+    }
 
     // If the `Falling` effect appears mid-step (`walk` / `fly` / horizontal `jump`) as the token steps off another token, tile, or ledge,
     // hand off immediately to `_tickHoverTokens` without waiting for step completion or resetting in `postAnimate`
@@ -6228,8 +6894,7 @@ export function attachJumpAnimationToContext(
         frame.flightProgress = u;
       }
     } else if (isFly) {
-      const hasChain = Array.isArray(context.chain) && context.chain.length > 0;
-      const continualNow = hasChain || (isKbMove && isMoveKeyHeld());
+      const continualNow = hasChain || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight));
 
       if (continualNow) {
         wasContinual = true;
@@ -6267,8 +6932,7 @@ export function attachJumpAnimationToContext(
         releaseU,
         releaseProgress,
         releaseVelocity,
-        releaseTilt,
-        styleProfile
+        releaseTilt
       });
 
       lastProgress = frame.flightProgress;
@@ -6277,22 +6941,27 @@ export function attachJumpAnimationToContext(
       token._ssFlyCruiseSpeed = continualNow ? Math.max(0.35, Math.min(1, curVel)) : Math.max(0, curVel);
       token._ssFlyTilt = frame.tiltAngle;
     } else if (isWalk) {
-      const hasChain = Array.isArray(context.chain) && context.chain.length > 0;
-      const continualNow = hasChain || (isKbMove && isMoveKeyHeld());
+      const continualNow = hasChain || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight));
 
       if (continualNow) {
         wasContinual = true;
+        isWalkContinuous = true;
         releaseU = -1;
+        releaseStepPhase = -1;
+        targetEndStepPhase = -1;
       } else if (wasContinual && releaseU < 0) {
         wasContinual = false;
-        if (u < 0.78) {
+        if (u < 0.96) {
           releaseU = u;
           releaseProgress = lastProgress > 0 ? lastProgress : _hermiteProgress(u, startSpeed, 1, segCells, walkRampCells);
           releaseVelocity = Math.max(0.25, lastVel);
+          releaseStepPhase = lastStepPhase;
+          const projectedEnd = stepPhaseOffset + (distXY / grid);
+          targetEndStepPhase = Math.max(Math.ceil(releaseStepPhase + 0.05), Math.round(projectedEnd));
         }
       }
 
-      const endSpeed = continualNow ? 1 : 0;
+      const endSpeed = (continualNow || (releaseU < 0 && lastVel > 0.35 && u >= 0.96)) ? 1 : 0;
       const curVel = releaseU >= 0
         ? (releaseVelocity * (1 - _smootherstep(Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)))))
         : _hermiteVelocity(u, startSpeed, endSpeed, segCells, walkRampCells);
@@ -6304,14 +6973,20 @@ export function attachJumpAnimationToContext(
         startSpeed,
         endSpeed,
         stepParity,
+        stepPhaseOffset,
+        continuousPhase: isWalkContinuous,
         releaseU,
         releaseProgress,
         releaseVelocity,
-        styleProfile
+        releaseStepPhase,
+        targetEndStepPhase,
+        startLean
       });
 
       lastProgress = frame.flightProgress;
       lastVel = curVel;
+      if (Number.isFinite(Number(frame.stepPhase))) lastStepPhase = Number(frame.stepPhase);
+      if (Number.isFinite(Number(frame.forwardLean))) lastWalkLean = Number(frame.forwardLean);
       token._ssWalkCruiseSpeed = continualNow ? Math.max(0.35, Math.min(1, curVel)) : 0;
     } else {
       frame = computeJumpFrame(u, {
@@ -6320,9 +6995,28 @@ export function attachJumpAnimationToContext(
         gridSize: grid,
         tokenSize,
         endInAir: jumpEndsInAir,
-        endInFalling: jumpEndsInAir && (isTokenFalling(token) || !isTokenInFlyMode(token, toElev, destLevel)),
-        styleProfile
+        endInFalling: jumpEndsInAir && (isTokenFalling(token) || !isTokenInFlyMode(token, toElev, destLevel))
       });
+      if (!takeoffSplashFired && u >= JUMP_LAUNCH_T) {
+        takeoffSplashFired = true;
+        triggerWildCanvasSplash(token, {
+          x: fromCenterX,
+          y: fromCenterY,
+          elevation: fromElev,
+          level: origLevel,
+          phase: 'takeoff'
+        });
+      }
+      if (!landSplashFired && !jumpEndsInAir && u >= JUMP_LAND_T) {
+        landSplashFired = true;
+        triggerWildCanvasSplash(token, {
+          x: toCenterX,
+          y: toCenterY,
+          elevation: toElev,
+          level: destLevel,
+          phase: 'land'
+        });
+      }
     }
 
     const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
@@ -6344,6 +7038,8 @@ export function attachJumpAnimationToContext(
   context.postAnimate.push(() => {
     token._ssActiveMoveAnim = false;
     token._ssMoveTrackU = undefined;
+    token._ssMoveAnimDurMs = undefined;
+    token._ssMoveHasChain = false;
     if (!token._ssFallPlunge) {
       token._ssVisualElevation = toElev;
       token._ssTargetElevation = toElev;
@@ -6357,8 +7053,21 @@ export function attachJumpAnimationToContext(
       return;
     }
 
-    const hasChain = Array.isArray(context.chain) && context.chain.length > 0;
-    const stillHoldingKb = (isFly || isWalk) && (hasChain || (isKbMove && isMoveKeyHeld()));
+    if (isJump && !jumpEndsInAir && !landSplashFired) {
+      landSplashFired = true;
+      triggerWildCanvasSplash(token, {
+        x: toCenterX,
+        y: toCenterY,
+        elevation: toElev,
+        level: destLevel,
+        phase: 'land'
+      });
+    }
+
+    // Foundry v14 calls `context.chain.shift()` BEFORE invoking `context.postAnimate` on a chained transition,
+    // so combine live `context.chain.length > 0` with `sawChainedNext` observed during `onAnimate`.
+    const hasNextChained = (Array.isArray(context.chain) && context.chain.length > 0) || sawChainedNext;
+    const stillContinuing = (isFly || isWalk) && (hasNextChained || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight)));
 
     const ticker = _getTicker();
     const keepFalling = isTokenFalling(token) && Boolean(ticker && typeof ticker.add === 'function');
@@ -6378,8 +7087,8 @@ export function attachJumpAnimationToContext(
       // into `Idle Hover` produces zero altitude discontinuity (`offsetY === -baseHoverHeight`)
       token._ssHoverPhase = 0;
 
-      if (stillHoldingKb) {
-        token._ssFlyCruiseSpeed = 1;
+      if (stillContinuing) {
+        token._ssFlyCruiseSpeed = Math.max(0.5, Math.min(1, lastVel || 1));
         token._ssFlyTilt = lastTilt;
         token._ssFlyDecel = null;
       } else if (isKbMove && releaseU < 0 && (lastVel > 0.25 || Math.abs(lastTilt) > 0.4)) {
@@ -6401,34 +7110,127 @@ export function attachJumpAnimationToContext(
         token._ssFlyDecel = null;
       }
 
-      const endFrame = computeIdleHoverFrame(1, token._ssHoverPhase, { gridSize: grid, tokenSize, verticalBoost: 0 });
-      if (stillHoldingKb) {
-        endFrame.tiltAngle = lastTilt;
-      } else if (token._ssFlyDecel) {
-        endFrame.paceOffsetX = token._ssFlyDecel.offsetX;
-        endFrame.paceOffsetY = token._ssFlyDecel.offsetY;
-        endFrame.offsetX = (endFrame.offsetX || 0) + endFrame.paceOffsetX;
-        endFrame.offsetY = (endFrame.offsetY || 0) + endFrame.paceOffsetY;
-        endFrame.steadyLiftY = (endFrame.steadyLiftY || 0) + endFrame.paceOffsetY;
-        endFrame.tiltAngle = token._ssFlyDecel.tilt;
+      if (stillContinuing && isFly) {
+        // Preserve exact cruise altitude, scale, and bank across chained/held flight cells without dipping to idle hover
+        const holdFlyFrame = computeFlyFrame(1, {
+          dx,
+          dy,
+          gridSize: grid,
+          tokenSize,
+          startHover,
+          endHover: 1,
+          startSpeed,
+          endSpeed: 1,
+          startTilt,
+          endTilt: lastTilt
+        });
+        const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
+        const prevBaseY = token._ssJumpState?.baseScaleY ?? initBaseY;
+        token._ssJumpState = {
+          ...holdFlyFrame,
+          elevation: toElev,
+          baseScaleX: prevBaseX,
+          baseScaleY: prevBaseY
+        };
+        applyJumpStateToToken(token);
+        const nowFlyEnd = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        token._ssFlyHoldUntil = nowFlyEnd + 85;
+        if (token._ssWalkHoldTimer) clearTimeout(token._ssWalkHoldTimer);
+        token._ssWalkHoldTimer = setTimeout(() => {
+          token._ssWalkHoldTimer = null;
+          token._ssFlyHoldUntil = 0;
+          if (!token.destroyed && !token._ssActiveMoveAnim) {
+            token._ssFlyDecel = {
+              elapsed: 0,
+              duration: 0.22,
+              offsetX: 0,
+              offsetY: 0,
+              tilt: Number(token._ssFlyTilt) || 0,
+              speed: Number(token._ssFlyCruiseSpeed) || 0
+            };
+            syncTokenFlyHover(token);
+          }
+        }, 85);
+      } else {
+        const endFrame = computeIdleHoverFrame(1, token._ssHoverPhase, { gridSize: grid, tokenSize, verticalBoost: 0 });
+        if (token._ssFlyDecel) {
+          endFrame.paceOffsetX = token._ssFlyDecel.offsetX;
+          endFrame.paceOffsetY = token._ssFlyDecel.offsetY;
+          endFrame.offsetX = (endFrame.offsetX || 0) + endFrame.paceOffsetX;
+          endFrame.offsetY = (endFrame.offsetY || 0) + endFrame.paceOffsetY;
+          endFrame.steadyLiftY = (endFrame.steadyLiftY || 0) + endFrame.paceOffsetY;
+          endFrame.tiltAngle = token._ssFlyDecel.tilt;
+        }
+        const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
+        const prevBaseY = token._ssJumpState?.baseScaleY ?? initBaseY;
+        token._ssJumpState = {
+          ...endFrame,
+          elevation: toElev,
+          baseScaleX: prevBaseX,
+          baseScaleY: prevBaseY
+        };
+        applyJumpStateToToken(token);
+        syncTokenFlyHover(token);
       }
-      const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
-      const prevBaseY = token._ssJumpState?.baseScaleY ?? initBaseY;
-      token._ssJumpState = {
-        ...endFrame,
-        elevation: toElev,
-        baseScaleX: prevBaseX,
-        baseScaleY: prevBaseY
-      };
-      applyJumpStateToToken(token);
-      syncTokenFlyHover(token);
     } else {
-      const savedWalkParity = token._ssWalkStepParity;
-      const savedWalkCruise = (isWalk && stillHoldingKb) ? 1 : 0;
-      clearJumpStateForToken(token);
-      token._ssLastElevation = toElev;
-      token._ssWalkStepParity = savedWalkParity;
-      token._ssWalkCruiseSpeed = savedWalkCruise;
+      const nowEndMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (isWalk && stillContinuing && token.mesh && !token.mesh.destroyed) {
+        // Hold the exact continuous walk frame across cell boundaries for EVERY style (including `standard`),
+        // carrying over `stepPhase`, `stepParity`, `cruiseSpeed`, and `forwardLean` with zero reset flicker.
+        const holdFrame = computeWalkFrame(1, {
+          dx,
+          dy,
+          gridSize: grid,
+          tokenSize,
+          startSpeed,
+          endSpeed: 1,
+          stepParity,
+          stepPhaseOffset,
+          continuousPhase: true,
+          startLean
+        });
+        const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
+        const prevBaseY = token._ssJumpState?.baseScaleY ?? initBaseY;
+        token._ssJumpState = {
+          ...holdFrame,
+          elevation: toElev,
+          baseScaleX: prevBaseX,
+          baseScaleY: prevBaseY
+        };
+        applyJumpStateToToken(token);
+        token._ssLastElevation = toElev;
+        token._ssWalkStepParity = stepParity;
+        token._ssWalkStepPhase = Number.isFinite(Number(holdFrame.stepPhase)) ? Number(holdFrame.stepPhase) : lastStepPhase;
+        token._ssWalkCruiseSpeed = Math.max(0.5, Math.min(1, lastVel || 1));
+        token._ssWalkLean = Number.isFinite(Number(holdFrame.forwardLean)) ? Number(holdFrame.forwardLean) : lastWalkLean;
+        token._ssWalkLastEndMs = nowEndMs;
+        if (token._ssWalkHoldTimer) clearTimeout(token._ssWalkHoldTimer);
+        token._ssWalkHoldTimer = setTimeout(() => {
+          token._ssWalkHoldTimer = null;
+          if (!token.destroyed && !token._ssActiveMoveAnim) {
+            token._ssWalkCruiseSpeed = 0;
+            token._ssWalkStepPhase = 0;
+            token._ssWalkLean = 0;
+            token._ssWalkLastEndMs = 0;
+            if (token._ssJumpState && _getTicker()?.add) {
+              token._ssWalkSettle = {
+                elapsed: 0,
+                duration: 0.14,
+                startState: { ...token._ssJumpState }
+              };
+              _hoveringTokens.add(token);
+              _ensureHoverTicker();
+            } else {
+              clearJumpStateForToken(token);
+            }
+          }
+        }, 85);
+      } else {
+        const savedWalkParity = token._ssWalkStepParity;
+        clearJumpStateForToken(token);
+        token._ssLastElevation = toElev;
+        token._ssWalkStepParity = savedWalkParity;
+      }
     }
   });
 
@@ -7318,75 +8120,6 @@ export function installJumpAnimationPatch(TokenClass?: any) {
     patchedAny = true;
   }
 
-  // Patch `Tile.prototype` so Foundry `_refreshPosition`, `_refreshSize`, and `_refreshElevation` preserve overhead 3D tile parallax
-  const tileCandidates = [
-    (globalThis as any).CONFIG?.Tile?.objectClass?.prototype,
-    (globalThis as any).foundry?.canvas?.placeables?.Tile?.prototype
-  ].filter(Boolean);
-  for (const tileProto of tileCandidates) {
-    if (_patchedPrototypes.has(tileProto)) continue;
-    _patchedPrototypes.add(tileProto);
-
-    if (typeof tileProto._refreshPosition === 'function') {
-      const origTileRefreshPos = tileProto._refreshPosition;
-      tileProto._refreshPosition = function (...args: any[]) {
-        const outer = !this._ssInTileRefreshPos;
-        this._ssInTileRefreshPos = true;
-        try {
-          const res = origTileRefreshPos.apply(this, args);
-          if (outer) _applyElevationPerspectiveToTile(this);
-          return res;
-        } finally {
-          if (outer) this._ssInTileRefreshPos = false;
-        }
-      };
-    }
-
-    if (typeof tileProto._refreshSize === 'function') {
-      const origTileRefreshSize = tileProto._refreshSize;
-      tileProto._refreshSize = function (...args: any[]) {
-        const outer = !this._ssInTileRefreshSize;
-        this._ssInTileRefreshSize = true;
-        try {
-          const prev = this._ssTilePerspState;
-          if (outer && this.mesh && prev?.baseScaleX != null && prev?.baseScaleY != null) {
-            this.mesh.scale.set(prev.baseScaleX, prev.baseScaleY);
-          }
-          const res = origTileRefreshSize.apply(this, args);
-          if (outer && this.mesh && !this.mesh.destroyed) {
-            this._ssBaseScaleX = this.mesh.scale.x;
-            this._ssBaseScaleY = this.mesh.scale.y;
-            if (this._ssTilePerspState) {
-              this._ssTilePerspState.baseScaleX = this.mesh.scale.x;
-              this._ssTilePerspState.baseScaleY = this.mesh.scale.y;
-            }
-            _applyElevationPerspectiveToTile(this);
-          }
-          return res;
-        } finally {
-          if (outer) this._ssInTileRefreshSize = false;
-        }
-      };
-    }
-
-    if (typeof tileProto._refreshElevation === 'function') {
-      const origTileRefreshElev = tileProto._refreshElevation;
-      tileProto._refreshElevation = function (...args: any[]) {
-        const outer = !this._ssInTileRefreshElev;
-        this._ssInTileRefreshElev = true;
-        try {
-          const res = origTileRefreshElev.apply(this, args);
-          if (outer) _applyElevationPerspectiveToTile(this);
-          return res;
-        } finally {
-          if (outer) this._ssInTileRefreshElev = false;
-        }
-      };
-    }
-
-    patchedAny = true;
-  }
-
   return patchedAny;
 }
 
@@ -7403,10 +8136,17 @@ function _resolveTokensForSyncTarget(target: any): any[] {
   if (!Array.isArray(placeables)) return [];
   const targetActor = target.actor ?? (target.documentName === 'Actor' ? target : target.parent);
   if (!targetActor) return [];
+  const targetActorId = targetActor.id;
   const matched: any[] = [];
   for (const tok of placeables) {
     if (!tok || tok.destroyed) continue;
-    if (tok.actor === targetActor || tok.actor?.id === targetActor.id) {
+    const doc = tok.document;
+    // Skip non-matching unlinked tokens without materializing their lazy `ActorDelta`
+    if (doc?.isLazyDelta) {
+      if (targetActorId && doc.actorId === targetActorId) matched.push(tok);
+      continue;
+    }
+    if (tok.actor === targetActor || (targetActorId && tok.actor?.id === targetActorId)) {
       matched.push(tok);
     }
   }
@@ -7419,6 +8159,28 @@ function _syncActorOrTokenFallingState(target: any) {
       syncTokenFlyHover(tok);
     }
   } catch { /* ignore */ }
+}
+
+const _pendingStatusSyncTokens = new Set<any>();
+let _statusSyncMicrotaskScheduled = false;
+
+function _deferStatusEffectSync(token: any) {
+  if (!token || token.destroyed) return;
+  _pendingStatusSyncTokens.add(token);
+  if (_statusSyncMicrotaskScheduled) return;
+  _statusSyncMicrotaskScheduled = true;
+  const flush = () => {
+    _statusSyncMicrotaskScheduled = false;
+    const batch = Array.from(_pendingStatusSyncTokens);
+    _pendingStatusSyncTokens.clear();
+    for (const tok of batch) {
+      if (tok && !tok.destroyed) {
+        try { syncTokenFlyHover(tok); } catch { /* ignore */ }
+      }
+    }
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(flush);
+  else Promise.resolve().then(flush);
 }
 
 let _pendingSupportReevalTimer: any = null;
@@ -7448,15 +8210,36 @@ function _scheduleSupportReeval(movedTokenId?: string | null) {
       if (!Array.isArray(placeables)) return;
       const g = (globalThis as any).game;
       const disableFalling = Boolean((globalThis as any).dnd5e?.settings?.disableFalling);
+      const sceneLevels = (globalThis as any).canvas?.scene?.levels;
+      const defaultBottom = Number((globalThis as any).canvas?.level?.elevation?.bottom ?? 0) || 0;
       for (const tok of placeables) {
         if (!tok || tok.destroyed || tok.isPreview) continue;
         const doc = tok.document;
-        const actor = tok.actor ?? doc?.actor;
+        const actor = _getTokenActorSafe(tok);
+        const elev = Number(doc?.elevation ?? 0);
+        const levelBottom = Number((doc?.level && sceneLevels?.get?.(doc.level)?.elevation?.bottom) ?? defaultBottom) || 0;
+        const hasFall = Boolean(actor?.statuses?.has?.('falling'));
+        // Fast-path: skip grounded idle tokens on floor elevation so large scenes with 100+ NPCs never stall on O(N²) support scans
+        if (
+          elev <= levelBottom &&
+          !hasFall &&
+          !tok._ssWasFalling &&
+          !tok._ssAirJump &&
+          !tok._ssFallPlunge &&
+          !tok._ssHoverBlend &&
+          !tok._ssHoverTarget &&
+          !(Number(tok._ssLastElevation) > levelBottom) &&
+          doc?.movementAction !== 'fly' &&
+          doc?.movementAction !== 'hover'
+        ) {
+          continue;
+        }
+        const activeActor = actor ?? (tok.actor ?? doc?.actor);
         if (
           doc &&
-          actor &&
+          activeActor &&
           !disableFalling &&
-          (!skipId || doc.id !== skipId) &&
+          (!skipId || doc.id !== skipId || (!tok._animation && !tok.movementAnimationPromise)) &&
           !tok._ssActiveMoveAnim &&
           !tok._ssAirJump &&
           !tok._ssFallPlunge &&
@@ -7465,14 +8248,14 @@ function _scheduleSupportReeval(movedTokenId?: string | null) {
           const canUpdate = Boolean(
             g?.user?.isActiveGM
             || (typeof g?.user?.isDesignated === 'function'
-              ? g.user.isDesignated((u: any) => u.active && actor.canUserModify?.(u, 'update'))
+              ? g.user.isDesignated((u: any) => u.active && activeActor.canUserModify?.(u, 'update'))
               : g?.user?.isGM)
           );
           if (canUpdate) {
             const shouldFall = !isTokenInLevelChangeRegion(tok) && Boolean(doc._isFalling());
-            const hasFall = Boolean(actor.statuses?.has?.('falling'));
-            if (shouldFall !== hasFall) {
-              actor.toggleStatusEffect?.('falling', { active: shouldFall });
+            const curHasFall = Boolean(activeActor.statuses?.has?.('falling'));
+            if (shouldFall !== curHasFall) {
+              activeActor.toggleStatusEffect?.('falling', { active: shouldFall });
             }
           }
         }
@@ -7489,11 +8272,6 @@ export function refreshTokenMovementSettings() {
   const cfg = getTokenMovementSettings();
   if (!cfg.vertical || !cfg.verticalBlur) {
     _clearAllDofFilters();
-  }
-  if (!cfg.vertical || !cfg.verticalTiles) {
-    for (const tile of Array.from(_perspectiveTiles)) {
-      _clearElevationPerspectiveForTile(tile);
-    }
   }
   if (!cfg.vertical) {
     _elevAnimatingTokens.clear();
@@ -7576,15 +8354,13 @@ class TokenMovementSettingsApp extends _BaseSettingsApp {
       parentBox.addEventListener?.('change', sync);
     };
     syncGroup('vertical', '[data-vertical-sub="true"]');
-    syncGroup('walk', '[data-walk-sub="true"]');
   }
 
   static async _onSubmitForm(_event: any, form: any, formData: any): Promise<void> {
     const raw = formData?.object ?? {};
     const keys: TokenMovementSettingKey[] = [
-      'walk', 'walkStyles', 'walkLimp',
-      'jump', 'fly', 'fall',
-      'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'
+      'walk', 'jump', 'fly', 'fall',
+      'vertical', 'verticalBlur', 'verticalCameraZoom'
     ];
     const gSettings = (globalThis as any).game?.settings;
     for (const k of keys) {
@@ -7598,64 +8374,13 @@ class TokenMovementSettingsApp extends _BaseSettingsApp {
   }
 }
 
-let _tokenStyleFieldInstalled = false;
-
-/** Inject per-token `flags.showstopper.movementStyle` selector into `TokenConfig` and `PrototypeTokenConfig`. */
-function _installTokenMovementStyleField() {
-  if (_tokenStyleFieldInstalled || typeof Hooks === 'undefined') return;
-  _tokenStyleFieldInstalled = true;
-  const inject = (app: any, html: any) => {
-    const el = html instanceof HTMLElement ? html : html?.[0];
-    if (!el || el.querySelector('[name="flags.showstopper.movementStyle"]')) return;
-    const anchor = el.querySelector('[name="flags.showstopper.footprintStyle"]')?.closest('.form-group')
-      ?? el.querySelector('[name="texture.tint"]')?.closest('.form-group');
-    if (!anchor) return;
-
-    const doc = app?.token ?? app?.document;
-    const current = getTokenMovementStyleFlag(doc);
-    const detected = detectAutoMovementStyle(doc);
-    const i18n = (globalThis as any).game?.i18n;
-    const loc = (key: string) => (typeof i18n?.localize === 'function' ? i18n.localize(key) : key);
-
-    const group = document.createElement('div');
-    group.className = 'form-group ss-token-movement-style';
-    const label = document.createElement('label');
-    label.textContent = loc(`${MODULE_ID}.tokenMovement.TokenStyleLabel`);
-    const fields = document.createElement('div');
-    fields.className = 'form-fields';
-    const select = document.createElement('select');
-    select.name = `flags.${MODULE_ID}.movementStyle`;
-    select.dataset.dtype = 'String';
-
-    for (const optId of MOVEMENT_STYLE_IDS) {
-      const opt = document.createElement('option');
-      opt.value = optId;
-      const baseText = loc(`${MODULE_ID}.tokenMovement.Styles.${optId}`);
-      opt.textContent = optId === 'auto'
-        ? `${baseText} (${loc(`${MODULE_ID}.tokenMovement.Styles.${detected}`)})`
-        : baseText;
-      if (optId === current) opt.selected = true;
-      select.appendChild(opt);
-    }
-
-    fields.appendChild(select);
-    group.append(label, fields);
-    anchor.insertAdjacentElement('afterend', group);
-    try { app.setPosition({ height: 'auto' }); } catch { /* noop */ }
-  };
-
-  Hooks.on('renderTokenConfig', inject);
-  Hooks.on('renderPrototypeTokenConfig', inject);
-}
-
 if (typeof Hooks !== 'undefined') {
   Hooks.once('init', () => {
     const gSettings = (globalThis as any).game?.settings;
     if (typeof gSettings?.register === 'function') {
       const keys: TokenMovementSettingKey[] = [
-        'walk', 'walkStyles', 'walkLimp',
-        'jump', 'fly', 'fall',
-        'vertical', 'verticalBlur', 'verticalCameraZoom', 'verticalTiles'
+        'walk', 'jump', 'fly', 'fall',
+        'vertical', 'verticalBlur', 'verticalCameraZoom'
       ];
       for (const k of keys) {
         gSettings.register(MODULE_ID, `${SETTING_NS}.${k}`, {
@@ -7678,7 +8403,6 @@ if (typeof Hooks !== 'undefined') {
       });
     }
     installJumpAnimationPatch();
-    _installTokenMovementStyleField();
     const apiPayload = {
       isJumpActionName,
       isFlyActionName,
@@ -7718,6 +8442,9 @@ if (typeof Hooks !== 'undefined') {
       computeFallingLoopFrame,
       computeFallPlungeFrame,
       computeElevationPerspective,
+      computeMaxVisibleAirborneScale,
+      computeAirborneCameraTarget,
+      ensureAirborneTokenVisible,
       getTokenVisualBounds,
       getObserverElevation,
       getTargetObserverElevation,
@@ -7728,12 +8455,7 @@ if (typeof Hooks !== 'undefined') {
       getTokenMovementSettings,
       refreshTokenMovementSettings,
       clearJumpStateForToken,
-      clearAllJumpAnimations,
-      MOVEMENT_STYLE_IDS,
-      MOVEMENT_STYLE_PROFILES,
-      detectAutoMovementStyle,
-      getTokenMovementStyleFlag,
-      resolveTokenMovementProfile
+      clearAllJumpAnimations
     };
     registerAPI('tokenMovement', apiPayload);
     registerAPI('jumpAnimation', apiPayload);
@@ -7782,13 +8504,41 @@ if (typeof Hooks !== 'undefined') {
     syncTokenFlyHover(token);
   });
 
+  let _controlTokenSyncQueued = false;
+  let _lastControlledToken: any = null;
   Hooks.on('controlToken', (token: any, controlled: boolean) => {
     if (controlled && token && !token.destroyed) {
       _primaryObserverToken = token;
-    } else if (_primaryObserverToken === token && !controlled) {
-      _primaryObserverToken = null;
+      _lastControlledToken = token;
+    } else {
+      if (_primaryObserverToken === token && !controlled) {
+        _primaryObserverToken = null;
+      }
+      if (_lastControlledToken === token && !controlled) {
+        _lastControlledToken = null;
+      }
+      if (_airborneCameraTarget && _airborneCameraTarget.token === token) {
+        _airborneCameraTarget = null;
+      }
     }
-    syncElevationPerspective();
+    if (_controlTokenSyncQueued) return;
+    _controlTokenSyncQueued = true;
+    const flush = () => {
+      _controlTokenSyncQueued = false;
+      const controlledList: any[] | undefined = (globalThis as any).canvas?.tokens?.controlled;
+      if (Array.isArray(controlledList) && controlledList.length === 1) {
+        const only = controlledList[0];
+        if (only && !only.destroyed) {
+          _primaryObserverToken = only;
+          _scheduleAirborneTokenVisibility(only);
+        }
+      } else if (!controlledList && _lastControlledToken && !_lastControlledToken.destroyed) {
+        _scheduleAirborneTokenVisibility(_lastControlledToken);
+      }
+      syncElevationPerspective();
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(flush);
+    else Promise.resolve().then(flush);
   });
 
   Hooks.on('createToken', () => {
@@ -7850,29 +8600,16 @@ if (typeof Hooks !== 'undefined') {
     _scheduleSupportReeval(null);
   });
 
-  Hooks.on('updateTile', (doc: any) => {
-    _scheduleSupportReeval(null);
-    if (doc?.object) _applyElevationPerspectiveToTile(doc.object);
-  });
-
-  Hooks.on('deleteTile', (doc: any) => {
-    if (doc?.object) _clearElevationPerspectiveForTile(doc.object);
+  Hooks.on('updateTile', () => {
     _scheduleSupportReeval(null);
   });
 
-  Hooks.on('drawTile', (tile: any) => {
+  Hooks.on('deleteTile', () => {
+    _scheduleSupportReeval(null);
+  });
+
+  Hooks.on('drawTile', () => {
     invalidateSupportingSurfaces();
-    if (tile && !tile.isPreview && tile.mesh && !tile.mesh.destroyed) {
-      if (!tile._ssTilePerspState) {
-        tile._ssBaseScaleX = tile.mesh.scale?.x ?? 1;
-        tile._ssBaseScaleY = tile.mesh.scale?.y ?? 1;
-      } else {
-        const base = _resolveBaseScale(tile);
-        tile._ssTilePerspState.baseScaleX = base.x;
-        tile._ssTilePerspState.baseScaleY = base.y;
-      }
-      _applyElevationPerspectiveToTile(tile);
-    }
   });
 
   Hooks.on('createRegion', () => {
@@ -7903,10 +8640,18 @@ if (typeof Hooks !== 'undefined') {
   });
 
   Hooks.on('applyTokenStatusEffect', (token: any, statusId: any, active: any) => {
-    if (token && statusId === 'falling' && active !== false && !token._ssFallPlunge) {
+    if (!token || token.destroyed) return;
+    if (statusId === 'falling' && active !== false && !token._ssFallPlunge) {
       token._ssLandedPlungeElev = undefined;
     }
-    if (token) syncTokenFlyHover(token);
+    // During Foundry v14 lazy `ActorDelta` construction (`doc.isLazyDelta === true`), `prepareData()` fires
+    // `applyTokenStatusEffect` BEFORE `Object.defineProperty(doc, 'delta', { value })` replaces the lazy getter.
+    // Synchronously reading `token.actor` inside this hook would re-enter `new ActorDelta()` infinitely.
+    if (token.document?.isLazyDelta) {
+      _deferStatusEffectSync(token);
+      return;
+    }
+    syncTokenFlyHover(token);
   });
 
   Hooks.on('createActiveEffect', (effect: any) => {

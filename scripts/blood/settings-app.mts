@@ -103,7 +103,7 @@ export const BLOOD_SETTING_SECTIONS = [
     titleKey: 'sectionColors',
     icon: 'fas fa-palette',
     fields: [
-      { key: 'useBloodsheet', type: 'checkbox' },
+      { key: 'creatureColors', type: 'checkbox' },
       { key: 'creatureTypePath', type: 'text' },
       { key: 'creatureTypeCustomPath', type: 'text' }
     ]

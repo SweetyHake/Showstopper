@@ -1,341 +1,609 @@
-/* ─── Configuration & State ─── */
+/**
+ * Smooth Camera subsystem for Showstopper (Foundry VTT v14+).
+ *
+ * Uses a single unified PIXI.Ticker controller (`SmoothCameraController`) that
+ * smoothly interpolates canvas panning (exponential damping) and cursor-anchored
+ * zooming (logarithmic damping) simultaneously without interrupting one another.
+ */
+
+import { registerAPI } from "../core/runtime.mjs";
 
 const MODULE_ID = "showstopper";
-const SK = "smoothCamera";
+const SETTING_NS = "smoothCamera";
 
-const DEFAULTS = {
+interface SmoothCameraSettings {
+  enabled: boolean;
+  panSpeed: number;
+  zoomSpeed: number;
+}
+
+const DEFAULTS: Readonly<SmoothCameraSettings> = Object.freeze({
   enabled: true,
   panSpeed: 5,
   zoomSpeed: 4
-};
+});
 
-const TYPES = {
+const SETTING_TYPES: Record<keyof SmoothCameraSettings, any> = {
   enabled: Boolean,
   panSpeed: Number,
   zoomSpeed: Number
 };
 
-let _panTickerCb = null;
-let _zoomTickerCb = null;
-let _targetPos = null;
-let _dragOrigin = null;
-let _patched = false;
-let _origWheel = null;
-let _origDrag = null;
-let _origPan = null;
-let _origAnimatePan = null;
-let _ptrUpHandler = null;
-// Promise resolver for our custom animatePan: interrupting an animation (user drag,
-// teardown) must resolve the promise so callers awaiting it never hang forever.
-let _animatePanResolve = null;
+const PATCH_ORIG = Symbol("showstopper.smoothCamera.orig");
+const POS_EPSILON = 0.5;
+const LOG_SCALE_EPSILON = 0.002;
+const MAX_FRAME_DT = 0.05;
 
-function get(key) {
-  try { return game.settings.get(MODULE_ID, `${SK}.${key}`); }
-  catch { return DEFAULTS[key]; }
+function readSetting<K extends keyof SmoothCameraSettings>(key: K): SmoothCameraSettings[K] {
+  try {
+    const val = game.settings.get(MODULE_ID, `${SETTING_NS}.${key}`);
+    if (val !== undefined) return val as SmoothCameraSettings[K];
+  } catch { /* fallback before init / headless tests */ }
+  return DEFAULTS[key];
 }
 
-// Speeds are read from settings EVERY FRAME ON PURPOSE (60 Map lookups/s is negligible).
-// An "animation-lifetime" cache was tried and removed: killPan/_submit did not invalidate it,
-// so after changing panSpeed, drags kept crawling at the stale value until an external
-// killAll occurred (mouse wheel / scene change / animatePan).
-
-/* ─── Lifecycle & Coordinate Helpers ─── */
-
-function killPan() {
-  if (_panTickerCb) {
-    canvas.app?.ticker.remove(_panTickerCb);
-    _panTickerCb = null;
+function unwrapOriginal<T extends Function>(fn: any): T {
+  let cur = fn;
+  const seen = new Set();
+  while (cur && typeof cur === "function" && cur[PATCH_ORIG] && !seen.has(cur)) {
+    seen.add(cur);
+    cur = cur[PATCH_ORIG];
   }
-  _targetPos = null;
-  _dragOrigin = undefined;
-  // Target scale must be cleared alongside pan: previously only killZoom cleared it,
-  // so an external canvas.pan interrupting a zoomed animatePan left it dangling —
-  // causing the next scale-less animatePan to inherit a stale zoom target.
-  window.__sstTargetScale = undefined;
-  if (_animatePanResolve) {
-    const resolve = _animatePanResolve;
-    _animatePanResolve = null;
-    resolve();
+  return cur;
+}
+
+function resolveClientToWorld(clientX: number, clientY: number): { x: number; y: number } | null {
+  if (!canvas?.stage) return null;
+  if (typeof canvas.canvasCoordinatesFromClient === "function") {
+    const pt = canvas.canvasCoordinatesFromClient({ x: clientX, y: clientY });
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      return { x: pt.x, y: pt.y };
+    }
   }
+  const view = canvas.app?.view;
+  if (!view || typeof canvas.stage.worldTransform?.applyInverse !== "function") return null;
+  const rect = view.getBoundingClientRect();
+  const inv = canvas.stage.worldTransform.applyInverse({
+    x: clientX - rect.left,
+    y: clientY - rect.top
+  });
+  return inv && Number.isFinite(inv.x) && Number.isFinite(inv.y) ? { x: inv.x, y: inv.y } : null;
 }
 
-function killZoom() {
-  if (_zoomTickerCb) {
-    canvas.app?.ticker.remove(_zoomTickerCb);
-    _zoomTickerCb = null;
+function normalizeWheelNotches(event: any): number {
+  const raw = Number.isFinite(event?.delta) ? Number(event.delta) : (Number(event?.deltaY) || 0);
+  if (!raw) return 0;
+  const scaled = event.deltaMode === 1
+    ? raw / 3
+    : event.deltaMode === 2
+      ? raw * 3
+      : raw / 100;
+  const mag = Math.min(1.0, Math.max(0.05, Math.abs(scaled)));
+  return Math.sign(scaled) * mag;
+}
+
+class SmoothCameraController {
+  declare _attached: boolean;
+  declare _running: boolean;
+  declare _applyingPan: boolean;
+  declare _goalPos: { x: number; y: number } | null;
+  declare _goalScale: number | null;
+  declare _zoomAnchor: { x: number; y: number } | null;
+  declare _dragging: boolean;
+  declare _lastDragScreen: { x: number; y: number } | null;
+  declare _panResolvers: Array<() => void>;
+  declare _origPan: any;
+  declare _origAnimatePan: any;
+  declare _origWheel: any;
+  declare _origDragStart: any;
+  declare _origDragMove: any;
+  declare _origDragDrop: any;
+  declare _origDragCancel: any;
+  declare _onWindowEndDrag: (() => void) | null;
+  declare _boundTick: () => void;
+
+  constructor() {
+    this._attached = false;
+    this._running = false;
+    this._applyingPan = false;
+    this._goalPos = null;
+    this._goalScale = null;
+    this._zoomAnchor = null;
+    this._dragging = false;
+    this._lastDragScreen = null;
+    this._panResolvers = [];
+    this._origPan = null;
+    this._origAnimatePan = null;
+    this._origWheel = null;
+    this._origDragStart = null;
+    this._origDragMove = null;
+    this._origDragDrop = null;
+    this._origDragCancel = null;
+    this._onWindowEndDrag = null;
+    this._boundTick = () => this._tick();
   }
-  window.__sstTargetScale = undefined;
-}
 
-function killAll() {
-  killPan();
-  killZoom();
-  foundry.canvas?.animation?.CanvasAnimation?.terminateAnimation?.("canvas.animatePan");
-}
+  get activeScaleGoal(): number | null {
+    return this._goalScale;
+  }
 
-function getMouseWorldPosition(event) {
-  const viewPos = canvas.scene?._viewPosition ?? { x: 0, y: 0, scale: 1 };
-  const dims = canvas.screenDimensions;
-  const viewLeft = viewPos.x - dims[0] / 2 / viewPos.scale;
-  const viewTop  = viewPos.y - dims[1] / 2 / viewPos.scale;
-  const canvasEl = canvas.app?.view;
-  const pivot    = canvas.stage?.pivot;
-  const scale    = canvas.stage?.scale.x ?? 1;
-  if (!canvasEl || !pivot) return null;
-  const rect = canvasEl.getBoundingClientRect();
-  return {
-    x: (event.x - rect.x) / scale + viewLeft,
-    y: (event.y - rect.y) / scale + viewTop
-  };
-}
+  /** Adjust an in-flight zoom target proportionally (used by elevation perspective camera zoom). */
+  scaleGoalBy(ratio: number): void {
+    if (this._goalScale == null || !Number.isFinite(ratio) || !(ratio > 0)) return;
+    const raw = this._goalScale * ratio;
+    const constrained = canvas?._constrainView?.({ scale: raw })?.scale ?? raw;
+    if (Number.isFinite(constrained) && constrained > 0) {
+      this._goalScale = constrained;
+    }
+  }
 
-/* ─── Canvas Input & Pan Patching ─── */
+  cancelPan(): void {
+    this._goalPos = null;
+    this._dragging = false;
+    this._lastDragScreen = null;
+    this._flushPanResolvers();
+    this._stopTickerIfIdle();
+  }
 
-function patchPan() {
-  const origPan = _origPan;
-  const panWrapper = function (opts) {
-    const internal = opts?.__sstInternal;
-    if (opts && "__sstInternal" in opts) delete opts.__sstInternal;
-    // External pans during an ACTIVE right-click drag must not wipe out the accumulated
-    // drag target: the drag lag (v / panSpeed, hundreds of px during fast motion) would be
-    // discarded on every call, turning a per-frame external panner into a ~8% mouse-speed crawl.
-    // Offset the target by the pivot delta applied by the external call so the drag continues smoothly.
-    if (!internal && _dragOrigin && _targetPos && canvas.stage) {
-      const px = canvas.stage.pivot.x, py = canvas.stage.pivot.y;
-      const res = origPan.call(this, opts);
-      _targetPos.x += canvas.stage.pivot.x - px;
-      _targetPos.y += canvas.stage.pivot.y - py;
+  cancelZoom(): void {
+    this._goalScale = null;
+    this._zoomAnchor = null;
+    this._stopTickerIfIdle();
+  }
+
+  cancelAll(): void {
+    this._goalPos = null;
+    this._goalScale = null;
+    this._zoomAnchor = null;
+    this._dragging = false;
+    this._lastDragScreen = null;
+    this._flushPanResolvers();
+    this._stopTicker();
+    try {
+      foundry.canvas?.animation?.CanvasAnimation?.terminateAnimation?.("canvas.animatePan");
+    } catch { /* non-critical */ }
+  }
+
+  /** Reset internal state on scene change before attaching to the new Canvas instance. */
+  resetForCanvasInit(): void {
+    this.cancelAll();
+    this._detachWindowListeners();
+    this._origPan = null;
+    this._origAnimatePan = null;
+    this._origWheel = null;
+    this._origDragStart = null;
+    this._origDragMove = null;
+    this._origDragDrop = null;
+    this._origDragCancel = null;
+    this._attached = false;
+  }
+
+  attach(): void {
+    if (this._attached || !canvas) return;
+    this._attached = true;
+
+    const origPan = unwrapOriginal<any>(canvas.pan);
+    const origAnimatePan = unwrapOriginal<any>(canvas.animatePan);
+    const origWheel = unwrapOriginal<any>(canvas._onMouseWheel);
+    const origDragStart = unwrapOriginal<any>(canvas._onDragRightStart);
+    const origDragMove = unwrapOriginal<any>(canvas._onDragRightMove);
+    const origDragDrop = unwrapOriginal<any>(canvas._onDragRightDrop);
+    const origDragCancel = unwrapOriginal<any>(canvas._onDragRightCancel);
+
+    this._origPan = origPan.bind(canvas);
+    this._origAnimatePan = origAnimatePan.bind(canvas);
+    this._origWheel = origWheel;
+    this._origDragStart = origDragStart;
+    this._origDragMove = origDragMove;
+    this._origDragDrop = origDragDrop;
+    this._origDragCancel = origDragCancel;
+
+    const self = this;
+
+    const panWrapper: any = function (opts: any) {
+      return self._handlePan(this, opts);
+    };
+    panWrapper[PATCH_ORIG] = origPan;
+    canvas.pan = panWrapper;
+
+    const animatePanWrapper: any = function (target: any, options: any = {}) {
+      return self._handleAnimatePan(target, options);
+    };
+    animatePanWrapper[PATCH_ORIG] = origAnimatePan;
+    canvas.animatePan = animatePanWrapper;
+
+    const wheelWrapper: any = function (event: any) {
+      return self._handleWheel(this, event);
+    };
+    wheelWrapper[PATCH_ORIG] = origWheel;
+    canvas._onMouseWheel = wheelWrapper;
+
+    const dragStartWrapper: any = function (event: any) {
+      return self._handleDragStart(this, event);
+    };
+    dragStartWrapper[PATCH_ORIG] = origDragStart;
+    canvas._onDragRightStart = dragStartWrapper;
+
+    const dragMoveWrapper: any = function (event: any) {
+      return self._handleDragMove(this, event);
+    };
+    dragMoveWrapper[PATCH_ORIG] = origDragMove;
+    canvas._onDragRightMove = dragMoveWrapper;
+
+    const dragDropWrapper: any = function (event: any) {
+      self._endDrag();
+      return origDragDrop?.call(this, event);
+    };
+    dragDropWrapper[PATCH_ORIG] = origDragDrop;
+    canvas._onDragRightDrop = dragDropWrapper;
+
+    const dragCancelWrapper: any = function (event: any) {
+      self._endDrag();
+      return origDragCancel?.call(this, event);
+    };
+    dragCancelWrapper[PATCH_ORIG] = origDragCancel;
+    canvas._onDragRightCancel = dragCancelWrapper;
+
+    this._attachWindowListeners();
+  }
+
+  detach(): void {
+    if (!this._attached) return;
+    this.cancelAll();
+    this._detachWindowListeners();
+    if (canvas) {
+      if (this._origPan) canvas.pan = unwrapOriginal(canvas.pan);
+      if (this._origAnimatePan) canvas.animatePan = unwrapOriginal(canvas.animatePan);
+      if (this._origWheel) canvas._onMouseWheel = this._origWheel;
+      if (this._origDragStart) canvas._onDragRightStart = this._origDragStart;
+      if (this._origDragMove) canvas._onDragRightMove = this._origDragMove;
+      if (this._origDragDrop) canvas._onDragRightDrop = this._origDragDrop;
+      if (this._origDragCancel) canvas._onDragRightCancel = this._origDragCancel;
+    }
+    this._origPan = null;
+    this._origAnimatePan = null;
+    this._origWheel = null;
+    this._origDragStart = null;
+    this._origDragMove = null;
+    this._origDragDrop = null;
+    this._origDragCancel = null;
+    this._attached = false;
+  }
+
+  /* ─── Internal Lifecycle Helpers ─── */
+
+  _attachWindowListeners(): void {
+    this._detachWindowListeners();
+    this._onWindowEndDrag = () => this._endDrag();
+    window.addEventListener("pointerup", this._onWindowEndDrag);
+    window.addEventListener("blur", this._onWindowEndDrag);
+  }
+
+  _detachWindowListeners(): void {
+    if (!this._onWindowEndDrag) return;
+    window.removeEventListener("pointerup", this._onWindowEndDrag);
+    window.removeEventListener("blur", this._onWindowEndDrag);
+    this._onWindowEndDrag = null;
+  }
+
+  _endDrag(): void {
+    this._dragging = false;
+    this._lastDragScreen = null;
+  }
+
+  _ensureTicker(): void {
+    if (this._running || !canvas?.app?.ticker) return;
+    this._running = true;
+    canvas.app.ticker.add(this._boundTick);
+  }
+
+  _stopTicker(): void {
+    if (!this._running) return;
+    this._running = false;
+    try { canvas?.app?.ticker?.remove?.(this._boundTick); } catch { /* noop */ }
+  }
+
+  _stopTickerIfIdle(): void {
+    if (this._goalPos === null && this._goalScale === null) {
+      this._stopTicker();
+    }
+  }
+
+  _flushPanResolvers(): void {
+    if (!this._panResolvers.length) return;
+    const list = this._panResolvers;
+    this._panResolvers = [];
+    for (const resolve of list) {
+      try { resolve(); } catch { /* noop */ }
+    }
+  }
+
+  _invokeRawPan(opts: any): any {
+    this._applyingPan = true;
+    try {
+      return this._origPan(opts);
+    } finally {
+      this._applyingPan = false;
+    }
+  }
+
+  /* ─── Canvas Handler Wrappers ─── */
+
+  _handlePan(ctx: any, opts: any): any {
+    const isInternal = this._applyingPan || Boolean(opts?.__sstInternal);
+    let cleanOpts = opts;
+    if (opts && typeof opts === "object" && "__sstInternal" in opts) {
+      cleanOpts = { ...opts };
+      delete cleanOpts.__sstInternal;
+    }
+
+    if (isInternal) {
+      return this._origPan.call(ctx, cleanOpts);
+    }
+
+    // Preserve active right-click drag target if an external system shifts the pivot
+    if (this._dragging && this._goalPos && canvas?.stage) {
+      const prevX = canvas.stage.pivot.x;
+      const prevY = canvas.stage.pivot.y;
+      const res = this._origPan.call(ctx, cleanOpts);
+      this._goalPos.x += canvas.stage.pivot.x - prevX;
+      this._goalPos.y += canvas.stage.pivot.y - prevY;
+      if (cleanOpts?.scale !== undefined) {
+        this.cancelZoom();
+      }
       return res;
     }
-    if (!internal) killPan();
-    return origPan.call(this, opts);
-  };
-  panWrapper.__sstOrig = origPan;
-  canvas.pan = panWrapper;
-}
 
-function onDragRightMove(event) {
-  if (!canvas.app || !canvas.stage || !get("enabled")) {
-    if (_origDrag) return _origDrag.call(canvas, event);
-    return;
+    // External non-drag pan overrides any active smooth pan/zoom target
+    this._goalPos = null;
+    if (cleanOpts?.scale !== undefined || (cleanOpts?.x !== undefined && this._zoomAnchor)) {
+      this._goalScale = null;
+      this._zoomAnchor = null;
+    }
+    this._flushPanResolvers();
+    this._stopTickerIfIdle();
+    return this._origPan.call(ctx, cleanOpts);
   }
 
-  // Not every event dispatched by MouseManager carries movementX: without this guard,
-  // origin becomes NaN, target becomes NaN, and the ticker's NaN guard kills the pan on
-  // the very first frame (camera never moves at all). Fallback: zero step.
-  _dragOrigin ?? (_dragOrigin = {
-    x: event.globalX - (Number.isFinite(event.movementX) ? event.movementX : 0),
-    y: event.globalY - (Number.isFinite(event.movementY) ? event.movementY : 0)
-  });
+  _handleDragStart(ctx: any, event: any): any {
+    if (!canvas?.app || !canvas?.stage || !readSetting("enabled")) {
+      return this._origDragStart?.call(ctx, event);
+    }
+    this._dragging = true;
+    const gx = Number(event?.global?.x ?? event?.globalX);
+    const gy = Number(event?.global?.y ?? event?.globalY);
+    this._lastDragScreen = Number.isFinite(gx) && Number.isFinite(gy) ? { x: gx, y: gy } : null;
+    return this._origDragStart?.call(ctx, event);
+  }
 
-  const cur = { x: event.globalX, y: event.globalY };
+  _handleDragMove(ctx: any, event: any): any {
+    if (!canvas?.app || !canvas?.stage || !readSetting("enabled")) {
+      return this._origDragMove?.call(ctx, event);
+    }
 
-  if (cur.x === _dragOrigin.x && cur.y === _dragOrigin.y) return;
+    const gx = Number(event?.global?.x ?? event?.globalX);
+    const gy = Number(event?.global?.y ?? event?.globalY);
+    if (!Number.isFinite(gx) || !Number.isFinite(gy)) return;
 
-  killZoom();
-  foundry.canvas?.animation?.CanvasAnimation?.terminateAnimation?.("canvas.animatePan");
+    if (!this._dragging || !this._lastDragScreen) {
+      this._dragging = true;
+      this._lastDragScreen = { x: gx, y: gy };
+      return;
+    }
 
-  if (_targetPos) {
-    _targetPos.x -= (cur.x - _dragOrigin.x) / canvas.stage.scale._x;
-    _targetPos.y -= (cur.y - _dragOrigin.y) / canvas.stage.scale._y;
-  } else {
-    _targetPos = {
-      x: canvas.stage.pivot._x - (cur.x - _dragOrigin.x) / canvas.stage.scale._x,
-      y: canvas.stage.pivot._y - (cur.y - _dragOrigin.y) / canvas.stage.scale._y
+    const screenDx = gx - this._lastDragScreen.x;
+    const screenDy = gy - this._lastDragScreen.y;
+    this._lastDragScreen = { x: gx, y: gy };
+    if (screenDx === 0 && screenDy === 0) return;
+
+    const scale = Number(canvas.stage.scale.x) || 1;
+    if (!(scale > 0)) return;
+    const dragMod = Number(globalThis.CONFIG?.Canvas?.dragSpeedModifier) || 1;
+    const worldDx = (screenDx * dragMod) / scale;
+    const worldDy = (screenDy * dragMod) / scale;
+
+    try {
+      foundry.canvas?.animation?.CanvasAnimation?.terminateAnimation?.("canvas.animatePan");
+    } catch { /* noop */ }
+    this._flushPanResolvers();
+
+    const baseX = this._goalPos ? this._goalPos.x : canvas.stage.pivot.x;
+    const baseY = this._goalPos ? this._goalPos.y : canvas.stage.pivot.y;
+    const nextGoal = canvas._constrainView?.({
+      x: baseX - worldDx,
+      y: baseY - worldDy,
+      scale: this._goalScale ?? scale
+    });
+    this._goalPos = {
+      x: Number.isFinite(nextGoal?.x) ? nextGoal.x : (baseX - worldDx),
+      y: Number.isFinite(nextGoal?.y) ? nextGoal.y : (baseY - worldDy)
     };
+
+    // Match core Foundry drag behavior by resetting token tab cycling
+    if (canvas.tokens) canvas.tokens._tabIndex = null;
+
+    this._ensureTicker();
   }
 
-  _dragOrigin = cur;
+  _handleWheel(ctx: any, event: any): any {
+    if (!canvas?.app || !canvas?.stage || !readSetting("enabled")) {
+      return this._origWheel?.call(ctx, event);
+    }
 
-  if (_panTickerCb) return;
+    const notches = normalizeWheelNotches(event);
+    if (!notches) return;
 
-  _panTickerCb = () => {
-    const delta = (canvas.app.ticker.deltaMS || 16.666) / 1000;
-    if (!_targetPos || !canvas.stage) return;
+    const anchor = resolveClientToWorld(event.clientX, event.clientY);
+    if (!anchor) return;
 
-    const cx = canvas.stage.pivot.x;
-    const cy = canvas.stage.pivot.y;
-    const dx = _targetPos.x - cx;
-    const dy = _targetPos.y - cy;
-    // A NaN pivot/target would never converge and would pan into NaN forever
-    // (causing the scene to stop rendering).
-    if (!Number.isFinite(dx) || !Number.isFinite(dy)) { killPan(); return; }
-    const factor = 1 - Math.exp(-get("panSpeed") * delta);
+    try {
+      foundry.canvas?.animation?.CanvasAnimation?.terminateAnimation?.("canvas.animatePan");
+    } catch { /* noop */ }
 
-    canvas.pan({
-      x: cx + dx * factor,
-      y: cy + dy * factor,
-      __sstInternal: true
-    });
+    const baseScale = this._goalScale ?? (Number(canvas.stage.scale.x) || 1);
+    const factor = Math.pow(1.05, -notches);
+    const rawScale = baseScale * factor;
+    const constrained = canvas._constrainView?.({ scale: rawScale })?.scale ?? rawScale;
+    if (!Number.isFinite(constrained) || !(constrained > 0)) return;
 
-    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) killPan();
-  };
-
-  canvas.app.ticker.add(_panTickerCb);
-}
-
-function onMouseWheel(event) {
-  if (!canvas.app || !get("enabled")) {
-    if (_origWheel) return _origWheel.call(canvas, event);
-    return;
+    this._goalScale = constrained;
+    this._zoomAnchor = anchor;
+    this._ensureTicker();
   }
 
-  const mouseWorld = getMouseWorldPosition({ x: event.clientX, y: event.clientY });
-  if (!mouseWorld) return;
+  _handleAnimatePan(target: any, options: any = {}): Promise<any> {
+    if (!readSetting("enabled") || !canvas?.app || !canvas?.stage) {
+      return this._origAnimatePan(target, options);
+    }
 
-  const dz = event.delta < 0 ? 1.05 : 0.95;
-  const raw = (window.__sstTargetScale ?? canvas.stage?.scale.x ?? 1) * dz;
-
-  killZoom();
-  foundry.canvas?.animation?.CanvasAnimation?.terminateAnimation?.("canvas.animatePan");
-  killPan();
-
-  window.__sstTargetScale = canvas._constrainView({ scale: raw }).scale;
-
-  _zoomTickerCb = () => {
-    const delta = (canvas.app.ticker.deltaMS || 16.666) / 1000;
-    if (!canvas.stage) return;
-
-    const cur = canvas.stage.scale.x;
-    const target = window.__sstTargetScale ?? cur;
-    const ds = target - cur;
-    const factor = 1 - Math.exp(-get("zoomSpeed") * delta);
-    const next = cur + ds * factor;
-
-    const dx = (mouseWorld.x - canvas.stage.pivot.x) * (1 - cur / next);
-    const dy = (mouseWorld.y - canvas.stage.pivot.y) * (1 - cur / next);
-
-    canvas.pan({
-      x: canvas.stage.pivot.x + dx,
-      y: canvas.stage.pivot.y + dy,
-      scale: next,
-      __sstInternal: true
-    });
-
-    if (Math.abs(ds) < canvas.stage.scale.x * 0.01) killZoom();
-  };
-
-  canvas.app.ticker.add(_zoomTickerCb);
-}
-
-function patchCanvas() {
-  if (_patched) return;
-  _patched = true;
-
-  // Grid changes (and other redraws) re-initialize the SAME Canvas instance:
-  // canvasInit fires with our live wrappers still occupying the original slots.
-  // Capturing them as "originals" would stack wrappers, so an internal pan (whose
-  // __sstInternal flag was already stripped by the outer wrapper) would reach the inner
-  // wrapper as "external" — calling killPan every frame, turning drags into a crawl, and
-  // (since killPan clears target scale) instantly killing zoom as well. Unwrap via __sstOrig.
-  const unwrap = (fn) => fn?.__sstOrig ?? fn;
-  _origWheel = unwrap(canvas._onMouseWheel);
-  _origDrag = unwrap(canvas._onDragRightMove);
-  _origPan = unwrap(canvas.pan).bind(canvas);
-  _origAnimatePan = unwrap(canvas.animatePan).bind(canvas);
-
-  (onMouseWheel as any).__sstOrig = _origWheel;
-  (onDragRightMove as any).__sstOrig = _origDrag;
-  canvas._onMouseWheel = onMouseWheel;
-  canvas._onDragRightMove = onDragRightMove;
-
-  patchPan();
-
-  if (_ptrUpHandler) window.removeEventListener("pointerup", _ptrUpHandler);
-  _ptrUpHandler = () => { _dragOrigin = undefined; };
-  window.addEventListener("pointerup", _ptrUpHandler);
-
-  const animatePanWrapper = function (target, options = {}) {
-    if (!get("enabled")) return _origAnimatePan(target, options);
-
-    // Choreographies with explicit timing (__sstTimed) require exact duration
-    // (e.g. camera arriving right at an attack wind-up in 550 ms instead of a 1.5 s
-    // exponential tail).
+    // Exact-duration choreographies (e.g. attack camera sweeps) bypass exponential damping
     if (target?.__sstTimed) {
       const cleanTarget = { ...target };
       delete cleanTarget.__sstTimed;
-      killAll();
-      return _origAnimatePan(cleanTarget, options);
+      this.cancelAll();
+      return this._origAnimatePan(cleanTarget, options);
     }
 
-    // Non-finite target coordinates: our exponential ticker would never converge, whereas
-    // core's animation has a finite duration — delegate such calls to core.
-    if (target && (!Number.isFinite(target.x) || !Number.isFinite(target.y))) {
-      return _origAnimatePan(target, options);
+    const hasX = target && target.x !== undefined;
+    const hasY = target && target.y !== undefined;
+    const hasScale = target && target.scale !== undefined;
+
+    if ((hasX && !Number.isFinite(target.x)) || (hasY && !Number.isFinite(target.y))
+      || (hasScale && (!Number.isFinite(target.scale) || !(target.scale > 0)))) {
+      return this._origAnimatePan(target, options);
     }
 
-    killAll();
+    this.cancelAll();
 
-    _targetPos = {
-      x: target.x ?? canvas.stage.pivot.x,
-      y: target.y ?? canvas.stage.pivot.y
-    };
-
-    if (target.scale !== undefined) {
-      window.__sstTargetScale = canvas._constrainView({ scale: target.scale }).scale;
-    }
-
-    return new Promise<void>(resolve => {
-      _animatePanResolve = resolve;
-      _panTickerCb = () => {
-        const delta = (canvas.app.ticker.deltaMS || 16.666) / 1000;
-        if (!_targetPos || !canvas.stage) return;
-
-        const cx = canvas.stage.pivot.x;
-        const cy = canvas.stage.pivot.y;
-        const dx = _targetPos.x - cx;
-        const dy = _targetPos.y - cy;
-        // A NaN pivot/target would never converge and would pan into NaN forever
-        // (causing the scene to stop rendering).
-        if (!Number.isFinite(dx) || !Number.isFinite(dy)) { killPan(); return; }
-        const factor = 1 - Math.exp(-get("panSpeed") * delta);
-
-        const panOpts: any = {
-          x: cx + dx * factor,
-          y: cy + dy * factor,
-          __sstInternal: true
-        };
-
-        if (window.__sstTargetScale !== undefined) {
-          const curS = canvas.stage.scale.x;
-          const ds = window.__sstTargetScale - curS;
-          panOpts.scale = curS + ds * factor;
-          if (Math.abs(ds) < 0.001) window.__sstTargetScale = undefined;
-        }
-
-        canvas.pan(panOpts);
-
-        // Pure zoom-in-place (target == current pivot) converges in position on the
-        // VERY FIRST frame — without also checking scale convergence, animatePan would
-        // resolve immediately and freeze the camera mid-zoom.
-        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5
-          && (window.__sstTargetScale === undefined
-            || Math.abs(window.__sstTargetScale - canvas.stage.scale.x) < 0.001)) {
-          killPan();
-          resolve();
-        }
-      };
-
-      canvas.app.ticker.add(_panTickerCb);
+    const constrained = canvas._constrainView?.({
+      x: hasX ? target.x : canvas.stage.pivot.x,
+      y: hasY ? target.y : canvas.stage.pivot.y,
+      scale: hasScale ? target.scale : canvas.stage.scale.x
     });
-  };
-  animatePanWrapper.__sstOrig = _origAnimatePan;
-  canvas.animatePan = animatePanWrapper;
+
+    if (hasX || hasY) {
+      this._goalPos = {
+        x: Number.isFinite(constrained?.x) ? constrained.x : (hasX ? target.x : canvas.stage.pivot.x),
+        y: Number.isFinite(constrained?.y) ? constrained.y : (hasY ? target.y : canvas.stage.pivot.y)
+      };
+    }
+    if (hasScale) {
+      const s = Number.isFinite(constrained?.scale) ? constrained.scale : target.scale;
+      if (s > 0) this._goalScale = s;
+      this._zoomAnchor = null;
+    }
+
+    if (this._goalPos === null && this._goalScale === null) {
+      return Promise.resolve(true);
+    }
+
+    return new Promise<boolean>((resolve) => {
+      this._panResolvers.push(() => resolve(true));
+      this._ensureTicker();
+    });
+  }
+
+  /* ─── Unified Frame Step ─── */
+
+  _tick(): void {
+    if (!canvas?.stage || !canvas?.app?.ticker) {
+      this.cancelAll();
+      return;
+    }
+
+    const dt = Math.min((Number(canvas.app.ticker.deltaMS) || 16.666) / 1000, MAX_FRAME_DT);
+    const curX = Number(canvas.stage.pivot.x);
+    const curY = Number(canvas.stage.pivot.y);
+    const curScale = Number(canvas.stage.scale.x);
+
+    if (!Number.isFinite(curX) || !Number.isFinite(curY) || !Number.isFinite(curScale) || !(curScale > 0)) {
+      this.cancelAll();
+      return;
+    }
+
+    let nextX = curX;
+    let nextY = curY;
+    let nextScale: number | undefined;
+    let changed = false;
+
+    // 1) Logarithmic zoom damping (simultaneous with panning)
+    if (this._goalScale !== null) {
+      const targetScale = this._goalScale;
+      if (!Number.isFinite(targetScale) || !(targetScale > 0)) {
+        this._goalScale = null;
+        this._zoomAnchor = null;
+      } else {
+        const logRatio = Math.log(targetScale / curScale);
+        const zSpeed = Math.max(0.1, Number(readSetting("zoomSpeed")) || DEFAULTS.zoomSpeed);
+        const zBlend = 1 - Math.exp(-zSpeed * dt);
+        const zoomDone = Math.abs(logRatio) < LOG_SCALE_EPSILON;
+        const stepScale = zoomDone ? targetScale : curScale * Math.exp(logRatio * zBlend);
+        nextScale = stepScale;
+        changed = true;
+
+        // Cursor-anchored zoom: keep `_zoomAnchor` stationary under the pointer and shift active pan goal by the same delta
+        if (this._zoomAnchor) {
+          const shiftFactor = 1 - curScale / stepScale;
+          const shiftX = (this._zoomAnchor.x - curX) * shiftFactor;
+          const shiftY = (this._zoomAnchor.y - curY) * shiftFactor;
+          nextX += shiftX;
+          nextY += shiftY;
+          if (this._goalPos) {
+            this._goalPos.x += shiftX;
+            this._goalPos.y += shiftY;
+          }
+        }
+
+        if (zoomDone) {
+          this._goalScale = null;
+          this._zoomAnchor = null;
+        }
+      }
+    }
+
+    // 2) Exponential pan damping
+    if (this._goalPos !== null) {
+      const dx = this._goalPos.x - nextX;
+      const dy = this._goalPos.y - nextY;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+        this._goalPos = null;
+      } else {
+        const pSpeed = Math.max(0.1, Number(readSetting("panSpeed")) || DEFAULTS.panSpeed);
+        const pBlend = 1 - Math.exp(-pSpeed * dt);
+        const panDone = !this._dragging && Math.abs(dx) < POS_EPSILON && Math.abs(dy) < POS_EPSILON;
+        if (panDone) {
+          nextX = this._goalPos.x;
+          nextY = this._goalPos.y;
+          this._goalPos = null;
+        } else {
+          nextX += dx * pBlend;
+          nextY += dy * pBlend;
+        }
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      const panOpts: any = { x: nextX, y: nextY };
+      if (nextScale !== undefined) panOpts.scale = nextScale;
+      this._invokeRawPan(panOpts);
+    }
+
+    if (this._goalPos === null && this._goalScale === null) {
+      this._flushPanResolvers();
+      this._stopTicker();
+    }
+  }
 }
 
-function unpatch() {
-  if (!_patched) return;
-  killAll();
-  if (_origWheel) canvas._onMouseWheel = _origWheel;
-  if (_origDrag) canvas._onDragRightMove = _origDrag;
-  if (_origPan) canvas.pan = _origPan;
-  if (_origAnimatePan) canvas.animatePan = _origAnimatePan;
-  if (_ptrUpHandler) { window.removeEventListener("pointerup", _ptrUpHandler); _ptrUpHandler = null; }
-  _origWheel = null;
-  _origDrag = null;
-  _origPan = null;
-  _origAnimatePan = null;
-  _patched = false;
+const _controller = new SmoothCameraController();
+
+function killPan(): void {
+  _controller.cancelPan();
+}
+
+function killZoom(): void {
+  _controller.cancelZoom();
 }
 
 /* ─── Settings Dialog (ApplicationV2) ─── */
@@ -364,95 +632,88 @@ class SmoothCameraConfig extends HandlebarsApplicationMixin(ApplicationV2) {
 
   async _prepareContext() {
     return {
-      enabled: get("enabled"),
-      panSpeed: get("panSpeed"),
-      zoomSpeed: get("zoomSpeed")
+      enabled: readSetting("enabled"),
+      panSpeed: readSetting("panSpeed"),
+      zoomSpeed: readSetting("zoomSpeed")
     };
   }
 
-  static async _submit(event, form, formData) {
-    const d = formData.object;
-    for (const k of Object.keys(TYPES)) {
-      if (TYPES[k] === Boolean && !(k in d)) d[k] = false;
+  static async _submit(_event: any, _form: any, formData: any) {
+    const data = formData.object;
+    for (const key of Object.keys(SETTING_TYPES) as Array<keyof SmoothCameraSettings>) {
+      if (SETTING_TYPES[key] === Boolean && !(key in data)) data[key] = false;
     }
-    for (const [k, v] of Object.entries(d)) {
-      if (k in DEFAULTS) await game.settings.set(MODULE_ID, `${SK}.${k}`, v);
+    for (const [key, value] of Object.entries(data)) {
+      if (key in DEFAULTS) {
+        await game.settings.set(MODULE_ID, `${SETTING_NS}.${key}`, value);
+      }
     }
-    if (get("enabled")) {
-      if (!_patched) patchCanvas();
-    } else {
-      unpatch();
-    }
+    if (readSetting("enabled")) _controller.attach();
+    else _controller.detach();
   }
 
   _onRender() {
-    this.element.querySelectorAll(".sst-field-pair").forEach(group => {
+    this.element.querySelectorAll(".sst-field-pair").forEach((group: any) => {
       const range = group.querySelector('input[type="range"]');
       const num = group.querySelector('input[type="number"]');
       if (!range || !num) return;
       range.addEventListener("input", () => { num.value = range.value; });
       num.addEventListener("input", () => {
-        const c = Math.max(+range.min, Math.min(+range.max, +num.value));
-        range.value = c;
+        const clamped = Math.max(+range.min, Math.min(+range.max, +num.value));
+        range.value = clamped;
       });
       num.addEventListener("change", () => {
-        num.value = Math.max(+range.min, Math.min(+range.max, +num.value));
-        range.value = num.value;
+        const clamped = Math.max(+range.min, Math.min(+range.max, +num.value));
+        num.value = clamped;
+        range.value = clamped;
       });
     });
   }
 }
 
-/* ─── Foundry Hooks ─── */
+/* ─── Foundry Lifecycle Hooks ─── */
 
 Hooks.once("init", () => {
-  for (const [key, val] of Object.entries(DEFAULTS)) {
-    game.settings.register(MODULE_ID, `${SK}.${key}`, {
+  for (const [key, defaultVal] of Object.entries(DEFAULTS) as Array<[keyof SmoothCameraSettings, any]>) {
+    game.settings.register(MODULE_ID, `${SETTING_NS}.${key}`, {
       scope: "client",
       config: false,
-      type: TYPES[key],
-      default: val,
+      type: SETTING_TYPES[key],
+      default: defaultVal,
       name: `showstopper.SmoothCamera.${key[0].toUpperCase() + key.slice(1)}.Name`,
       hint: `showstopper.SmoothCamera.${key[0].toUpperCase() + key.slice(1)}.Hint`
     });
   }
-  game.settings.registerMenu(MODULE_ID, `${SK}.menu`, {
+
+  game.settings.registerMenu(MODULE_ID, `${SETTING_NS}.menu`, {
     name: "showstopper.SmoothCamera.Title",
     label: "showstopper.SmoothCamera.Label",
+    hint: "showstopper.SmoothCamera.MenuHint",
     icon: "fas fa-video",
     type: SmoothCameraConfig,
     restricted: false
   });
+
+  registerAPI("smoothCamera", {
+    isEnabled: () => Boolean(readSetting("enabled")),
+    cancelPan: () => _controller.cancelPan(),
+    cancelZoom: () => _controller.cancelZoom(),
+    cancelAll: () => _controller.cancelAll(),
+    scaleGoalBy: (ratio: number) => _controller.scaleGoalBy(ratio)
+  });
 });
 
-Hooks.on("canvasInit", (canvas) => {
-  // Patches are own properties of the Canvas INSTANCE, and Foundry recreates Canvas on
-  // every scene change: previously, the _patched guard silently skipped re-patching the
-  // new instance, killing smooth camera until F5 (and saved bound originals would still
-  // point to the dead old instance). Reset patch state without touching the dead instance,
-  // then patch the fresh one.
-  if (_patched) {
-    killAll();
-    _patched = false;
-    _origWheel = null;
-    _origDrag = null;
-    _origPan = null;
-    _origAnimatePan = null;
-    if (_ptrUpHandler) {
-      window.removeEventListener("pointerup", _ptrUpHandler);
-      _ptrUpHandler = null;
-    }
-  }
-  if (get("enabled")) patchCanvas();
-  else unpatch();
+Hooks.on("canvasInit", () => {
+  _controller.resetForCanvasInit();
+  if (readSetting("enabled")) _controller.attach();
 });
 
 Hooks.once("canvasReady", () => {
-  if (get("enabled") && !_patched) patchCanvas();
+  if (readSetting("enabled")) _controller.attach();
 });
 
 Hooks.on("canvasTearDown", () => {
-  killAll();
+  _controller.cancelAll();
 });
 
-export { SmoothCameraConfig, killPan, killZoom };
+export { SmoothCameraConfig, SmoothCameraController, killPan, killZoom };

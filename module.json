@@ -2,7 +2,7 @@
   "id": "showstopper",
   "title": "Showstopper",
   "description": "Extensible cinematic framework (introductions, openings, endings, finishers), token status shaders, dynamic blood & brush, player portraits, screen vignette, damage numbers, combat animations, and roll statistics for Foundry VTT v14.",
-  "version": "14.4.3",
+  "version": "14.5.0",
   "compatibility": {
     "minimum": "14",
     "verified": "14",
@@ -17,35 +17,11 @@
     }
   ],
   "esmodules": [
-    "scripts/main.mjs",
-    "scripts/general/mesh-animator.mjs",
-    "scripts/general/cinematic-bars.mjs",
-    "scripts/general/drag-preview.mjs",
-    "scripts/player-portraits.mjs",
-    "scripts/animations/attack.mjs",
-    "scripts/animations/attack-triggers.mjs",
-    "scripts/animations/token-movement.mjs",
-    "scripts/general/smooth-camera.mjs",
-    "scripts/vignette/vignette.js",
-    "scripts/general/damage-numbers.mjs",
-    "scripts/general/inventory-notifications.mjs",
-    "scripts/blood/entry.mjs"
+    "dist/showstopper.mjs"
   ],
   "styles": [
     {
-      "src": "styles/main.css"
-    },
-    {
-      "src": "styles/inventory-notifications.css"
-    },
-    {
-      "src": "styles/vignette.css"
-    },
-    {
-      "src": "styles/stats.css"
-    },
-    {
-      "src": "styles/blood.css"
+      "src": "dist/showstopper.css"
     }
   ],
   "languages": [

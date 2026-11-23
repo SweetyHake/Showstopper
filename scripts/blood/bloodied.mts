@@ -16,16 +16,21 @@
  */
 
 import { MODULE_ID } from '../config.mjs';
-import { hpShare } from './events.mjs';
-import { hashStr, Rng } from './rng.mjs';
+import { hashStr, mintSeed, Rng } from './rng.mjs';
+import { sceneWeatherInfo } from './util.mjs';
 
 const STAMP_POOL_COUNT = 20;
 const STAMP_DIM = 448;
 const COAT_DIM = 768;
 const COAT_CACHE_LIMIT = 36;
-const TRANSITION_RATE_PER_SEC = 2.5; // full 0→1 sweep in 400 ms
+const TRANSITION_RATE_PER_SEC = 2.5; // full 0→1 splat reveal in 400 ms
+const WASH_RATE_PER_SEC = 1.4;       // smooth 1→0 water wash in ~700 ms
 const DEFAULT_BLOOD_OPACITY = 0.80;
 const TAU = Math.PI * 2;
+const PENDING_BLOOD_TTL_MS = 2500;
+
+export const TOKEN_BLOOD_FLAG = 'tokenBlood';
+export const TOKEN_BLOOD_SEED_FLAG = 'tokenBloodSeed';
 
 /* ------------------------ wound severity curve ------------------------ */
 
@@ -476,7 +481,9 @@ function acquireWoundCoatTriplet(seedKey: string, focusSpan = 1): CoatTriplet {
   }
 
   const stamps = ensureStampPool();
-  const rng = new Rng(hashStr(`ss-wound-triplet-v3:${cacheKey}`));
+  // Seed strictly by token identity (NOT focusSpan): resizing or dynamic animation
+  // must keep the exact same 8 splatters pinned to their zones instead of reshuffling them.
+  const rng = new Rng(hashStr(`ss-wound-triplet-v3:${String(seedKey || 'default')}`));
 
   // Fisher–Yates shuffle the 8 body zones so wound reveal order is unique per token
   const order = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -659,10 +666,16 @@ function getWoundCoatFilterClass(): any {
 /* ----------------------- child sprite on token mesh ----------------------- */
 
 function computeTokenFocusSpan(token: any): number {
-  const footW = Math.max(1, Number(token?.w) || 0);
-  const meshW = Math.abs(Number(token?.mesh?.width) || 0);
-  if (footW > 1 && meshW > footW * 1.12) {
-    const zoomRatio = Math.min(3.0, meshW / footW);
+  // Derive pop-out zoom strictly from the document's static texture scale rather than
+  // live `token.mesh.width`: movement animations (walk squash/stretch, jump, fly,
+  // elevation perspective) mutate `mesh.scale` and `mesh.angle` every frame and would
+  // otherwise thrash the focus span and rebake coat textures mid-stride.
+  const tex = token?.document?.texture;
+  const sx = Math.abs(Number(tex?.scaleX) || 1);
+  const sy = Math.abs(Number(tex?.scaleY) || 1);
+  const docRatio = Math.max(sx, sy);
+  if (docRatio > 1.12) {
+    const zoomRatio = Math.min(3.0, docRatio);
     return Math.max(0.58, Math.min(1.0, 1 / Math.pow(zoomRatio, 0.58)));
   }
   return 1.0;
@@ -673,8 +686,10 @@ class WoundCoatSprite extends PIXI.Sprite {
   declare coatFilter: any;
   declare currentSeverity: number;
   declare goalSeverity: number;
+  declare _activeRate: number;
   declare geomSignature: string;
   declare activeSpanKey: number;
+  declare activeSeedId: string;
   declare _tickStep: () => void;
 
   constructor(token: any) {
@@ -687,10 +702,12 @@ class WoundCoatSprite extends PIXI.Sprite {
     this.tokenRef = token;
     this.currentSeverity = 0;
     this.goalSeverity = 0;
+    this._activeRate = TRANSITION_RATE_PER_SEC;
     this.geomSignature = '';
 
-    const seedId = token?.document?.id ?? token?.id ?? 'token';
+    const seedId = getTokenBloodSeed(token);
     const span = computeTokenFocusSpan(token);
+    this.activeSeedId = seedId;
     this.activeSpanKey = Math.round(span * 20);
     const triplet = acquireWoundCoatTriplet(seedId, span);
     const FilterCls = getWoundCoatFilterClass();
@@ -712,10 +729,26 @@ class WoundCoatSprite extends PIXI.Sprite {
 
   driveSeverity(goal: number, smoothTransition: boolean): void {
     const clamped = goal < 0 ? 0 : goal > 1 ? 1 : goal;
+    if (Math.abs(clamped - this.goalSeverity) <= 0.0005 && Math.abs(clamped - this.currentSeverity) <= 0.0005) {
+      this._commitSeverity();
+      return;
+    }
+    const diff = clamped - this.currentSeverity;
     this.goalSeverity = clamped;
     canvas?.app?.ticker?.remove?.(this._tickStep);
 
-    if (smoothTransition && Math.abs(clamped - this.currentSeverity) > 0.004 && canvas?.app?.ticker) {
+    if (smoothTransition && Math.abs(diff) > 0.004 && canvas?.app?.ticker) {
+      let gradualRain = false;
+      if (diff < 0 && Math.abs(diff) <= 0.16) {
+        if (clamped > 0) {
+          gradualRain = true;
+        } else {
+          try { gradualRain = Boolean(sceneWeatherInfo(canvas?.scene).rain); } catch { gradualRain = false; }
+        }
+      }
+      this._activeRate = gradualRain
+        ? Math.max(0.012, Math.abs(diff) / 2.8)
+        : (diff < 0 ? WASH_RATE_PER_SEC : TRANSITION_RATE_PER_SEC);
       canvas.app.ticker.add(this._tickStep);
     } else {
       this.currentSeverity = clamped;
@@ -729,8 +762,9 @@ class WoundCoatSprite extends PIXI.Sprite {
       return;
     }
     const dtSec = Math.min(Math.max((Number(canvas?.app?.ticker?.deltaMS) || 16.67) / 1000, 0), 0.1);
-    const maxStep = TRANSITION_RATE_PER_SEC * dtSec;
     const diff = this.goalSeverity - this.currentSeverity;
+    const rate = this._activeRate || (diff < 0 ? WASH_RATE_PER_SEC : TRANSITION_RATE_PER_SEC);
+    const maxStep = rate * dtSec;
     if (Math.abs(diff) <= maxStep) {
       this.currentSeverity = this.goalSeverity;
       canvas?.app?.ticker?.remove?.(this._tickStep);
@@ -781,10 +815,12 @@ class WoundCoatSprite extends PIXI.Sprite {
 
     const span = computeTokenFocusSpan(token);
     const spanKey = Math.round(span * 20);
-    if (spanKey !== this.activeSpanKey && this.coatFilter?.uniforms) {
+    const storedSeed = _readStoredBloodSeed(token);
+    const targetSeed = storedSeed || this.activeSeedId;
+    if ((spanKey !== this.activeSpanKey || targetSeed !== this.activeSeedId) && this.coatFilter?.uniforms) {
       this.activeSpanKey = spanKey;
-      const seedId = token?.document?.id ?? token?.id ?? 'token';
-      const triplet = acquireWoundCoatTriplet(seedId, span);
+      this.activeSeedId = targetSeed;
+      const triplet = acquireWoundCoatTriplet(targetSeed, span);
       this.coatFilter.uniforms.uCoat0 = triplet.coat0;
       this.coatFilter.uniforms.uCoat1 = triplet.coat1;
       this.coatFilter.uniforms.uCoat2 = triplet.coat2;
@@ -862,9 +898,261 @@ class WoundCoatSprite extends PIXI.Sprite {
   }
 }
 
-/* ------------------------- scene overlay coordinator ------------------------- */
+/* ------------------------- persistent token blood state ------------------------- */
 
 const _activeCoats = new WeakMap<object, WoundCoatSprite>();
+const _pendingBlood = new Map<string, { value: number; seed: string | null; at: number }>();
+const _writeSeq = new Map<string, number>();
+
+function _clampBlood(v: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0.001) return 0;
+  if (n >= 1) return 1;
+  return Math.round(n * 1000) / 1000;
+}
+
+function _resolveBloodCarrier(tokenOrDoc: any): { doc: any; actor: any; carrier: any; token: any } {
+  if (!tokenOrDoc) return { doc: null, actor: null, carrier: null, token: null };
+  const isTokenObj = Boolean(tokenOrDoc.document && tokenOrDoc.document !== tokenOrDoc);
+  const isTokenDoc = !isTokenObj && (
+    tokenOrDoc.documentName === 'Token'
+    || typeof tokenOrDoc.actorLink === 'boolean'
+    || Boolean(tokenOrDoc.scene)
+  );
+  const doc = isTokenObj ? tokenOrDoc.document : (isTokenDoc ? tokenOrDoc : null);
+  const token = isTokenObj ? tokenOrDoc : (doc?.object ?? null);
+  // Never force Foundry v14 lazy `ActorDelta` materialization (`doc.isLazyDelta`) for unlinked NPCs:
+  // unlinked tokens persist blood flags directly on `doc`, so reading `token.actor` is pure wasted work (+ DAE/MidiQOL spike)!
+  if (doc && !doc.actorLink && doc.isLazyDelta) {
+    return { doc, actor: null, carrier: doc, token };
+  }
+  const actor = isTokenObj
+    ? (tokenOrDoc.actor ?? doc?.actor ?? null)
+    : (isTokenDoc ? (doc?.actor ?? null) : tokenOrDoc);
+  // Linked tokens (e.g. player characters) persist blood on the Actor so it survives scene transitions;
+  // unlinked tokens (NPC clones) store blood per TokenDocument.
+  const carrier = doc ? (doc.actorLink && actor ? actor : doc) : actor;
+  return { doc, actor, carrier, token };
+}
+
+function _carrierKey(carrier: any): string | null {
+  if (!carrier) return null;
+  if (typeof carrier.uuid === 'string' && carrier.uuid) return carrier.uuid;
+  if (typeof carrier.id === 'string' && carrier.id) return `${carrier.documentName ?? 'doc'}:${carrier.id}`;
+  return null;
+}
+
+function _readFlagLevel(target: any): number | undefined {
+  if (!target) return undefined;
+  let raw: any;
+  try {
+    if (typeof target.getFlag === 'function') raw = target.getFlag(MODULE_ID, TOKEN_BLOOD_FLAG);
+    else raw = target.flags?.[MODULE_ID]?.[TOKEN_BLOOD_FLAG];
+  } catch {
+    return undefined;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) ? _clampBlood(n) : undefined;
+}
+
+function _readFlagSeed(target: any): string | undefined {
+  if (!target) return undefined;
+  let raw: any;
+  try {
+    if (typeof target.getFlag === 'function') raw = target.getFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG);
+    else raw = target.flags?.[MODULE_ID]?.[TOKEN_BLOOD_SEED_FLAG];
+  } catch {
+    return undefined;
+  }
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim();
+  return s ? s : undefined;
+}
+
+function _readStoredBloodSeed(tokenOrDoc: any): string | undefined {
+  const { doc, actor, carrier } = _resolveBloodCarrier(tokenOrDoc);
+  if (!carrier) return undefined;
+  const primary = _readFlagSeed(carrier);
+  if (primary !== undefined) return primary;
+  if (doc && carrier === actor) {
+    return _readFlagSeed(doc);
+  }
+  return undefined;
+}
+
+/**
+ * Resolve the splatter pattern seed for a token or actor:
+ * prefers the persisted `tokenBloodSeed` flag (so copies and scene transitions keep
+ * the exact same splatter pattern until washed), falling back to the document ID.
+ */
+export function getTokenBloodSeed(tokenOrDoc: any): string {
+  const stored = _readStoredBloodSeed(tokenOrDoc);
+  if (stored) return stored;
+  return String(tokenOrDoc?.document?.id ?? tokenOrDoc?.id ?? 'token');
+}
+
+/** Read the persisted blood coat level (0..1) of a token or actor (independent of current HP). */
+export function getTokenBlood(tokenOrDoc: any): number {
+  const { doc, actor, carrier } = _resolveBloodCarrier(tokenOrDoc);
+  if (!carrier) return 0;
+  const primary = _readFlagLevel(carrier);
+  if (primary !== undefined) return primary;
+  if (doc && carrier === actor) {
+    const fallback = _readFlagLevel(doc);
+    if (fallback !== undefined) return fallback;
+  }
+  return 0;
+}
+
+/**
+ * Compute how much blood coat (0..1) a hit adds to the token:
+ * independent of the bleeding HP threshold, scaled by damage share and damage profile.
+ */
+export function computeHitBloodGain(impact: number, dead = false, profileVol = 1): number {
+  const clampedImpact = Math.max(0, Math.min(1, Number(impact) || 0));
+  const volK = Math.max(0.35, Number(profileVol) || 1);
+  const base = Math.max(0.125, clampedImpact * 1.15) * volK;
+  return dead ? Math.max(base, 0.35) : base;
+}
+
+function _refreshCarrierVisuals(doc: any, actor: any, token: any, animate = true): void {
+  if (doc?.actorLink && actor && typeof actor.getActiveTokens === 'function') {
+    for (const t of actor.getActiveTokens() ?? []) {
+      updateTokenWoundCoat(t, { animate });
+    }
+    return;
+  }
+  const liveTok = token ?? (doc?.id ? canvas?.tokens?.get?.(doc.id) : null);
+  if (liveTok) updateTokenWoundCoat(liveTok, { animate });
+}
+
+async function _writeBloodFlags(target: any, level: number, seed: string | null): Promise<void> {
+  if (!target) return;
+  if (level <= 0) {
+    const hasLevel = _readFlagLevel(target) !== undefined;
+    const hasSeed = _readFlagSeed(target) !== undefined;
+    if (!hasLevel && !hasSeed) return;
+    if (typeof target.update === 'function') {
+      const patch: Record<string, null> = {};
+      if (hasLevel) patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_FLAG}`] = null;
+      if (hasSeed) patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_SEED_FLAG}`] = null;
+      await target.update(patch);
+      return;
+    }
+    if (typeof target.unsetFlag === 'function') {
+      if (hasLevel) await target.unsetFlag(MODULE_ID, TOKEN_BLOOD_FLAG);
+      if (hasSeed) await target.unsetFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG);
+      return;
+    }
+    if (target.flags?.[MODULE_ID]) {
+      delete target.flags[MODULE_ID][TOKEN_BLOOD_FLAG];
+      delete target.flags[MODULE_ID][TOKEN_BLOOD_SEED_FLAG];
+    }
+    return;
+  }
+
+  const writeSeed = Boolean(seed && _readFlagSeed(target) !== seed);
+  if (typeof target.update === 'function') {
+    const patch: Record<string, any> = { [`flags.${MODULE_ID}.${TOKEN_BLOOD_FLAG}`]: level };
+    if (writeSeed) patch[`flags.${MODULE_ID}.${TOKEN_BLOOD_SEED_FLAG}`] = seed;
+    await target.update(patch);
+    return;
+  }
+  if (typeof target.setFlag === 'function') {
+    await target.setFlag(MODULE_ID, TOKEN_BLOOD_FLAG, level);
+    if (writeSeed) await target.setFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG, seed);
+    return;
+  }
+  target.flags = target.flags ?? {};
+  target.flags[MODULE_ID] = {
+    ...(target.flags[MODULE_ID] ?? {}),
+    [TOKEN_BLOOD_FLAG]: level,
+    ...(writeSeed ? { [TOKEN_BLOOD_SEED_FLAG]: seed } : {})
+  };
+}
+
+/** Set a token's persisted blood coat level (0..1, GM only). */
+export async function setTokenBlood(tokenOrDoc: any, amount: number): Promise<number> {
+  if (!game?.user?.isGM) return getTokenBlood(tokenOrDoc);
+  const { doc, actor, carrier, token } = _resolveBloodCarrier(tokenOrDoc);
+  if (!carrier) return 0;
+
+  const clamped = _clampBlood(amount);
+  const key = _carrierKey(carrier);
+  const pending = key ? _pendingBlood.get(key) : null;
+  const freshPendingSeed = pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS ? pending.seed : null;
+  const seed = clamped > 0
+    ? (_readStoredBloodSeed(tokenOrDoc) ?? freshPendingSeed ?? String(mintSeed()))
+    : null;
+
+  if (key) {
+    _pendingBlood.set(key, { value: clamped, seed, at: Date.now() });
+    _writeSeq.set(key, (_writeSeq.get(key) ?? 0) + 1);
+  }
+  const seq = key ? _writeSeq.get(key) : 0;
+
+  try {
+    await _writeBloodFlags(carrier, clamped, seed);
+    if (key && _writeSeq.get(key) !== seq) return _pendingBlood.get(key)?.value ?? clamped;
+    if (clamped <= 0 && doc && carrier !== doc) {
+      await _writeBloodFlags(doc, 0, null);
+    }
+  } catch { /* noop */ }
+
+  _refreshCarrierVisuals(doc, actor, token, true);
+  return clamped;
+}
+
+/** Accumulate additional blood coat (0..1) on a token (GM only, coalesced against rapid hits). */
+export async function addTokenBlood(
+  tokenOrDoc: any,
+  delta: number,
+  { minFloor = 0 }: { minFloor?: number } = {}
+): Promise<number> {
+  if (!game?.user?.isGM) return getTokenBlood(tokenOrDoc);
+  const { carrier } = _resolveBloodCarrier(tokenOrDoc);
+  if (!carrier) return 0;
+
+  const key = _carrierKey(carrier);
+  const pending = key ? _pendingBlood.get(key) : null;
+  const base = (pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS)
+    ? pending.value
+    : getTokenBlood(tokenOrDoc);
+
+  const add = Math.max(0, Number(delta) || 0);
+  const floor = Math.max(0, Math.min(1, Number(minFloor) || 0));
+  const next = _clampBlood(Math.max(base + add, floor));
+  if (next <= base + 0.0005) return base;
+  return setTokenBlood(tokenOrDoc, next);
+}
+
+/** Gradually reduce persisted blood coat (0..1) on a token (GM only, coalesced with hits). */
+export async function reduceTokenBlood(tokenOrDoc: any, delta: number): Promise<number> {
+  if (!game?.user?.isGM) return getTokenBlood(tokenOrDoc);
+  const { carrier } = _resolveBloodCarrier(tokenOrDoc);
+  if (!carrier) return 0;
+
+  const key = _carrierKey(carrier);
+  const pending = key ? _pendingBlood.get(key) : null;
+  const base = (pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS)
+    ? pending.value
+    : getTokenBlood(tokenOrDoc);
+  if (base <= 0) return 0;
+
+  const sub = Math.max(0, Number(delta) || 0);
+  if (!(sub > 0)) return base;
+  const rawNext = base - sub;
+  const next = rawNext <= 0.015 ? 0 : _clampBlood(rawNext);
+  if (next >= base - 0.0005) return base;
+  return setTokenBlood(tokenOrDoc, next);
+}
+
+/** Wash all persisted blood off a token (GM only). */
+export async function clearTokenBlood(tokenOrDoc: any): Promise<void> {
+  await setTokenBlood(tokenOrDoc, 0);
+}
+
+/* ------------------------- scene overlay coordinator ------------------------- */
 
 function isOverlaySettingEnabled(): boolean {
   try {
@@ -914,8 +1202,7 @@ function updateTokenWoundCoat(token: any, { animate = true } = {}): void {
     && !token.document?.hidden
     && !hasExternalTokenBlood();
 
-  const dmgShare = allowed ? hpShare(token) : null;
-  const severity = dmgShare !== null ? computeWoundSeverity(dmgShare) : 0;
+  const severity = allowed ? getTokenBlood(token) : 0;
 
   let coat = _activeCoats.get(token);
   if (severity <= 0 && (!coat || coat.destroyed)) return;
@@ -979,6 +1266,8 @@ export function registerBloodiedOverlay(): void {
 }
 
 export function teardownBloodied(): void {
+  _pendingBlood.clear();
+  _writeSeq.clear();
   for (const token of canvas?.tokens?.placeables ?? []) {
     const coat = _activeCoats.get(token);
     if (coat) {

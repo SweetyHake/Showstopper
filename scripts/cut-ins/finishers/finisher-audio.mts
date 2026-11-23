@@ -389,14 +389,14 @@ const Flavors = {
   },
 
   glitch(volume) {
-    const { out, master } = scaffold(volume, 0.15);
+    const { out, master } = scaffold(volume, 0.14);
     const s = [];
-    for (let i = 0; i < 12; i++) {
-      const f = 120 + Math.random() * 2200;
-      s.push(tone({ wave: 'square', f0: f, f1: f * (Math.random() < 0.5 ? 0.5 : 2), dur: 0.045, gain: 0.10, at: i * 0.07, attack: 0.002, dest: out }));
-      if (i % 3 === 0) s.push(pop({ at: i * 0.07, f: 3000, gain: 0.12, dur: 0.03, dest: out }));
+    for (let i = 0; i < 8; i++) {
+      const f = 900 + (i % 4) * 650;
+      s.push(pop({ at: i * 0.085, f, gain: 0.16, dur: 0.032, dest: out }));
     }
-    s.push(noise({ dur: 0.5, type: 'highpass', f0: 2000, f1: 3600, gain: 0.14, at: 0.85, dest: out }));
+    s.push(noise({ dur: 0.42, type: 'bandpass', f0: 2400, f1: 700, q: 1.8, gain: 0.22, at: 0.72, dest: out }));
+    s.push(tone({ wave: 'sine', f0: 110, f1: 28, dur: 0.26, gain: 0.42, at: 1.05, attack: 0.005, dest: out }));
     registerVoice(master, s, 1.5);
   },
 
@@ -414,6 +414,122 @@ const Flavors = {
       noise({ dur: 0.7, type: 'lowpass', f0: 700, f1: 80, gain: 0.45, at: 2.6, dest: out })
     ];
     registerVoice(master, s, 3.6);
+  },
+
+  starward(volume) {
+    // Clean, non-tonal fallback when PSFX is not installed: crisp air whooshes + sub-bass shatter
+    const { out, master } = scaffold(volume, 0.22);
+    const s = [
+      noise({ dur: 0.16, type: 'bandpass', f0: 900, f1: 3200, q: 1.6, gain: 0.36, at: 0, attack: 0.008, dest: out }),
+      ...Array.from({ length: 8 }, (_, i) => {
+        const at = 0.17 + i * 0.095;
+        return noise({ dur: 0.075, type: 'bandpass', f0: 1400 + (i % 3) * 380, f1: 4200, q: 2.0, gain: 0.26, at, attack: 0.004, dest: out });
+      }),
+      tone({ wave: 'sine', f0: 88, f1: 24, dur: 0.55, gain: 0.58, at: 1.21, attack: 0.004, dest: out }),
+      noise({ dur: 0.38, type: 'lowpass', f0: 2400, f1: 120, gain: 0.46, at: 1.21, attack: 0.005, dest: out })
+    ];
+    registerVoice(master, s, 2.0);
+  },
+
+  cleave(volume) {
+    // Heavy two-handed swing + earth-splitting slam
+    const { out, master } = scaffold(volume, 0.28);
+    const s = [
+      noise({ dur: 0.26, type: 'bandpass', f0: 280, f1: 1100, q: 1.2, gain: 0.45, at: 0, attack: 0.02, dest: out }),
+      tone({ wave: 'sine', f0: 92, f1: 24, dur: 0.85, gain: 0.72, at: 0.25, attack: 0.005, dest: out }),
+      noise({ dur: 0.55, type: 'lowpass', f0: 1400, f1: 90, gain: 0.62, at: 0.25, attack: 0.005, dest: out }),
+      noise({ dur: 0.7, type: 'bandpass', f0: 420, f1: 110, q: 0.9, gain: 0.35, at: 0.32, attack: 0.02, dest: out })
+    ];
+    registerVoice(master, s, 1.5);
+  },
+
+  flurry(volume) {
+    // Rapid dual/one-handed cross slashes + twin X-rend climax
+    const { out, master } = scaffold(volume, 0.22);
+    const s = [
+      ...Array.from({ length: 6 }, (_, i) =>
+        noise({ dur: 0.08, type: 'bandpass', f0: 1200 + (i % 2) * 500, f1: 3600, q: 1.9, gain: 0.3, at: i * 0.1, attack: 0.004, dest: out })
+      ),
+      tone({ wave: 'sine', f0: 96, f1: 28, dur: 0.5, gain: 0.56, at: 0.84, attack: 0.004, dest: out }),
+      noise({ dur: 0.34, type: 'bandpass', f0: 2600, f1: 320, q: 1.1, gain: 0.5, at: 0.84, attack: 0.005, dest: out })
+    ];
+    registerVoice(master, s, 1.6);
+  },
+
+  bow(volume) {
+    // Crisp string twangs + whistling arrows + heavy penetrating final shot
+    const { out, master } = scaffold(volume, 0.24);
+    const s = [
+      ...Array.from({ length: 4 }, (_, i) =>
+        noise({ dur: 0.09, type: 'bandpass', f0: 1800, f1: 4200, q: 2.2, gain: 0.28, at: i * 0.15, attack: 0.004, dest: out })
+      ),
+      noise({ dur: 0.14, type: 'highpass', f0: 1400, f1: 4800, gain: 0.42, at: 0.98, attack: 0.004, dest: out }),
+      tone({ wave: 'sine', f0: 98, f1: 28, dur: 0.55, gain: 0.58, at: 1.02, attack: 0.004, dest: out }),
+      noise({ dur: 0.35, type: 'lowpass', f0: 1800, f1: 140, gain: 0.45, at: 1.02, attack: 0.005, dest: out })
+    ];
+    registerVoice(master, s, 1.8);
+  },
+
+  pistol(volume) {
+    // Rapid revolver fan-shots + crisp finishing crack
+    const { out, master } = scaffold(volume, 0.26);
+    const s = [];
+    for (let i = 0; i < 5; i++) {
+      const at = 0.3 + i * 0.115;
+      s.push(noise({ dur: 0.09, type: 'bandpass', f0: 2200, f1: 240, q: 0.8, gain: 0.48, at, attack: 0.002, dest: out }));
+      s.push(tone({ wave: 'sine', f0: 150, f1: 42, dur: 0.11, gain: 0.38, at, attack: 0.002, dest: out }));
+    }
+    s.push(noise({ dur: 0.24, type: 'lowpass', f0: 2800, f1: 140, gain: 0.65, at: 1.26, attack: 0.002, dest: out }));
+    s.push(tone({ wave: 'sine', f0: 130, f1: 26, dur: 0.5, gain: 0.62, at: 1.26, attack: 0.002, dest: out }));
+    registerVoice(master, s, 2.0);
+  },
+
+  shotgun(volume) {
+    // Pump clack + thunderous point-blank buckshot boom
+    const { out, master } = scaffold(volume, 0.32);
+    const s = [
+      pop({ at: 0.04, f: 2400, gain: 0.26, dur: 0.035, dest: out }),
+      pop({ at: 0.13, f: 1800, gain: 0.28, dur: 0.04, dest: out }),
+      tone({ wave: 'sine', f0: 115, f1: 22, dur: 0.85, gain: 0.78, at: 0.28, attack: 0.002, dest: out }),
+      noise({ dur: 0.48, type: 'lowpass', f0: 2600, f1: 90, gain: 0.72, at: 0.28, attack: 0.002, dest: out }),
+      noise({ dur: 0.32, type: 'highpass', f0: 1600, f1: 4000, gain: 0.36, at: 0.3, attack: 0.004, dest: out })
+    ];
+    registerVoice(master, s, 1.5);
+  },
+
+  rifle(volume) {
+    // Bolt click + supersonic high-caliber crack & shock boom
+    const { out, master } = scaffold(volume, 0.34);
+    const s = [
+      pop({ at: 0.12, f: 2800, gain: 0.24, dur: 0.03, dest: out }),
+      noise({ dur: 0.14, type: 'highpass', f0: 2200, f1: 5200, gain: 0.64, at: 0.66, attack: 0.002, dest: out }),
+      tone({ wave: 'sine', f0: 135, f1: 24, dur: 0.9, gain: 0.75, at: 0.67, attack: 0.002, dest: out }),
+      noise({ dur: 0.65, type: 'lowpass', f0: 2000, f1: 85, gain: 0.58, at: 0.68, attack: 0.003, dest: out })
+    ];
+    registerVoice(master, s, 1.9);
+  },
+
+  fall(volume) {
+    // Plummeting wind rush (0–0.56s) -> bone-crushing crater slam + wet splat
+    const { out, master } = scaffold(volume, 0.3);
+    const s = [
+      noise({ dur: 0.56, type: 'bandpass', f0: 1500, f1: 260, q: 1.4, gain: 0.44, at: 0, attack: 0.08, dest: out }),
+      tone({ wave: 'sine', f0: 96, f1: 20, dur: 0.95, gain: 0.82, at: 0.56, attack: 0.003, dest: out }),
+      noise({ dur: 0.58, type: 'lowpass', f0: 1600, f1: 75, gain: 0.72, at: 0.56, attack: 0.003, dest: out }),
+      noise({ dur: 0.36, type: 'bandpass', f0: 360, f1: 110, q: 1.5, gain: 0.52, at: 0.58, attack: 0.005, dest: out })
+    ];
+    registerVoice(master, s, 1.8);
+  },
+
+  fallImpact(volume) {
+    // Seamless ground-impact slam + crater crunch + wet splat at t=0 (used when native fall hands off)
+    const { out, master } = scaffold(volume, 0.32);
+    const s = [
+      tone({ wave: 'sine', f0: 98, f1: 20, dur: 0.95, gain: 0.85, at: 0, attack: 0.003, dest: out }),
+      noise({ dur: 0.58, type: 'lowpass', f0: 1700, f1: 75, gain: 0.74, at: 0, attack: 0.003, dest: out }),
+      noise({ dur: 0.38, type: 'bandpass', f0: 380, f1: 110, q: 1.5, gain: 0.56, at: 0.02, attack: 0.005, dest: out })
+    ];
+    registerVoice(master, s, 1.25);
   },
 
   generic(volume) {

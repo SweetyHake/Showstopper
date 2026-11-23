@@ -210,7 +210,8 @@ const strings = new Map([
 // "Fatality" caption localization keys: smoke also exercises the caption() path
 for (const key of ['slashing', 'piercing', 'fire', 'cold', 'thunder',
   'force', 'soul', 'glitch', 'singularity',
-  'smite', 'blackhole']) {
+  'smite', 'blackhole', 'starward',
+  'executioner', 'flurry', 'volley', 'deadeye', 'buckshot', 'sniper', 'fall']) {
   strings.set(`showstopper.cut-ins.finisher.${key}.caption`, 'FINISHED');
 }
 globalThis.game = {
@@ -319,7 +320,7 @@ if (hasPlus) {
   const allEndings = effectRegistry.getByCategory('endings').length;
   const allFinishers = effectRegistry.getByCategory('finishers').length;
   console.log(`with showstopper-plus: intros=${allIntros} openings=${allOpenings} endings=${allEndings} finishers=${allFinishers}`);
-  if (allIntros !== 11 || allOpenings !== 2 || allEndings !== 5 || allFinishers !== 11) {
+  if (allIntros !== 11 || allOpenings !== 2 || allEndings !== 5 || allFinishers !== 19) {
     console.error('FAIL: unexpected Plus effect counts');
     process.exit(1);
   }
@@ -343,7 +344,7 @@ if (hasPlus) {
   syntheticFinisherRegistered = true;
 }
 
-const expectedFinishers = hasPlus ? 11 : 1;
+const expectedFinishers = hasPlus ? 19 : 1;
 const classes = effectRegistry.getByCategory('finishers');
 console.log('finishers:', classes.length);
 if (classes.length < expectedFinishers) { console.error(`FAIL: expected ${expectedFinishers}`); process.exit(1); }
@@ -487,6 +488,112 @@ for (const cls of classes) {
   } catch (e) {
     failures++;
     console.error('FAIL attacker-dash:', e.message, '\n', e.stack?.split('\n').slice(0, 4).join('\n'));
+  }
+}
+
+/* Weapon-specific finisher matching checks (`starward-finisher`: all swords EXCEPT two-handed) */
+if (hasPlus) {
+  try {
+    const starward = classes.find(c => c.id === 'starward-finisher');
+    if (!starward) throw new Error('starward-finisher not registered');
+    if (starward.damageType !== null) throw new Error(`expected damageType=null, got ${starward.damageType}`);
+
+    const positive = [
+      { baseItem: 'shortsword', props: ['fin', 'lgt'], name: 'Shortsword' },
+      { baseItem: 'longsword', props: ['ver'], name: 'Longsword' },
+      { baseItem: 'rapier', props: ['fin'], name: 'Rapier' },
+      { baseItem: 'scimitar', props: ['fin', 'lgt'], name: 'Scimitar' },
+      { baseItem: 'katana', props: ['fin', 'ver'], name: 'Katana' },
+      { baseItem: 'sabre', props: ['fin'], name: 'Sabre' },
+      { baseItem: 'knightlySword', props: ['ver'], name: 'Knightly Sword' },
+      { baseItem: '', typeValue: 'martialM', props: [], name: 'Клинок Зари' }
+    ];
+    for (const w of positive) {
+      if (!starward.matchesWeapon(w)) {
+        throw new Error(`expected starward.matchesWeapon=true for ${JSON.stringify(w)}`);
+      }
+    }
+
+    const negative = [
+      { baseItem: 'greatsword', props: ['hvy', 'two'], name: 'Greatsword' },
+      { baseItem: 'claymore', props: ['hvy', 'two'], name: 'Claymore' },
+      { baseItem: 'doubleBlade', props: ['two'], name: 'Double-Bladed Scimitar' },
+      { baseItem: 'longsword', props: ['two', 'mgc'], name: 'Heavy Two-Handed Longsword' },
+      { baseItem: 'dagger', props: ['fin', 'lgt', 'thr'], name: 'Dagger' },
+      { baseItem: 'battleaxe', props: ['ver'], name: 'Battleaxe' },
+      { baseItem: 'longbow', typeValue: 'martialR', props: ['amm', 'two'], name: 'Longbow' },
+      { baseItem: '', typeValue: 'martialM', props: [], name: 'Двуручный меч +1' }
+    ];
+    for (const w of negative) {
+      if (starward.matchesWeapon(w)) {
+        throw new Error(`expected starward.matchesWeapon=false for ${JSON.stringify(w)}`);
+      }
+    }
+
+    const api = globalThis.showstopper?.finishers;
+    const byLongsword = api?.getByWeapon?.({ baseItem: 'longsword', props: ['ver'] }) ?? [];
+    const byGreatsword = api?.getByWeapon?.({ baseItem: 'greatsword', props: ['two', 'hvy'] }) ?? [];
+    const byGreataxe = api?.getByWeapon?.({ baseItem: 'greataxe', props: ['two', 'hvy'] }) ?? [];
+    const byDagger = api?.getByWeapon?.({ baseItem: 'dagger', props: ['fin', 'lgt', 'thr'] }) ?? [];
+    const byHandaxe = api?.getByWeapon?.({ baseItem: 'handaxe', props: ['lgt', 'thr'] }) ?? [];
+    const byLongbow = api?.getByWeapon?.({ baseItem: 'longbow', typeValue: 'martialR', props: ['amm', 'hvy', 'two'] }) ?? [];
+    const byCrossbow = api?.getByWeapon?.({ baseItem: 'heavycrossbow', typeValue: 'martialR', props: ['amm', 'hvy', 'lod', 'two'] }) ?? [];
+    const byPistol = api?.getByWeapon?.({ baseItem: 'pistol', typeValue: 'martialR', props: ['amm', 'lod'] }) ?? [];
+    const byRevolver = api?.getByWeapon?.({ baseItem: 'revolver', typeValue: 'martialR', props: ['amm', 'rel'] }) ?? [];
+    const byShotgun = api?.getByWeapon?.({ baseItem: 'shotgun', typeValue: 'martialR', props: ['amm', 'two'] }) ?? [];
+    const byBlunderbuss = api?.getByWeapon?.({ baseItem: 'blunderbuss', typeValue: 'martialR', props: ['amm', 'two'] }) ?? [];
+    const byRifle = api?.getByWeapon?.({ baseItem: 'huntingRifle', typeValue: 'martialR', props: ['amm', 'two'] }) ?? [];
+    const byMusket = api?.getByWeapon?.({ baseItem: 'musket', typeValue: 'martialR', props: ['amm', 'lod', 'two'] }) ?? [];
+
+    if (byLongsword[0]?.id !== 'starward-finisher' || !byLongsword.some(f => f.id === 'flurry-finisher')) {
+      throw new Error(`longsword priority mismatch: ${byLongsword.map(f => f.id).join(',')}`);
+    }
+    if (byGreatsword[0]?.id !== 'executioner-finisher' || byGreatsword.some(f => f.id === 'starward-finisher' || f.id === 'flurry-finisher')) {
+      throw new Error(`greatsword mismatch: ${byGreatsword.map(f => f.id).join(',')}`);
+    }
+    if (byGreataxe[0]?.id !== 'executioner-finisher') {
+      throw new Error(`greataxe mismatch: ${byGreataxe.map(f => f.id).join(',')}`);
+    }
+    if (byDagger[0]?.id !== 'flurry-finisher' || byHandaxe[0]?.id !== 'flurry-finisher') {
+      throw new Error(`1H/dual mismatch: dagger=${byDagger.map(f => f.id)} handaxe=${byHandaxe.map(f => f.id)}`);
+    }
+    if (byLongbow[0]?.id !== 'volley-finisher' || byLongbow.some(f => f.id === 'executioner-finisher') || byCrossbow[0]?.id !== 'volley-finisher') {
+      throw new Error(`bow/crossbow mismatch: bow=${byLongbow.map(f => f.id)} xbow=${byCrossbow.map(f => f.id)}`);
+    }
+    if (byPistol[0]?.id !== 'deadeye-finisher' || byRevolver[0]?.id !== 'deadeye-finisher') {
+      throw new Error(`pistol mismatch: ${byPistol.map(f => f.id)} / ${byRevolver.map(f => f.id)}`);
+    }
+    if (byShotgun[0]?.id !== 'buckshot-finisher' || byBlunderbuss[0]?.id !== 'buckshot-finisher' || byShotgun.some(f => f.id === 'executioner-finisher')) {
+      throw new Error(`shotgun mismatch: ${byShotgun.map(f => f.id)} / ${byBlunderbuss.map(f => f.id)}`);
+    }
+    if (byRifle[0]?.id !== 'sniper-finisher' || byMusket[0]?.id !== 'sniper-finisher' || byRifle.some(f => f.id === 'executioner-finisher')) {
+      throw new Error(`rifle mismatch: ${byRifle.map(f => f.id)} / ${byMusket.map(f => f.id)}`);
+    }
+    console.log('OK   weapon-matching          all 7 weapon families match cleanly with strict priority');
+
+    // Massive fall-damage instant-death check (`curHP + maxHP`, respecting temp HP & dnd5e falling markers)
+    const { isInstantFallKill, damagesHaveFalling, rollsHaveFalling, FALL_FINISHER_ID } = await import(`${root}/plus/scripts/animations/auto-finisher.mjs`);
+    if (FALL_FINISHER_ID !== 'fall-finisher' || !classes.some(c => c.id === 'fall-finisher')) {
+      throw new Error('fall-finisher not registered');
+    }
+    if (!isInstantFallKill(15, 20, 0, 35)) throw new Error('expected instant fall kill at exact curHP + maxHP (35)');
+    if (!isInstantFallKill(15, 20, 5, 40)) throw new Error('expected instant fall kill with temp HP (40 - 5 >= 35)');
+    if (isInstantFallKill(15, 20, 5, 39)) throw new Error('temp HP should absorb damage below instant-death threshold');
+    if (isInstantFallKill(15, 20, 0, 34)) throw new Error('damage below curHP + maxHP must NOT trigger instant fall kill');
+    if (isInstantFallKill(0, 20, 0, 40)) throw new Error('already-0-HP actor must NOT re-trigger instant fall kill');
+    if (!damagesHaveFalling([{ type: 'bludgeoning', value: 42, properties: new Set(['falling']) }])) {
+      throw new Error('damagesHaveFalling failed on Set(["falling"])');
+    }
+    if (damagesHaveFalling([{ type: 'bludgeoning', value: 42, properties: new Set(['mgc']) }])) {
+      throw new Error('damagesHaveFalling false positive on non-falling damage');
+    }
+    if (!rollsHaveFalling([{ options: { properties: ['falling'], type: 'bludgeoning' } }])) {
+      throw new Error('rollsHaveFalling failed on falling roll');
+    }
+    console.log('OK   fall-instant-death       massive fall damage (curHP + maxHP) detection verified');
+  } catch (e) {
+    failures++;
+    console.error('FAIL weapon-matching:', e.message);
   }
 }
 

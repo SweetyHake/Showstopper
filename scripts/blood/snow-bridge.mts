@@ -8,6 +8,7 @@
 
 import { MODULE_ID } from '../config.mjs';
 import { registerAPI } from '../core/runtime.mjs';
+import { registerUndoInterceptor } from './undo.mjs';
 import { STAIN } from './stains.mjs';
 import {
   surfaceAt, elevationMatches, currentLevelId, levelBaseElevation,
@@ -130,5 +131,6 @@ registerAPI('bloodSdk', {
   setSnowAdapter,
   getSnowAdapter,
   hasSnowAdapter,
-  onSnowAdapter
+  onSnowAdapter,
+  registerUndoInterceptor
 });

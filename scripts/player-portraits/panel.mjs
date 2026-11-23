@@ -982,10 +982,10 @@ export class DiscordVoicePortraits {
         canvas.animatePan({
             x: token.center.x,
             y: token.center.y,
-            scale: canvas.stage.scale.x,
             duration: 500
         });
         token.control({ releaseOthers: true });
+        globalThis.showstopper?.tokenMovement?.ensureAirborneTokenVisible?.(token);
     }
     /** Compat helper (apps.mjs: module settings window): create stats widget. */
     _createStatsWidget() {

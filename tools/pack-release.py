@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 CSS_IMPORT_RE = re.compile(r"""@import\s+(?:url\(\s*)?['"]?([^'"\)\s;]+)""")
 ESM_IMPORT_RE = re.compile(r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.\.?/[^'"]+)['"]""")
+SOURCE_MAP_COMMENT_RE = re.compile(
+    r"""(?:\r?\n)?(?://# sourceMappingURL=[^\r\n]*|/\*# sourceMappingURL=.*?\*/)\s*$"""
+)
 
 ROOT_FILES = [
     "module.json",
@@ -26,9 +29,8 @@ OPTIONAL_ROOT_FILES = [
 
 RUNTIME_DIRS = [
     "assets",
+    "dist",
     "lang",
-    "scripts",
-    "styles",
     "templates",
 ]
 
@@ -130,7 +132,12 @@ def build_package_zip(pkg_dir: Path, out_zip: Path) -> None:
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for full, rel in entries:
-            zf.write(full, arcname=rel)
+            if rel.startswith("dist/") and rel.endswith((".mjs", ".js", ".css")):
+                raw = full.read_text(encoding="utf-8")
+                cleaned = SOURCE_MAP_COMMENT_RE.sub("", raw) + "\n"
+                zf.writestr(rel, cleaned.encode("utf-8"))
+            else:
+                zf.write(full, arcname=rel)
 
     with zipfile.ZipFile(out_zip, "r") as zf:
         bad = zf.testzip()

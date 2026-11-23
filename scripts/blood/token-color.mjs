@@ -6,7 +6,7 @@
  * flag `flags.splatter.bloodColor` is read as a backward-compatible fallback:
  * colors previously configured via Splatter or older system versions continue
  * to work until our flag is set. There is no runtime interop with Splatter:
- * the built-in creature-type palette (Bloodsheet) is our own and authoritative,
+ * the built-in creature-type palette is our own and authoritative,
  * and creature-type property paths are configured through our settings.
  */
 import { MODULE_ID } from '../config.mjs';
@@ -41,8 +41,8 @@ function _defaultColor() {
     return parseColor(_get('bloodColor', '#a51414d8')) ?? parseColor('#a51414d8');
 }
 /** Creature-type color table — built-in, no external sources. */
-function _bloodSheet() {
-    if (!_get('bloodUseBloodsheet', true))
+function _creaturePalette() {
+    if (!_get('bloodCreatureColors', true))
         return null;
     return CREATURE_ICHOR_PALETTE;
 }
@@ -70,19 +70,19 @@ function _creatureTypeOf(token) {
     return value ? String(value).toLowerCase() : null;
 }
 function _sheetColorFor(creatureType) {
-    const sheet = _bloodSheet();
-    if (!sheet || !creatureType)
+    const palette = _creaturePalette();
+    if (!palette || !creatureType)
         return null;
     const types = Array.isArray(creatureType) ? creatureType : [creatureType];
     for (const t of types) {
-        if (sheet[t])
-            return sheet[t];
+        if (palette[t])
+            return palette[t];
     }
     // substring match ("humanoid (orc)" → humanoid)
     for (const t of types) {
-        const key = Object.keys(sheet).find(k => t.includes(k));
+        const key = Object.keys(palette).find(k => t.includes(k));
         if (key)
-            return sheet[key];
+            return palette[key];
     }
     return null;
 }
@@ -90,7 +90,7 @@ function _sheetColorFor(creatureType) {
  * Resolve token blood color. Priority:
  *   1. flags.showstopper.bloodColor (our canonical flag)
  *   2. flags.splatter.bloodColor (legacy — colors set prior to our field)
- *   3. Bloodsheet by creature type (built-in palette)
+ *   3. Built-in palette by creature type
  *   4. world default bloodColor
  */
 export function tokenBloodColor(token) {

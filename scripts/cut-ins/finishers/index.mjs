@@ -61,6 +61,10 @@ export function defineFinisher(def) {
     // aftermath/synthDelay are static fields without defaults on the base class:
     // without copying them over, 'ringOnly' in def would be silently lost (deleting
     // the token as usual) and synth delays on dashStrike choreographies would be ignored
+    if (def.weaponTypes !== undefined)
+        DefinedFinisher.weaponTypes = def.weaponTypes;
+    if (typeof def.matchesWeapon === 'function')
+        DefinedFinisher.matchesWeapon = def.matchesWeapon;
     if (def.aftermath)
         DefinedFinisher.aftermath = def.aftermath;
     if (typeof def.synthDelay === 'number')
@@ -125,6 +129,12 @@ export function getFinisher(id) {
 export function getFinishersByDamageType(damageType) {
     return getAllFinishers().filter(f => f.damageType === damageType && f.enabled !== false);
 }
+/** All enabled finishers matching the given attacking weapon descriptor. */
+export function getFinishersByWeapon(weapon) {
+    if (!weapon)
+        return [];
+    return getAllFinishers().filter(f => f.enabled !== false && typeof f.matchesWeapon === 'function' && f.matchesWeapon(weapon));
+}
 /** Public API object (published via registerAPI in main.mjs). */
 export function buildFinishersAPI() {
     return {
@@ -140,6 +150,7 @@ export function buildFinishersAPI() {
         get: getFinisher,
         getAll: getAllFinishers,
         getByDamageType: getFinishersByDamageType,
+        getByWeapon: getFinishersByWeapon,
         /** Play a finisher by id. */
         play(id, targets = null, options = {}) {
             // Finisher classes only: the registry is shared across all categories, so an id

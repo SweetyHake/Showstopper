@@ -750,6 +750,825 @@ def gen_spell_impact() -> list[np.ndarray]:
     return frames
 
 
+# ---------------------------------------------------------------------------
+# 9. MUZZLE FLASH (512x320, 20 frames) — firearm muzzle blast facing +X
+# ---------------------------------------------------------------------------
+def gen_muzzle_flash() -> list[np.ndarray]:
+    w, h = 512, 320
+    n_frames = 20
+    x, y = make_grid(w, h)  # x in [-1.6, 1.6], y in [-1, 1]
+    ox, oy = -0.68, 0.0
+    dx, dy = x - ox, y - oy
+    r = np.hypot(dx, dy)
+    theta = np.arctan2(dy, dx)
+    cone_noise = angular_noise(theta, seed=909, freqs=(6, 13, 23, 37))
+
+    rng = np.random.default_rng(909)
+    sparks = []
+    for _ in range(34):
+        ang = float(rng.uniform(-0.68, 0.68))
+        sparks.append({
+            "ox": ox + 0.06,
+            "oy": float(rng.uniform(-0.04, 0.04)),
+            "r0": float(rng.uniform(0.02, 0.12)),
+            "dist": float(rng.uniform(0.55, 1.85)),
+            "ang": ang,
+            "curve": float(rng.uniform(-0.18, 0.18)),
+            "t0": float(rng.uniform(0.0, 0.10)),
+            "life": float(rng.uniform(0.35, 0.85)),
+            "color": (1.8, 1.25, 0.52),
+            "thick": float(rng.uniform(1.5, 2.8)),
+            "intensity": float(rng.uniform(1.2, 2.1)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.94:
+            # 1) Blinding muzzle flash star + forward jet cone (first ~40% of clip)
+            if t < 0.46:
+                ft = t / 0.46
+                ffade = (1.0 - ft) ** 1.7
+                # Forward flame jet along +X
+                in_fwd = dx >= -0.08
+                jet_len = 0.72 + 0.95 * (1.0 - (1.0 - min(1.0, ft * 1.4)) ** 2.4)
+                jet_u = np.clip(dx / max(jet_len, 0.1), 0.0, 1.0)
+                jet_w = 0.06 + 0.24 * np.sin(jet_u * math.pi * 0.85)
+                jet = np.where(
+                    in_fwd & (dx <= jet_len),
+                    np.exp(-((dy) / np.maximum(jet_w, 1e-4)) ** 2 * 2.2) * (1.0 - jet_u) ** 0.75,
+                    0.0,
+                )
+                # Sideways baffle vents (+-85 deg)
+                baffle = (
+                    np.exp(-((np.abs(theta) - 1.38) / 0.19) ** 2 * 2.5)
+                    * np.exp(-r * 2.9)
+                    * (0.75 + 0.35 * np.abs(cone_noise))
+                )
+                core = np.exp(-np.hypot(dx * 0.9, dy * 1.3) * 5.2) * 1.9
+                hdr += (
+                    (core + jet * 1.55)[..., None] * np.array([1.75, 1.48, 0.92], dtype=np.float32)
+                    + (jet * 0.85 + baffle * 1.25)[..., None] * np.array([1.65, 0.78, 0.22], dtype=np.float32)
+                ) * ffade
+
+            # 2) Drifting warm gunpowder smoke plume expanding forward
+            st = max(0.0, (t - 0.04) / 0.90)
+            if 0.0 < st < 1.0:
+                se = 1.0 - (1.0 - st) ** 2.1
+                smoke_cx = ox + 0.28 + 0.88 * se
+                sx = (x - smoke_cx) / (0.34 + 0.46 * se)
+                sy = y / (0.20 + 0.32 * se)
+                sr = np.hypot(sx, sy)
+                swirl = 0.55 + 0.45 * np.sin(theta * 5.0 + sr * 4.5 - st * 3.0 + cone_noise)
+                smoke = np.exp(-(sr ** 2) * 1.65) * swirl
+                sfade = ((1.0 - st) ** 1.35) * min(1.0, st * 7.0) * 0.52
+                hdr += smoke[..., None] * np.array([0.92, 0.78, 0.65], dtype=np.float32) * sfade
+
+        draw_sparks(hdr, sparks, t, w, h, aspect_x=w / h)
+        hdr = add_bloom(hdr, sigma1=4.0, sigma2=13.0, w1=0.45, w2=0.25)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 10. BULLET TRACER (640x160, 16 frames) — high-velocity ballistic tracer (+X)
+# ---------------------------------------------------------------------------
+def gen_bullet_tracer() -> list[np.ndarray]:
+    w, h = 640, 160
+    n_frames = 16
+    x, y = make_grid(w, h)  # x in [-4.0, 4.0], y in [-1, 1]
+    aspect_x = w / h  # 4.0
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.92:
+            # Bullet front sweeps left-to-right almost instantaneously in first 18% of frames
+            head_u = min(1.0, t / 0.18)
+            head_x = -aspect_x * 0.96 + head_u * (aspect_x * 1.94)
+            # Tail catches up smoothly
+            tail_u = max(0.0, (t - 0.08) / 0.78)
+            tail_x = -aspect_x * 0.96 + (tail_u ** 1.15) * (aspect_x * 1.84)
+
+            in_span = (x >= tail_x) & (x <= head_x)
+            span_len = max(0.15, head_x - tail_x)
+            u = np.clip((x - tail_x) / span_len, 0.0, 1.0)
+
+            # Razor-thin white-hot core + wider warm amber vapor trail + subtle shock ripples
+            rip = 0.88 + 0.12 * np.sin(x * 9.0 - t * 28.0)
+            core_w = (0.024 + 0.026 * (u ** 1.2)) * (1.0 - 0.35 * t)
+            halo_w = (0.085 + 0.085 * (1.0 - u * 0.4)) * (1.0 + 0.35 * t)
+            core = np.where(in_span, np.exp(-((y) / np.maximum(core_w, 1e-4)) ** 2 * 2.6) * (u ** 1.15), 0.0)
+            halo = np.where(in_span, np.exp(-((y) / np.maximum(halo_w, 1e-4)) ** 2 * 1.9) * rip * (u ** 0.95), 0.0)
+
+            # Leading supersonic bullet tip flare
+            tip_glow = np.exp(-np.hypot((x - head_x) * 0.7, y * 1.9) * 5.0) * (1.0 - min(1.0, max(0.0, (t - 0.22) / 0.25)))
+            fade = (1.0 - max(0.0, (t - 0.12) / 0.80)) ** 1.35
+
+            hdr += core[..., None] * np.array([1.9, 1.78, 1.45], dtype=np.float32) * (1.45 * fade)
+            hdr += halo[..., None] * np.array([1.45, 0.88, 0.34], dtype=np.float32) * (0.85 * fade)
+            hdr += tip_glow[..., None] * np.array([1.9, 1.65, 1.05], dtype=np.float32) * 1.5
+
+        hdr = add_bloom(hdr, sigma1=3.2, sigma2=10.0, w1=0.45, w2=0.25)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 10b. MISFIRE PUFF (320x256, 20 frames) — tiny primer spark + curling smoke
+# ---------------------------------------------------------------------------
+def gen_misfire_puff() -> list[np.ndarray]:
+    w, h = 320, 256
+    n_frames = 20
+    x, y = make_grid(w, h)  # x in [-1.25, 1.25], y in [-1, 1]
+    ox, oy = -0.52, 0.0
+    dx, dy = x - ox, y - oy
+    r = np.hypot(dx, dy)
+    theta = np.arctan2(dy, dx)
+    puff_noise = angular_noise(theta, seed=1010, freqs=(4, 9, 15))
+
+    rng = np.random.default_rng(1010)
+    sparks = []
+    for _ in range(12):
+        ang = float(rng.uniform(-0.95, 0.95))
+        sparks.append({
+            "ox": ox + 0.04,
+            "oy": float(rng.uniform(-0.04, 0.04)),
+            "r0": 0.02,
+            "dist": float(rng.uniform(0.22, 0.58)),
+            "ang": ang,
+            "curve": float(rng.uniform(-0.55, 0.25)),
+            "t0": float(rng.uniform(0.0, 0.08)),
+            "life": float(rng.uniform(0.25, 0.52)),
+            "color": (1.6, 0.85, 0.32),
+            "thick": float(rng.uniform(1.2, 2.0)),
+            "intensity": float(rng.uniform(0.85, 1.4)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.94:
+            # Tiny primer spark at t < 0.28
+            if t < 0.28:
+                ft = t / 0.28
+                spark = np.exp(-r * 8.5) * 1.15 * ((1.0 - ft) ** 1.6)
+                hdr += spark[..., None] * np.array([1.7, 1.05, 0.42], dtype=np.float32)
+
+            # Lazy curling grey-blue smoke wisp
+            st = max(0.0, (t - 0.05) / 0.88)
+            if 0.0 < st < 1.0:
+                se = 1.0 - (1.0 - st) ** 1.8
+                cx = ox + 0.14 + 0.52 * se
+                cy = -0.18 * (se ** 1.2)
+                sr = np.hypot((x - cx) / (0.20 + 0.32 * se), (y - cy) / (0.18 + 0.28 * se))
+                wisp = 0.6 + 0.4 * np.sin(theta * 4.0 + sr * 5.0 - st * 4.0 + puff_noise)
+                smoke = np.exp(-(sr ** 2) * 1.8) * wisp
+                sfade = ((1.0 - st) ** 1.25) * min(1.0, st * 6.0) * 0.58
+                hdr += smoke[..., None] * np.array([0.78, 0.82, 0.88], dtype=np.float32) * sfade
+
+        draw_sparks(hdr, sparks, t, w, h, aspect_x=w / h)
+        hdr = add_bloom(hdr, sigma1=3.0, sigma2=9.0, w1=0.35, w2=0.18)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 10c. GUN SMOKE (256x256, 24 frames) — lingering curling barrel smoke wisp
+# ---------------------------------------------------------------------------
+def gen_gun_smoke() -> list[np.ndarray]:
+    w = h = 256
+    n_frames = 24
+    x, y = make_grid(w, h)  # [-1, 1] x [-1, 1]
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.96:
+            # Thin curling smoke ribbon drifting upward (-Y) and slightly forward (+X)
+            fade_in = min(1.0, t / 0.14)
+            fade_out = (1.0 - max(0.0, (t - 0.18) / 0.78)) ** 1.4
+            alpha_env = fade_in * fade_out
+
+            rise = 0.08 + 0.78 * (1.0 - (1.0 - t) ** 1.5)
+            # Spine runs from origin (-0.15, 0.35) upward to (-0.15 + 0.25*t, 0.35 - rise)
+            v = np.clip((0.36 - y) / max(rise, 0.08), 0.0, 1.0)
+            in_rib = (y <= 0.38) & (y >= 0.36 - rise - 0.06)
+            spine_x = -0.15 + 0.16 * v + np.sin(v * 6.5 - t * 5.2) * (0.04 + 0.10 * v)
+            width = 0.055 + 0.16 * (v ** 1.15)
+            ribbon = np.where(
+                in_rib,
+                np.exp(-((x - spine_x) / np.maximum(width, 1e-4)) ** 2 * 1.9) * np.maximum(0.0, np.sin(v * math.pi)) ** 0.55,
+                0.0,
+            )
+            wisp_mod = 0.72 + 0.28 * np.sin((x * 9.0 + y * 7.0) - t * 6.0)
+            smoke = ribbon * wisp_mod * alpha_env * 0.52
+            hdr += smoke[..., None] * np.array([0.82, 0.85, 0.90], dtype=np.float32)
+
+        hdr = add_bloom(hdr, sigma1=2.6, sigma2=7.5, w1=0.30, w2=0.14)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 10d. BLOOD SPRAY VARIANTS (512x320, 28 frames) — neutral white-alpha exit spray (+X)
+#      Rendered in normal blend mode with .tint(bloodColor) for any creature blood!
+# ---------------------------------------------------------------------------
+def gen_blood_spray(
+    seed: int = 1004,
+    cone_span: float = 0.54,
+    skew: float = 0.0,
+    drop_count: int = 52,
+    mist_weight: float = 0.92,
+    min_rad: float = 0.022,
+    max_rad: float = 0.068,
+) -> list[np.ndarray]:
+    w, h = 512, 320
+    n_frames = 28
+    x, y = make_grid(w, h)  # x in [-1.6, 1.6], y in [-1, 1]
+    ox, oy = -0.98, 0.0
+    dx, dy = x - ox, y - oy
+    r = np.hypot(dx, dy)
+    theta = np.arctan2(dy, dx)
+    spray_noise = angular_noise(theta, seed=seed, freqs=(7, 15, 29, 43))
+
+    rng = np.random.default_rng(seed)
+    drops = []
+    for _ in range(drop_count):
+        ang = skew + float(rng.uniform(-cone_span, cone_span))
+        drops.append({
+            "ox": ox + float(rng.uniform(0.0, 0.16)),
+            "oy": float(rng.uniform(-0.09, 0.09)),
+            "dist": float(rng.uniform(0.50, 2.30)),
+            "ang": ang,
+            "grav": float(rng.uniform(0.06, 0.30)),
+            "t0": float(rng.uniform(0.0, 0.11)),
+            "life": float(rng.uniform(0.42, 0.94)),
+            "rad": float(rng.uniform(min_rad, max_rad)),
+            "stretch": float(rng.uniform(1.7, 4.1)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        alpha_buf = np.zeros((h, w), dtype=np.float32)
+
+        if t < 0.95:
+            # 1) Directional arterial mist / burst cone at exit wound
+            mt = min(1.0, t / 0.72)
+            me = 1.0 - (1.0 - mt) ** 2.3
+            cone_mask = np.clip(1.0 - (np.abs(theta - skew) / cone_span) ** 2.2, 0.0, 1.0)
+            cone_len = 0.25 + 1.55 * me
+            radial = np.exp(-((r / max(cone_len, 0.08)) ** 1.7) * 2.1)
+            streaks = (0.55 + 0.45 * np.sin(theta * 18.0 + spray_noise * 1.8)) ** 1.4
+            mist_fade = min(1.0, t * 10.0) * ((1.0 - mt) ** 1.25)
+            alpha_buf += radial * cone_mask * streaks * mist_fade * mist_weight
+
+            # 2) Crisp ballistic blood droplets flying outward with drag + slight gravity
+            for d in drops:
+                u = (t - d["t0"]) / d["life"]
+                if u <= 0.0 or u >= 1.0:
+                    continue
+                ease = 1.0 - (1.0 - u) ** 2.4
+                ca, sa = math.cos(d["ang"]), math.sin(d["ang"])
+                cx = d["ox"] + ca * d["dist"] * ease
+                cy = d["oy"] + sa * d["dist"] * ease + d["grav"] * (u * u)
+                # Local coords aligned with droplet flight vector
+                lx = (x - cx) * ca + (y - cy) * sa
+                ly = -(x - cx) * sa + (y - cy) * ca
+                elong = d["stretch"] * (1.0 - 0.55 * u)
+                ell = np.hypot(lx / max(d["rad"] * elong, 1e-4), ly / max(d["rad"], 1e-4))
+                drop_a = np.clip(1.35 - ell * 1.15, 0.0, 1.0) ** 1.6
+                dfade = min(1.0, u * 8.0) * ((1.0 - u) ** 0.85)
+                alpha_buf = np.maximum(alpha_buf, drop_a * dfade * 0.96)
+
+        # Edge guard to avoid clipping
+        yy = np.abs(np.linspace(-1.0, 1.0, h, dtype=np.float32))[:, None]
+        xx = np.abs(np.linspace(-1.0, 1.0, w, dtype=np.float32))[None, :]
+        edge_d = np.maximum(xx, yy)
+        guard = np.clip((0.98 - edge_d) / 0.10, 0.0, 1.0) ** 1.4
+        alpha = np.clip(alpha_buf * guard, 0.0, 1.0)
+
+        out = np.zeros((h, w, 4), dtype=np.uint8)
+        # Pure neutral white-grey with rich straight alpha so .tint(bloodColor) dyes it cleanly
+        val = np.where(alpha > 0.002, 245, 0).astype(np.uint8)
+        out[..., 0] = val
+        out[..., 1] = val
+        out[..., 2] = val
+        out[..., 3] = np.round(alpha * 255.0).astype(np.uint8)
+        frames.append(out)
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 11. GUN IMPACT (512x512, 22 frames) — sharp ballistic spark & shockwave
+# ---------------------------------------------------------------------------
+def gen_gun_impact() -> list[np.ndarray]:
+    w = h = 512
+    n_frames = 22
+    x, y = make_grid(w, h)
+    r = np.hypot(x, y)
+    theta = np.arctan2(y, x)
+    flare_noise = angular_noise(theta, seed=1101, freqs=(7, 13, 23, 37))
+
+    rng = np.random.default_rng(1101)
+    sparks = []
+    for _ in range(36):
+        ang = float(rng.uniform(-math.pi, math.pi))
+        hot = rng.random() < 0.65
+        sparks.append({
+            "ox": 0.0,
+            "oy": 0.0,
+            "r0": float(rng.uniform(0.02, 0.10)),
+            "dist": float(rng.uniform(0.36, 0.92)),
+            "ang": ang,
+            "curve": float(rng.uniform(-0.28, 0.28)),
+            "t0": float(rng.uniform(0.0, 0.10)),
+            "life": float(rng.uniform(0.38, 0.85)),
+            "color": (1.85, 1.45, 0.68) if hot else (1.75, 0.82, 0.28),
+            "thick": float(rng.uniform(1.6, 3.0)),
+            "intensity": float(rng.uniform(1.3, 2.2)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.94:
+            # High-energy impact flash star
+            if t < 0.42:
+                st = t / 0.42
+                sfade = (1.0 - st) ** 1.65
+                star = (np.abs(np.cos(theta * 4.0 + 0.2)) ** 18 + 0.5 * np.abs(np.cos(theta * 7.0)) ** 22)
+                core = np.exp(-r * 6.8) * 1.9 + np.exp(-r * 3.1) * star * 1.25
+                hdr += core[..., None] * np.array([1.85, 1.42, 0.78], dtype=np.float32) * sfade
+
+            # Concussive ballistic shockwave ring
+            wt = t / 0.85
+            if wt < 1.0:
+                we = 1.0 - (1.0 - wt) ** 2.7
+                wr = 0.09 + 0.65 * we + 0.02 * flare_noise * we
+                ww = 0.058 * (1.0 - 0.5 * wt)
+                ring = np.exp(-((r - wr) / max(ww, 1e-4)) ** 2 * 2.4)
+                erode = np.clip(1.12 + 0.38 * flare_noise - wt * 1.18, 0.0, 1.0)
+                rfade = ((1.0 - wt) ** 1.35) * erode
+                hdr += ring[..., None] * np.array([1.65, 1.05, 0.42], dtype=np.float32) * (1.3 * rfade)[..., None]
+
+        draw_sparks(hdr, sparks, t, w, h)
+        hdr = add_bloom(hdr, sigma1=4.2, sigma2=14.0, w1=0.46, w2=0.26)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 12. SLASH ARC 2 (512x512, 24 frames) — wide razor crescent with twin wind scars
+# ---------------------------------------------------------------------------
+def gen_slash_arc_2() -> list[np.ndarray]:
+    w = h = 512
+    n_frames = 24
+    x, y = make_grid(w, h)
+    cx, cy = -0.22, 0.0
+    dx, dy = x - cx, y - cy
+    r = np.hypot(dx, dy)
+    theta = np.arctan2(dy, dx)
+    wisp = angular_noise(theta, seed=112, freqs=(7, 15, 25, 41))
+
+    rng = np.random.default_rng(112)
+    sparks = []
+    for _ in range(28):
+        ang = float(rng.uniform(-1.35, 1.35))
+        sparks.append({
+            "ox": cx + math.cos(ang) * 0.64,
+            "oy": cy + math.sin(ang) * 0.64,
+            "r0": 0.0,
+            "dist": float(rng.uniform(0.20, 0.50)),
+            "ang": ang + float(rng.uniform(-0.45, 0.45)),
+            "curve": float(rng.uniform(-0.35, 0.35)),
+            "t0": float(rng.uniform(0.03, 0.20)),
+            "life": float(rng.uniform(0.42, 0.76)),
+            "color": (1.55, 1.35, 0.98),
+            "thick": float(rng.uniform(1.6, 2.9)),
+            "intensity": float(rng.uniform(1.1, 1.9)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.94:
+            # Reverse-to-forward wide crescent with twin wake ribbons
+            sweep_u = min(1.0, t / 0.30)
+            head_ease = 1.0 - pow(1.0 - sweep_u, 3.4)
+            tail_u = max(0.0, (t - 0.06) / 0.74)
+            tail_ease = tail_u ** 1.4
+
+            a_start = 1.48 - 2.65 * tail_ease
+            a_end = 1.48 - 2.98 * head_ease
+            if a_start > a_end + 0.02:
+                span = a_start - a_end
+                u_arc = (a_start - theta) / max(span, 1e-4)
+                in_arc = (u_arc >= 0.0) & (u_arc <= 1.0)
+                u_c = np.clip(u_arc, 0.0, 1.0)
+                profile = np.where(in_arc, np.maximum(0.0, np.sin(u_c * math.pi)) ** 0.60, 0.0)
+                lead = np.where(in_arc, u_c ** 1.8, 0.0)
+
+                base_r = 0.72 + 0.12 * t + 0.022 * wisp * t
+                half_thick = (0.095 * (1.0 - 0.60 * t)) * (0.30 + 0.92 * profile)
+                rd1 = np.abs(r - base_r) / np.maximum(half_thick, 1e-4)
+                core1 = np.exp(-(rd1 ** 2) * 3.0) * profile
+                aura1 = np.exp(-(rd1 ** 2) * 0.78) * profile
+
+                wake_r = base_r - 0.15 - 0.03 * t
+                rd2 = np.abs(r - wake_r) / np.maximum(half_thick * 0.58, 1e-4)
+                wake = np.exp(-(rd2 ** 2) * 2.8) * profile * max(0.0, 1.0 - t * 1.35)
+
+                dissolve = max(0.0, 1.0 - max(0.0, (t - 0.44) / 0.50) ** 1.45)
+                erode = np.clip(1.0 + 0.38 * wisp - max(0.0, t - 0.50) * 1.85, 0.0, 1.0)
+                energy = dissolve * erode
+
+                col_aura = np.array([0.70, 0.88, 1.18], dtype=np.float32)
+                col_core = np.array([1.60, 1.62, 1.68], dtype=np.float32)
+                hdr += (aura1[..., None] * col_aura * 0.88 + core1[..., None] * col_core * (1.2 + 0.6 * lead[..., None])) * energy[..., None]
+                hdr += wake[..., None] * np.array([0.92, 1.04, 1.25], dtype=np.float32) * 0.72 * dissolve
+
+        draw_sparks(hdr, sparks, t, w, h)
+        hdr = add_bloom(hdr, sigma1=4.5, sigma2=15.0, w1=0.48, w2=0.26)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 13. PARRY CLASH (512x512, 22 frames) — crossed steel sparks & shockflash
+# ---------------------------------------------------------------------------
+def gen_parry_clash() -> list[np.ndarray]:
+    w = h = 512
+    n_frames = 22
+    x, y = make_grid(w, h)
+    r = np.hypot(x, y)
+    theta = np.arctan2(y, x)
+    ray_noise = angular_noise(theta, seed=414, freqs=(8, 17, 29, 43))
+
+    rng = np.random.default_rng(414)
+    sparks = []
+    for _ in range(44):
+        ang = float(rng.uniform(-math.pi, math.pi))
+        sparks.append({
+            "ox": 0.0,
+            "oy": 0.0,
+            "r0": float(rng.uniform(0.02, 0.10)),
+            "dist": float(rng.uniform(0.36, 0.94)),
+            "ang": ang,
+            "curve": float(rng.uniform(-0.32, 0.32)),
+            "t0": float(rng.uniform(0.0, 0.12)),
+            "life": float(rng.uniform(0.38, 0.82)),
+            "color": (1.65, 1.38, 0.82) if _ % 3 != 0 else (1.45, 1.55, 1.75),
+            "thick": float(rng.uniform(1.4, 2.8)),
+            "intensity": float(rng.uniform(1.2, 2.1)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.92:
+            # 1) Crossed steel-blade flash (two oblique X lines through origin)
+            ft = min(1.0, t / 0.45)
+            decay = max(0.0, 1.0 - max(0.0, (t - 0.06) / 0.48))
+            f_amp = math.sin(min(1.0, t / 0.14) * math.pi * 0.5) * (decay ** 1.65)
+            for slope_ang, len_k in ((0.64, 0.72), (-0.72, 0.66)):
+                ca, sa = math.cos(slope_ang), math.sin(slope_ang)
+                u = x * ca + y * sa
+                v = -x * sa + y * ca
+                slash = np.exp(-((v / 0.024) ** 2)) * np.exp(-((u / (0.28 + 0.46 * ft * len_k)) ** 2))
+                hdr += slash[..., None] * np.array([1.65, 1.50, 1.15], dtype=np.float32) * (1.35 * f_amp)
+
+            # 2) Sharp central starburst & crisp metallic ring
+            core = np.exp(-r * 7.8) * (1.0 - min(1.0, t / 0.42)) ** 1.35
+            rays = (np.abs(np.cos(theta * 2.0 + 0.3)) ** 14 + np.abs(np.sin(theta * 3.0)) ** 12) * np.exp(-r * 3.6)
+            hdr += (core * 1.75 + rays * 0.85 * f_amp)[..., None] * np.array([1.55, 1.32, 0.90], dtype=np.float32)
+
+            rt = t / 0.58
+            if rt < 1.0:
+                re = 1.0 - (1.0 - rt) ** 2.6
+                rr = 0.08 + 0.56 * re + 0.02 * ray_noise * re
+                ring = np.exp(-((r - rr) / (0.042 * (1.0 - 0.4 * rt))) ** 2 * 2.6) * ((1.0 - rt) ** 1.45)
+                hdr += ring[..., None] * np.array([1.45, 1.25, 0.85], dtype=np.float32) * 1.15
+
+        draw_sparks(hdr, sparks, t, w, h)
+        hdr = add_bloom(hdr, sigma1=4.0, sigma2=13.0, w1=0.48, w2=0.26)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 14. GROUND DUST (512x512, 26 frames) — radial dust puff + stone/dirt chips
+# ---------------------------------------------------------------------------
+def gen_ground_dust() -> list[np.ndarray]:
+    w = h = 512
+    n_frames = 26
+    x, y = make_grid(w, h)
+    r = np.hypot(x, y)
+    theta = np.arctan2(y, x)
+    puff_noise = angular_noise(theta, seed=525, freqs=(4, 9, 15, 24))
+
+    rng = np.random.default_rng(525)
+    puffs = []
+    for k in range(14):
+        ang = (k / 14.0) * 2.0 * math.pi + float(rng.uniform(-0.18, 0.18))
+        puffs.append({
+            "ang": ang,
+            "dist": float(rng.uniform(0.32, 0.72)),
+            "rad": float(rng.uniform(0.14, 0.28)),
+            "tone": float(rng.uniform(0.55, 0.82)),
+        })
+    chips = []
+    for _ in range(28):
+        chips.append({
+            "ang": float(rng.uniform(-math.pi, math.pi)),
+            "r0": float(rng.uniform(0.05, 0.16)),
+            "dist": float(rng.uniform(0.35, 0.88)),
+            "rad": float(rng.uniform(0.015, 0.036)),
+            "life": float(rng.uniform(0.45, 0.90)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        rgb = np.zeros((h, w, 3), dtype=np.float32)
+        alpha_map = np.zeros((h, w), dtype=np.float32)
+
+        if t < 0.95:
+            exp_u = 1.0 - (1.0 - min(1.0, t / 0.85)) ** 2.3
+            fade_in = min(1.0, t / 0.10)
+            fade_out = (1.0 - max(0.0, (t - 0.16) / 0.79)) ** 1.45
+            env = fade_in * fade_out
+
+            # Soft radial dust ring
+            ring_r = 0.14 + 0.56 * exp_u + 0.05 * puff_noise * exp_u
+            ring_w = 0.11 + 0.14 * exp_u
+            ring = np.exp(-((r - ring_r) / ring_w) ** 2 * 1.7) * env * 0.58
+            alpha_map = np.maximum(alpha_map, ring)
+            dust_col = np.array([0.78, 0.73, 0.65], dtype=np.float32)
+            rgb += ring[..., None] * dust_col
+
+            # Billowing dust lobes around circumference
+            for pf in puffs:
+                px = math.cos(pf["ang"]) * (0.08 + pf["dist"] * exp_u)
+                py = math.sin(pf["ang"]) * (0.08 + pf["dist"] * exp_u)
+                pr = np.hypot(x - px, y - py)
+                rad = pf["rad"] * (0.45 + 0.85 * exp_u)
+                lobe = np.exp(-((pr / max(rad, 1e-4)) ** 2) * 2.1) * env * 0.52
+                alpha_map = np.maximum(alpha_map, lobe)
+                rgb += lobe[..., None] * (dust_col * pf["tone"] * 0.65)
+
+            # Scattered dirt/stone chips flying outward
+            for ch in chips:
+                u = min(1.0, t / ch["life"])
+                if u >= 1.0:
+                    continue
+                ease_u = 1.0 - (1.0 - u) ** 2.1
+                cx = math.cos(ch["ang"]) * (ch["r0"] + ch["dist"] * ease_u)
+                cy = math.sin(ch["ang"]) * (ch["r0"] + ch["dist"] * ease_u)
+                cr = np.hypot(x - cx, y - cy)
+                chip_m = np.clip(1.0 - (cr / ch["rad"]) ** 2, 0.0, 1.0) * ((1.0 - u) ** 1.2)
+                alpha_map = np.maximum(alpha_map, chip_m * 0.92)
+                rgb += chip_m[..., None] * np.array([0.42, 0.36, 0.30], dtype=np.float32) * 0.85
+
+        alpha = np.clip(alpha_map, 0.0, 1.0)
+        safe_a = np.maximum(alpha[..., None], 1e-4)
+        straight = np.clip(rgb / safe_a, 0.0, 1.0)
+        straight = np.where(alpha[..., None] > 0.004, straight, 0.0)
+        out = np.zeros((h, w, 4), dtype=np.uint8)
+        out[..., :3] = np.round(straight * 255.0).astype(np.uint8)
+        out[..., 3] = np.round(alpha * 255.0).astype(np.uint8)
+        frames.append(out)
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 15. WHIRLWIND ARC (512x512, 24 frames) — full 300 deg spinning cyclone blade
+# ---------------------------------------------------------------------------
+def gen_whirlwind_arc() -> list[np.ndarray]:
+    w = h = 512
+    n_frames = 24
+    x, y = make_grid(w, h)
+    r = np.hypot(x, y)
+    theta = np.arctan2(y, x)  # [-pi, pi]
+    wisp = angular_noise(theta, seed=616, freqs=(6, 14, 24, 38))
+
+    rng = np.random.default_rng(616)
+    sparks = []
+    for _ in range(36):
+        ang = float(rng.uniform(-math.pi, math.pi))
+        sparks.append({
+            "ox": math.cos(ang) * 0.54,
+            "oy": math.sin(ang) * 0.54,
+            "r0": 0.0,
+            "dist": float(rng.uniform(0.20, 0.44)),
+            "ang": ang + 0.85 + float(rng.uniform(-0.25, 0.25)),
+            "curve": -0.45,
+            "t0": float(rng.uniform(0.05, 0.35)),
+            "life": float(rng.uniform(0.38, 0.72)),
+            "color": (1.55, 1.42, 1.05),
+            "thick": float(rng.uniform(1.5, 2.7)),
+            "intensity": float(rng.uniform(1.1, 1.8)),
+        })
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.94:
+            # Wrap-around sweep across 5.3 rad (~305 deg)
+            head_ang = -2.8 + 5.5 * min(1.0, (t / 0.46) ** 0.75)
+            tail_ang = -2.8 + 5.1 * max(0.0, (t - 0.14) / 0.76) ** 1.35
+            rel = (theta - tail_ang) % (2.0 * math.pi)
+            span = max(0.05, head_ang - tail_ang)
+            in_arc = rel <= min(span, 5.4)
+            u_arc = np.clip(rel / max(span, 1e-4), 0.0, 1.0)
+            profile = np.where(in_arc, np.maximum(0.0, np.sin(u_arc * math.pi)) ** 0.55, 0.0)
+            lead = np.where(in_arc, u_arc ** 1.7, 0.0)
+
+            base_r = 0.56 + 0.12 * t + 0.02 * wisp * t
+            half_thick = (0.088 * (1.0 - 0.55 * t)) * (0.32 + 0.88 * profile)
+            rd = np.abs(r - base_r) / np.maximum(half_thick, 1e-4)
+            core = np.exp(-(rd ** 2) * 3.0) * profile
+            aura = np.exp(-(rd ** 2) * 0.76) * profile
+
+            inner_r = base_r - 0.13
+            rd2 = np.abs(r - inner_r) / np.maximum(half_thick * 0.55, 1e-4)
+            inner = np.exp(-(rd2 ** 2) * 3.0) * profile * max(0.0, 1.0 - t * 1.2)
+
+            dissolve = max(0.0, 1.0 - max(0.0, (t - 0.48) / 0.46) ** 1.45)
+            hdr += (
+                aura[..., None] * np.array([0.65, 0.88, 1.20], dtype=np.float32) * 0.88
+                + core[..., None] * np.array([1.60, 1.62, 1.70], dtype=np.float32) * (1.15 + 0.55 * lead[..., None])
+                + inner[..., None] * np.array([0.90, 1.05, 1.30], dtype=np.float32) * 0.65
+            ) * dissolve
+
+        draw_sparks(hdr, sparks, t, w, h)
+        hdr = add_bloom(hdr, sigma1=4.5, sigma2=14.0, w1=0.46, w2=0.26)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 16. THROWN SPIN (256x256, 16 frames) — spinning steel blur for thrown weapons
+# ---------------------------------------------------------------------------
+def gen_thrown_spin() -> list[np.ndarray]:
+    w = h = 256
+    n_frames = 16
+    x, y = make_grid(w, h)
+    r = np.hypot(x, y)
+    theta = np.arctan2(y, x)
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+        rot = t * math.pi * 4.0  # Two crisp revolutions per loop
+
+        # Spinning blade silhouette + circular motion-blur rim
+        u = x * math.cos(rot) + y * math.sin(rot)
+        v = -x * math.sin(rot) + y * math.cos(rot)
+        blade = np.exp(-((u / 0.52) ** 2)) * np.exp(-((v / 0.085) ** 2)) * (r <= 0.58)
+        cross = np.exp(-((v / 0.34) ** 2)) * np.exp(-((u / 0.065) ** 2)) * (r <= 0.42)
+        rim = np.exp(-(((r - 0.44) / 0.08) ** 2) * 2.2) * (0.45 + 0.55 * np.abs(np.sin(theta * 2.0 - rot)))
+
+        env = 0.85 + 0.15 * math.sin(t * math.pi)
+        hdr += (
+            rim[..., None] * np.array([0.75, 0.92, 1.18], dtype=np.float32) * 0.85
+            + (blade + cross * 0.8)[..., None] * np.array([1.45, 1.50, 1.60], dtype=np.float32)
+        ) * env
+
+        hdr = add_bloom(hdr, sigma1=3.2, sigma2=10.0, w1=0.45, w2=0.25)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 17. SIPHON BEAM (384x160, 20 frames) — flowing energy stream for life drain (+X)
+# ---------------------------------------------------------------------------
+def gen_siphon_beam() -> list[np.ndarray]:
+    w, h = 384, 160
+    n_frames = 20
+    x, y = make_grid(w, h)  # x in [-2.4, 2.4]
+    u = (x + 2.4) / 4.8     # [0, 1] left-to-right
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.95:
+            env = math.sin(min(1.0, t / 0.94) * math.pi) ** 0.75
+            taper = np.maximum(0.0, np.sin(np.clip(u, 0.0, 1.0) * math.pi)) ** 0.55
+
+            # Two intertwined flowing arcane strands + bright pulses sliding +X
+            wave1 = 0.24 * np.sin(u * 10.0 - t * 14.0) * taper
+            wave2 = -0.22 * np.sin(u * 8.5 - t * 12.0 + 1.4) * taper
+            s1 = np.exp(-(((y - wave1) / 0.095) ** 2) * 2.2) * taper
+            s2 = np.exp(-(((y - wave2) / 0.12) ** 2) * 1.9) * taper
+
+            pulses = np.zeros_like(u)
+            for k in range(5):
+                px = ((k / 5.0) + t * 1.6) % 1.0
+                py = 0.16 * math.sin(px * 9.0 - t * 11.0 + k)
+                d = np.hypot((u - px) * 2.6, y - py)
+                pulses += np.exp(-d * 10.5) * taper
+
+            lum = (s1 * 1.25 + s2 * 0.9 + pulses * 1.35) * env
+            hdr += lum[..., None] * np.array([1.15, 1.25, 1.35], dtype=np.float32)
+
+        hdr = add_bloom(hdr, sigma1=3.8, sigma2=11.0, w1=0.48, w2=0.28)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# 18. SHELL EJECT (256x256, 20 frames) — tumbling brass casing + wisp of smoke (+Y/right)
+# ---------------------------------------------------------------------------
+def gen_shell_eject() -> list[np.ndarray]:
+    w = h = 256
+    n_frames = 20
+    x, y = make_grid(w, h)
+
+    frames: list[np.ndarray] = []
+    for i in range(n_frames):
+        t = i / (n_frames - 1)
+        hdr = np.zeros((h, w, 3), dtype=np.float32)
+
+        if t < 0.94:
+            # Parabolic arc starting near (-0.45, 0.15) arcing up and right, tumbling cleanly
+            ease = 1.0 - (1.0 - t) ** 1.4
+            cx = -0.45 + 1.15 * ease
+            cy = 0.12 - 0.62 * math.sin(min(1.0, t * 1.15) * math.pi) + 0.55 * (t ** 1.8)
+            spin = t * math.pi * 5.2
+            u = (x - cx) * math.cos(spin) + (y - cy) * math.sin(spin)
+            v = -(x - cx) * math.sin(spin) + (y - cy) * math.cos(spin)
+
+            # Rectangular brass shell casing
+            casing = np.exp(-np.maximum(0.0, np.abs(u) - 0.085) * 48.0) * np.exp(-np.maximum(0.0, np.abs(v) - 0.030) * 58.0)
+            glint = np.exp(-np.hypot(x - cx, y - cy) * 14.0) * max(0.0, math.sin(t * math.pi * 6.0)) * 0.7
+            env = min(1.0, t / 0.08) * ((1.0 - max(0.0, (t - 0.65) / 0.29)) ** 1.4)
+
+            hdr += casing[..., None] * np.array([1.45, 1.08, 0.42], dtype=np.float32) * (1.25 * env)
+            hdr += glint[..., None] * np.array([1.6, 1.45, 1.05], dtype=np.float32) * env
+
+            # Trailing wispy smoke puffs along earlier positions of the arc
+            for s in range(5):
+                st = max(0.0, t - 0.05 * (s + 1))
+                se = 1.0 - (1.0 - st) ** 1.4
+                sx = -0.45 + 1.15 * se
+                sy = 0.12 - 0.62 * math.sin(min(1.0, st * 1.15) * math.pi) + 0.55 * (st ** 1.8) - 0.05 * s
+                sr = np.hypot(x - sx, y - sy)
+                rad = 0.055 + 0.03 * s
+                puff = np.exp(-((sr / rad) ** 2) * 1.8) * max(0.0, 1.0 - t * 1.05) * 0.28
+                hdr += puff[..., None] * np.array([0.85, 0.88, 0.92], dtype=np.float32)
+
+        hdr = add_bloom(hdr, sigma1=2.4, sigma2=7.0, w1=0.35, w2=0.16)
+        frames.append(hdr_to_straight_rgba(hdr))
+
+    frames[-1][:] = 0
+    return frames
+
+
 def save_preview_sheet(all_clips: dict[str, list[np.ndarray]], preview_path: Path) -> None:
     """Render a checkerboard contact sheet of peak frames for visual verification."""
     rows = []
@@ -780,17 +1599,46 @@ def save_preview_sheet(all_clips: dict[str, list[np.ndarray]], preview_path: Pat
 def main() -> int:
     generators = {
         "slash-arc": gen_slash_arc,
+        "slash-arc-2": gen_slash_arc_2,
         "pierce-thrust": gen_pierce_thrust,
         "bludgeon-impact": gen_bludgeon_impact,
         "shield-block": gen_shield_block,
+        "parry-clash": gen_parry_clash,
+        "ground-dust": gen_ground_dust,
+        "whirlwind-arc": gen_whirlwind_arc,
+        "thrown-spin": gen_thrown_spin,
+        "siphon-beam": gen_siphon_beam,
         "crit-burst": gen_crit_burst,
         "projectile-arrow": gen_projectile_arrow,
         "projectile-spell": gen_projectile_spell,
         "spell-impact": gen_spell_impact,
+        "muzzle-flash": gen_muzzle_flash,
+        "bullet-tracer": gen_bullet_tracer,
+        "misfire-puff": gen_misfire_puff,
+        "gun-smoke": gen_gun_smoke,
+        "shell-eject": gen_shell_eject,
+        "blood-spray": lambda: gen_blood_spray(seed=1004, cone_span=0.54, skew=0.0, drop_count=52, mist_weight=0.92),
+        "blood-spray-2": lambda: gen_blood_spray(seed=2027, cone_span=0.38, skew=-0.16, drop_count=40, mist_weight=0.72, min_rad=0.028, max_rad=0.078),
+        "blood-spray-3": lambda: gen_blood_spray(seed=3091, cone_span=0.72, skew=0.10, drop_count=68, mist_weight=1.05, min_rad=0.016, max_rad=0.052),
+        "gun-impact": gen_gun_impact,
     }
+
+    args = sys.argv[1:]
+    only_names: set[str] = set()
+    preview_arg: str | None = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--only" and i + 1 < len(args):
+            only_names.update(args[i + 1].split(","))
+            i += 2
+        else:
+            preview_arg = args[i]
+            i += 1
 
     rendered: dict[str, list[np.ndarray]] = {}
     for name, fn in generators.items():
+        if only_names and name not in only_names:
+            continue
         frames = fn()
         out_file = OUT_DIR / f"{name}.webm"
         encode_webm_alpha(frames, out_file, fps=FPS)
@@ -798,8 +1646,8 @@ def main() -> int:
         print(f"OK  {out_file.relative_to(ROOT)}  ({len(frames)} frames, {size_kb:.1f} KB)")
         rendered[name] = frames
 
-    if len(sys.argv) > 1:
-        preview = Path(sys.argv[1])
+    if preview_arg:
+        preview = Path(preview_arg)
         save_preview_sheet(rendered, preview)
         print(f"Preview saved: {preview}")
 
