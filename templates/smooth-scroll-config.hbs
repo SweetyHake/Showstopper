@@ -1,0 +1,102 @@
+<div class="effect-settings-form sst-iv-form">
+  <nav class="tab-bar" role="tablist">
+    <button type="button" class="tab-btn {{#if (eq activeTab "scroll")}}active{{/if}}" data-iv-tab="scroll">
+      <i class="fas fa-arrows-up-down" aria-hidden="true"></i>
+      <span>{{localize "showstopper.SmoothScroll.TabScroll"}}</span>
+    </button>
+    <button type="button" class="tab-btn {{#if (eq activeTab "ui")}}active{{/if}}" data-iv-tab="ui">
+      <i class="fas fa-window-restore" aria-hidden="true"></i>
+      <span>{{localize "showstopper.SmoothScroll.TabUI"}}</span>
+    </button>
+  </nav>
+
+  <div class="sst-iv-panel {{#unless (eq activeTab "scroll")}}hidden{{/unless}}" data-iv-panel="scroll">
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-sliders-h" aria-hidden="true"></i>
+        {{localize "showstopper.SmoothScroll.SectionGeneral"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.SmoothScroll.Enable"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="enabled" {{#if enabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.Enabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.SmoothScroll.SmoothAutoScroll.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="smoothAutoScroll" {{#if smoothAutoScroll}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.SmoothAutoScroll.Hint"}}</p>
+      </div>
+    </fieldset>
+
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-gauge-high" aria-hidden="true"></i>
+        {{localize "showstopper.SmoothScroll.SectionScroll"}}
+      </legend>
+
+      <div class="form-group {{#unless enabled}}is-sub-disabled{{/unless}}" data-scroll-sub="true">
+        <label>{{localize "showstopper.SmoothScroll.Speed.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="speed" value="{{speed}}" min="1" max="20" step="0.5" />
+          <input type="number" value="{{speed}}" min="1" max="20" step="0.5" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.Speed.Hint"}}</p>
+      </div>
+
+      <div class="form-group {{#unless enabled}}is-sub-disabled{{/unless}}" data-scroll-sub="true">
+        <label>{{localize "showstopper.SmoothScroll.StepMultiplier.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="stepMultiplier" value="{{stepMultiplier}}" min="0.5" max="3" step="0.1" />
+          <input type="number" value="{{stepMultiplier}}" min="0.5" max="3" step="0.1" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.StepMultiplier.Hint"}}</p>
+      </div>
+    </fieldset>
+  </div>
+
+  <div class="sst-iv-panel {{#unless (eq activeTab "ui")}}hidden{{/unless}}" data-iv-panel="ui">
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-window-restore" aria-hidden="true"></i>
+        {{localize "showstopper.SmoothScroll.SectionUI"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.SmoothScroll.SmoothWindowDrag.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="smoothWindowDrag" {{#if smoothWindowDrag}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.SmoothWindowDrag.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.SmoothScroll.SmoothWindows.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="smoothWindows" {{#if smoothWindows}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.SmoothWindows.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.SmoothScroll.SmoothFolders.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="smoothFolders" {{#if smoothFolders}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SmoothScroll.SmoothFolders.Hint"}}</p>
+      </div>
+    </fieldset>
+  </div>
+
+  <footer class="form-footer">
+    <button type="submit" class="form-btn btn-primary">
+      <i class="fas fa-save" aria-hidden="true"></i>
+      {{localize "showstopper.SmoothScroll.Save"}}
+    </button>
+  </footer>
+</div>

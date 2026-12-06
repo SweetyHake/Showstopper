@@ -19,52 +19,168 @@
  */
 
 import { STAIN } from './stains.mjs';
-import { playBurst } from './particles.mjs';
+import { playBurst, spawnStepPuff } from './particles.mjs';
 import { mintSeed } from './rng.mjs';
 import { mixHex } from './colors.mjs';
 import { surfaceAt, currentLevelId } from './elevation.mjs';
 import { pushBloodOp } from './undo.mjs';
 import { bloodZoneModeAt } from './zones.mjs';
 import { maybeCorpseImprint } from './corpse.mjs';
+import { registerRawHandler, emitGM } from '../core/socket-manager.mjs';
 import {
   SYSTEM_HP_PATHS, hpShare, deathFailsPath, hpPaths, prop, num, getHp, getHpMax,
   bloodEnabled, bloodDisabled, hasBleedStatus, statusBleedOn, isBleeding, isDeadDoc,
-  PRONE_RE, isCrawlingOrDragged, resolveToken, woundDepth
+  PRONE_RE, isCrawlingOrDragged, resolveToken, woundDepth,
+  isBloodlessWound, hasBloodyHit, markBloodlessWound, markBloodyHit, clearBloodlessWound, resetBloodlessWounds
 } from './vitals.mjs';
-import { TAU, settingGet, elevOf, tsizeOf, worldTime, hexOf, wallProfile, wallRayHit, WALL_RADIUS_K } from './util.mjs';
+import { TAU, clamp, settingGet, elevOf, tsizeOf, worldTime, hexOf, wallProfile, wallRayHit, isSplashBlockedByWall, WALL_RADIUS_K } from './util.mjs';
 import { WallProfiles } from './walls.mjs';
 import { TileSticker } from './tile-stick.mjs';
 import { TrailEngine, resolveMoveAction } from './trail.mjs';
-import { meltSnowAt, blastSnowAt, freezeSnowAt, absorbBloodIntoSnow, trampleSnowStains } from './snow-bridge.mjs';
+import { meltSnowAt, blastSnowAt, freezeSnowAt, absorbBloodIntoSnow, stainSnowColorAt, snowLevelAt, SNOW_COLOR } from './snow-bridge.mjs';
 import { addTokenBlood, clearTokenBlood, getTokenBlood, computeHitBloodGain } from './bloodied.mjs';
 import { isWildCanvasActive, isWildCanvasWaterAt, isElevationAtWaterLevel } from '../integrations/wild-canvas.mjs';
 import { computeJumpDurationMs, computeWalkDurationMs, getTokenMovementSetting, JUMP_LAND_T } from '../animations/token-movement.mjs';
 
 const MELT_DAMAGE_RE = /fire|flame|flaming|burn|scorch|blaze|inferno|meteor|lava|magma|radiant|acid|огн|огонь|плам|пыла|палящ|жар|лава|магм|метеор|испепел|излучен|свет|кислот/i;
-const BLAST_DAMAGE_RE = /thunder|force|bludgeon|гром|звук|силов|дробящ/i;
+const BLAST_DAMAGE_RE = /thunder|force|bludgeon|wind|gust|cyclone|whirlwind|tornado|zephyr|гром|звук|силов|дробящ|ветер|ветр|порыв|вихр|смерч|ураган/i;
 const COLD_DAMAGE_RE = /cold|frost|ice|freeze|холод|мороз|лед|лёд|стуж/i;
+const LIGHTNING_DAMAGE_RE = /lightning|shock|electr|bolt|молни|электр|разряд/i;
+const CORRUPT_DAMAGE_RE = /poison|necrotic|venom|blight|decay|яд|некрот|гнил|увяд/i;
+const _isSnowReactiveType = (t: string) =>
+  MELT_DAMAGE_RE.test(t) || BLAST_DAMAGE_RE.test(t) || COLD_DAMAGE_RE.test(t) || LIGHTNING_DAMAGE_RE.test(t) || CORRUPT_DAMAGE_RE.test(t);
 
 // backward compatibility: entry.mjs and bloodied.mjs import these from here
 export { SYSTEM_HP_PATHS, hpShare };
 
 const HIT_DELAY_MS = 300;
+const COLLATERAL_DEDUPE_MS = 1200; // high-water coalescing window for attack animation + HP hit on same pair
 const DRIP_TICK_MS = 2000;         // periodic emission poll interval (GM)
 const BLEED_STAND_MS = 3000;       // "standing still" threshold for status bleeding
 const WOUND_STAND_MS = 12000;      // "standing long enough" threshold for deep wounds
 const WOUND_DRIP_EVERY_MS = 20000; // deep-wound drip cadence (legacy semantics)
 
 /**
- * Damage type profiles → blood character: fire/radiant/force CAUTERIZE
- * (far less blood as the wound is seared), necrotic yields black withering
- * blood, cold "freezes" (thickens, larger pool), poison/acid tint the blood.
+ * Default comma-separated list of damage types that do NOT cause bleeding:
+ * cauterizing, mental, freezing, electrical, toxic, radiant, force, and sonic hits
+ * produce no blood stains, token blood coat, or bleeding trails when dealt alone.
+ * Mixed hits (e.g. flaming sword: slashing + fire) still bleed because of slashing.
+ */
+export const DEFAULT_NO_BLOOD_TYPES = 'fire, cold, lightning, poison, psychic, radiant, force, thunder';
+
+const IGNORED_DAMAGE_TYPES = new Set(['healing', 'temphp', 'none', 'midi-none']);
+
+/** Cross-system aliases (PF2e, SWADE, freeform labels) → canonical D&D 5e damage type. */
+const DAMAGE_TYPE_ALIASES: Record<string, string> = {
+  mental: 'psychic',
+  electricity: 'lightning',
+  electric: 'lightning',
+  shock: 'lightning',
+  sonic: 'thunder',
+  sound: 'thunder',
+  vitality: 'radiant',
+  positive: 'radiant',
+  holy: 'radiant',
+  spirit: 'radiant',
+  frost: 'cold',
+  ice: 'cold',
+  heat: 'fire',
+  flame: 'fire',
+  burn: 'fire',
+  toxic: 'poison',
+  venom: 'poison',
+  void: 'necrotic',
+  negative: 'necrotic',
+  unholy: 'necrotic'
+};
+
+let _cachedNoBloodRaw: string | null = null;
+let _cachedNoBloodSet: Set<string> = new Set();
+
+/** Parse a comma/whitespace-separated list of bloodless damage types into a normalized Set. */
+export function parseNoBloodTypes(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  const str = typeof raw === 'string' ? raw : '';
+  for (const part of str.split(/[\s,;]+/)) {
+    const low = part.trim().toLowerCase();
+    if (!low || IGNORED_DAMAGE_TYPES.has(low)) continue;
+    out.add(low);
+    const alias = DAMAGE_TYPE_ALIASES[low];
+    if (alias) out.add(alias);
+  }
+  return out;
+}
+
+function _getNoBloodTypeSet(): Set<string> {
+  const raw = String(settingGet('bloodNoBloodTypes', DEFAULT_NO_BLOOD_TYPES) ?? '');
+  if (raw !== _cachedNoBloodRaw) {
+    _cachedNoBloodRaw = raw;
+    _cachedNoBloodSet = parseNoBloodTypes(raw);
+  }
+  return _cachedNoBloodSet;
+}
+
+/** Normalize raw damage type input (string, array, Set) into unique lowercase type identifiers. */
+function _normalizeDamageTypes(input: any): string[] {
+  if (!input) return [];
+  const rawList = typeof input === 'string'
+    ? [input]
+    : (Array.isArray(input) || input instanceof Set || typeof input[Symbol.iterator] === 'function'
+      ? [...input]
+      : []);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const low = item.trim().toLowerCase();
+    if (!low || IGNORED_DAMAGE_TYPES.has(low) || seen.has(low)) continue;
+    seen.add(low);
+    out.push(low);
+  }
+  return out;
+}
+
+/** Whether a single damage type is configured as bloodless (respecting cross-system aliases). */
+export function isNoBloodDamageType(type: unknown, noBloodSet: Set<string> = _getNoBloodTypeSet()): boolean {
+  if (!type || typeof type !== 'string' || !noBloodSet.size) return false;
+  const low = type.trim().toLowerCase();
+  if (!low) return false;
+  if (noBloodSet.has(low)) return true;
+  const canonical = DAMAGE_TYPE_ALIASES[low];
+  return Boolean(canonical && noBloodSet.has(canonical));
+}
+
+/**
+ * Whether a hit carrying `types` should suppress blood entirely:
+ *  - Unknown/empty types (e.g. manual HP edit) → false (blood spawns as usual).
+ *  - At least one bloody type present (e.g. slashing + fire) → false (blood spawns).
+ *  - Every dealt damage type is in the bloodless set (e.g. fire, or fire + radiant) → true.
+ */
+export function isBloodlessDamage(types: any, noBloodSet: Set<string> = _getNoBloodTypeSet()): boolean {
+  if (!noBloodSet.size) return false;
+  const list = _normalizeDamageTypes(types);
+  if (!list.length) return false;
+  return list.every(t => isNoBloodDamageType(t, noBloodSet));
+}
+
+function _selectSnowDamageType(types: string[]): string | null {
+  if (!types?.length) return null;
+  return types.find(t => _isSnowReactiveType(t)) ?? types[0] ?? null;
+}
+
+/**
+ * Damage type profiles → blood character: bludgeoning yields slightly restrained
+ * splatter, necrotic yields black withering blood, acid tints the blood; profiles
+ * for fire/radiant/cold/etc. remain active if the GM removes them from bloodNoBloodTypes.
  * Blood remains an informative clue about the WEAPON, not just a generic decal.
  */
 const DAMAGE_PROFILES = {
+  bludgeoning: { vol: 0.85, burst: 0.8 },
   fire: { vol: 0.3, burst: 0.4, mix: ['#2a120a', 0.35] },
   radiant: { vol: 0.25, burst: 0.35, mix: ['#3a2a10', 0.4] },
   force: { vol: 0.5, burst: 0.5 },
   psychic: { vol: 0.45, burst: 0.5 },
-  necrotic: { vol: 1, burst: 0.9, mix: ['#160b14', 0.62] },
+  necrotic: { vol: 0.9, burst: 0.85, mix: ['#160b14', 0.62] },
   cold: { vol: 1.1, burst: 0.8, mix: ['#bcd8e8', 0.2] },
   poison: { vol: 0.9, burst: 0.9, mix: ['#3f7d2c', 0.28] },
   acid: { vol: 0.9, burst: 0.9, mix: ['#6fae2c', 0.24] },
@@ -74,7 +190,22 @@ const PROFILE_DEFAULT = { vol: 1, burst: 1 };
 
 /** Blood character profile by damage type (unknown/none → neutral). */
 function _damageProfile(type) {
-  return (type && DAMAGE_PROFILES[type]) || PROFILE_DEFAULT;
+  if (!type || typeof type !== 'string') return PROFILE_DEFAULT;
+  const low = type.trim().toLowerCase();
+  const canonical = DAMAGE_TYPE_ALIASES[low] ?? low;
+  return DAMAGE_PROFILES[low] || DAMAGE_PROFILES[canonical] || PROFILE_DEFAULT;
+}
+
+/** Pick the blood profile for a hit that may carry multiple damage types (preferring bloody types over bloodless riders). */
+function _selectBloodProfile(types: any) {
+  const list = _normalizeDamageTypes(types);
+  if (!list.length) return PROFILE_DEFAULT;
+  const noBloodSet = _getNoBloodTypeSet();
+  const bloody = list.filter(t => !isNoBloodDamageType(t, noBloodSet));
+  const pool = bloody.length ? bloody : list;
+  // Prefer a bloody type with an explicit visual tint (e.g. necrotic or acid) when mixed with physical damage
+  const tinted = pool.find(t => _damageProfile(t).mix);
+  return _damageProfile(tinted ?? pool[0]);
 }
 
 /** Blood color adjusted by damage profile (necrotic darkens, cold chills...). */
@@ -253,90 +384,114 @@ function regionSnowCircles(shapes) {
         circles.push({ x: cx + t * long * dx, y: cy + t * long * dy, r });
       }
     } else {
-      circles.push({ x: cx, y: cy, r: Math.hypot(w, h) / 2 });
+      circles.push({ x: cx, y: cy, r: Math.min(w, h) * 0.58 });
     }
   }
   return circles;
 }
 
 /**
- * Extract a damage type string from a DamageDescription array in dnd5e 6.0.0:
- * supports both `d.type` (string) and `d.types` (`Set<string>` or `string[]`),
- * prioritizing damage types that interact with snow (fire/radiant/acid/thunder/cold).
+ * Extract all unique damage type identifiers from a DamageDescription array in dnd5e 6.0.0:
+ * supports both `d.type` (string) and `d.types` (`Set<string>` or `string[]`).
+ * Positive-value entries take priority (so immune 0-damage parts do not pollute the hit).
  */
-function _extractDamageTypeFromList(damages) {
-  if (!Array.isArray(damages) || !damages.length) return null;
-  const candidates = [];
-  const collectFrom = (onlyPositive) => {
+function _extractDamageTypesFromList(damages): string[] {
+  if (!Array.isArray(damages) || !damages.length) return [];
+  const candidates: string[] = [];
+  const collectFrom = (onlyPositive: boolean) => {
     for (const d of damages) {
       if (!d || typeof d !== 'object') continue;
       if (onlyPositive && !(Number(d.value ?? d.amount ?? 1) > 0)) continue;
-      if (typeof d.type === 'string' && d.type && d.type !== 'healing') candidates.push(d.type);
+      if (typeof d.type === 'string' && d.type) candidates.push(d.type);
       if (d.types && (d.types instanceof Set || Array.isArray(d.types) || typeof d.types[Symbol.iterator] === 'function')) {
         for (const t of d.types) {
-          if (typeof t === 'string' && t && t !== 'healing') candidates.push(t);
+          if (typeof t === 'string' && t) candidates.push(t);
         }
       }
     }
   };
   collectFrom(true);
   if (!candidates.length) collectFrom(false);
-  if (!candidates.length) return null;
-  const snowMatch = candidates.find(t => MELT_DAMAGE_RE.test(t) || BLAST_DAMAGE_RE.test(t) || COLD_DAMAGE_RE.test(t));
-  return snowMatch ?? candidates[0];
+  return _normalizeDamageTypes(candidates);
+}
+
+/**
+ * Extract a single representative damage type from a DamageDescription array,
+ * prioritizing damage types that interact with snow (fire/radiant/acid/thunder/cold).
+ */
+function _extractDamageTypeFromList(damages) {
+  return _selectSnowDamageType(_extractDamageTypesFromList(damages));
+}
+
+/**
+ * Extract real damage type identifiers (without flavor text) from a `DamageRoll[]` array.
+ */
+function _extractDamageTypesFromRolls(rolls): string[] {
+  if (!Array.isArray(rolls) || !rolls.length) return [];
+  const candidates: string[] = [];
+  for (const r of rolls) {
+    if (!r || typeof r !== 'object') continue;
+    const opts = r.options ?? {};
+    if (typeof opts.type === 'string' && opts.type) candidates.push(opts.type);
+    if (opts.types && (opts.types instanceof Set || Array.isArray(opts.types) || typeof opts.types[Symbol.iterator] === 'function')) {
+      for (const t of opts.types) {
+        if (typeof t === 'string' && t) candidates.push(t);
+      }
+    }
+    if (typeof r.type === 'string' && r.type) candidates.push(r.type);
+  }
+  return _normalizeDamageTypes(candidates);
 }
 
 /**
  * Extract a damage type string from a `DamageRoll[]` array in dnd5e 6.0.0:
- * checks `roll.options.type`, `roll.options.types` (`Set` / array), `roll.type`, and `flavor`.
+ * checks real types first, then falls back to `flavor` for snow keyword matching.
  */
 function _extractDamageTypeFromRolls(rolls) {
   if (!Array.isArray(rolls) || !rolls.length) return null;
-  const candidates = [];
+  const realTypes = _extractDamageTypesFromRolls(rolls);
+  const snowReal = realTypes.find(t => _isSnowReactiveType(t));
+  if (snowReal) return snowReal;
+  const flavors: string[] = [];
   for (const r of rolls) {
     if (!r || typeof r !== 'object') continue;
     const opts = r.options ?? {};
-    if (typeof opts.type === 'string' && opts.type && opts.type !== 'healing') candidates.push(opts.type);
-    if (opts.types && (opts.types instanceof Set || Array.isArray(opts.types) || typeof opts.types[Symbol.iterator] === 'function')) {
-      for (const t of opts.types) {
-        if (typeof t === 'string' && t && t !== 'healing') candidates.push(t);
-      }
-    }
-    if (typeof r.type === 'string' && r.type && r.type !== 'healing') candidates.push(r.type);
-    if (typeof opts.flavor === 'string' && opts.flavor) candidates.push(opts.flavor);
-    if (typeof r.flavor === 'string' && r.flavor) candidates.push(r.flavor);
+    if (typeof opts.flavor === 'string' && opts.flavor) flavors.push(opts.flavor);
+    if (typeof r.flavor === 'string' && r.flavor) flavors.push(r.flavor);
   }
-  if (!candidates.length) return null;
-  const snowMatch = candidates.find(t => MELT_DAMAGE_RE.test(t) || BLAST_DAMAGE_RE.test(t) || COLD_DAMAGE_RE.test(t));
-  return snowMatch ?? candidates[0];
+  const snowFlavor = flavors.find(t => _isSnowReactiveType(t));
+  return snowFlavor ?? realTypes[0] ?? flavors[0] ?? null;
 }
 
 /**
- * Reliably resolve spell/ability damage type for Foundry VTT v14 + dnd5e 6.0.0:
- * checks explicit module flags, dnd5e 6.0.0 flags (`activity`, `item`, `origin`),
- * midi-qol flags, `activity.damage.parts` (`Set` / `types` array),
- * `item.system.activities` (Collection or plain object), `item.system.damage.base.types`,
- * as well as the names of the activity, item, and region/template itself.
+ * Internal collector for spell/ability damage types: separates structured damage type
+ * identifiers (`types`) from free-form item/activity names (`names`, used only as a
+ * snow-keyword fallback so names like "Fireball" never masquerade as bloody damage types).
  */
-function _resolveSpellDamageType(docOrItem, activityOverride = null) {
-  if (!docOrItem) return null;
+function _collectSpellDamageCandidates(docOrItem, activityOverride = null): { types: string[]; names: string[] } {
+  if (!docOrItem) return { types: [], names: [] };
   const flags = docOrItem.flags ?? {};
-  if (flags?.showstopper?.damageType) return String(flags.showstopper.damageType);
-  if (flags?.dnd5e?.damageType) return String(flags.dnd5e.damageType);
-
-  const candidates = [];
+  const types: string[] = [];
+  const names: string[] = [];
   const pushTypes = (val) => {
     if (!val) return;
     if (typeof val === 'string') {
-      if (val && val !== 'healing') candidates.push(val);
+      if (val) types.push(val);
       return;
     }
     if (val instanceof Set || Array.isArray(val) || typeof val[Symbol.iterator] === 'function') {
       for (const v of val) {
-        if (typeof v === 'string' && v && v !== 'healing') candidates.push(v);
+        if (typeof v === 'string' && v) types.push(v);
       }
     }
   };
+  const pushName = (val) => {
+    if (typeof val === 'string' && val) names.push(val);
+  };
+
+  if (flags?.showstopper?.damageType) pushTypes(String(flags.showstopper.damageType));
+  if (flags?.dnd5e?.damageType) pushTypes(String(flags.dnd5e.damageType));
+
   const inspectActivity = (act) => {
     if (!act || typeof act !== 'object') return;
     if (act.damageType) pushTypes(act.damageType);
@@ -355,7 +510,7 @@ function _resolveSpellDamageType(docOrItem, activityOverride = null) {
     if (act.cachedSpell && typeof act.cachedSpell === 'object') {
       inspectItem(act.cachedSpell);
     }
-    if (act.name) pushTypes(act.name);
+    if (act.name) pushName(act.name);
   };
   const inspectItem = (it) => {
     if (!it || typeof it !== 'object') return;
@@ -377,7 +532,7 @@ function _resolveSpellDamageType(docOrItem, activityOverride = null) {
         : (Array.isArray(acts) ? acts : Object.values(acts));
       for (const a of actList) inspectActivity(a);
     }
-    if (it.name) pushTypes(it.name);
+    if (it.name) pushName(it.name);
   };
 
   // Safe synchronous UUID resolution (in Foundry v14, fromUuidSync with strict=true throws
@@ -417,18 +572,37 @@ function _resolveSpellDamageType(docOrItem, activityOverride = null) {
     ?? safeResolve(flags?.dnd5e?.origin);
   if (item) inspectItem(item);
 
-  if (docOrItem.name) pushTypes(docOrItem.name);
-  if (!candidates.length) return null;
+  if (docOrItem.name) pushName(docOrItem.name);
+  return { types: _normalizeDamageTypes(types), names };
+}
 
-  // Prioritize damage types or names that trigger snow melting, blasting, or freezing
-  const match = candidates.find(c => MELT_DAMAGE_RE.test(c) || BLAST_DAMAGE_RE.test(c) || COLD_DAMAGE_RE.test(c));
-  return match ?? candidates[0];
+/** Structured damage type identifiers for a spell/item/activity (excludes free-form names). */
+function _resolveSpellDamageTypes(docOrItem, activityOverride = null): string[] {
+  return _collectSpellDamageCandidates(docOrItem, activityOverride).types;
+}
+
+/**
+ * Reliably resolve a single spell/ability damage type for snow interaction
+ * (checks structured types first, then falls back to item/activity/region names).
+ */
+function _resolveSpellDamageType(docOrItem, activityOverride = null) {
+  if (!docOrItem) return null;
+  const flags = docOrItem.flags ?? {};
+  if (flags?.showstopper?.damageType) return String(flags.showstopper.damageType);
+  if (flags?.dnd5e?.damageType) return String(flags.dnd5e.damageType);
+
+  const { types, names } = _collectSpellDamageCandidates(docOrItem, activityOverride);
+  const snowType = types.find(c => _isSnowReactiveType(c));
+  if (snowType) return snowType;
+  const snowName = names.find(c => _isSnowReactiveType(c));
+  if (snowName) return snowName;
+  return types[0] ?? names[0] ?? null;
 }
 
 /* --------------------------------- context --------------------------------- */
 
 export class BloodEventHooks {
-  declare getStore; declare getRenderer; declare _oldHp; declare _oldDeathFails; declare _lastHitDir; declare _lastDamageType; declare _lastSnowDmgAt; declare _processedRegionIds; declare _pendingAoETemplates; declare _aoeSeq; declare _seenDamageRollArrays; declare _hitTimers; declare _lastPos; declare _lastDrip; declare _stationaryTimer; declare _trail; declare _walls; declare _tiles;
+  declare getStore; declare getRenderer; declare _oldHp; declare _oldDeathFails; declare _lastHitDir; declare _lastDamageType; declare _lastSnowDmgAt; declare _lastSnowPuffMap; declare _lastTileSnowAt; declare _processedRegionIds; declare _pendingAoETemplates; declare _aoeSeq; declare _seenDamageRollArrays; declare _hitTimers; declare _lastPos; declare _lastDrip; declare _recentCollateral; declare _stationaryTimer; declare _trail; declare _walls; declare _tiles;
   /** @param {() => import('./stains.mjs').BloodStore} getStore
    *  @param {() => import('./renderer.mjs').BloodRenderer} [getRenderer] */
   constructor(getStore, getRenderer = null) {
@@ -439,6 +613,8 @@ export class BloodEventHooks {
     this._lastHitDir = new Map();     // tokenId → {x, y, at}
     this._lastDamageType = new Map(); // tokenId → damage type (midi workflow) for blood profile
     this._lastSnowDmgAt = new Map();  // tokenId → last snow damage reaction timestamp (dedup)
+    this._lastSnowPuffMap = new Map(); // tokenId → last cosmetic attack/turn snow puff timestamp
+    this._lastTileSnowAt = 0;         // throttle for heavy ground tile snow plowing
     this._processedRegionIds = new Set(); // IDs of already queued AoE regions (guards against createRegion + postCreateMeasuredTemplate duplicates)
     this._pendingAoETemplates = new Map(); // key → pending AoE template awaiting damage roll
     this._aoeSeq = 0;
@@ -446,6 +622,7 @@ export class BloodEventHooks {
     this._hitTimers = new Set();      // delayed _spawnHit timers: cancelled in dispose
     this._lastPos = new Map();        // tokenId → {x, y, at} — stationarity tracking for drips
     this._lastDrip = new Map();       // tokenId → last drip timestamp (status bleed cadence)
+    this._recentCollateral = new Map(); // `${srcId}|${targetId}` → {at, gain} high-water mark
     this._stationaryTimer = null;     // periodic emission interval (GM)
     // subsystems: each owns its own state, hooks, and dispose
     this._trail = new TrailEngine(getStore);
@@ -468,9 +645,16 @@ export class BloodEventHooks {
     Hooks.on('dnd5e.postUseActivity', (activity, usageConfig, results) => this._onPostUseActivity(activity, usageConfig, results));
     Hooks.on('dnd5e.rollDamageV2', (rolls, data) => this._onRollDamage(rolls, data));
     Hooks.on('dnd5e.rollDamage', (rolls, data) => this._onRollDamage(rolls, data));
+    Hooks.on('dnd5e.rollAttackV2', (rolls, data) => this._onSnowAttackSwing(data?.subject?.actor ?? data?.actor ?? null));
+    Hooks.on('dnd5e.rollAttack', (rolls, data) => this._onSnowAttackSwing(data?.subject?.actor ?? data?.actor ?? null));
+    Hooks.on('midi-qol.AttackRollComplete', (wf) => this._onSnowAttackSwing(wf?.actor ?? wf?.token ?? null, wf?.targets ? [...wf.targets] : null));
+    Hooks.on('preUpdateTile', (doc, changes) => this._onPreUpdateTileSnow(doc, changes));
     Hooks.on('createChatMessage', (message) => this._onCreateChatMessage(message));
     Hooks.on('updateChatMessage', (message, changes) => this._onUpdateChatMessage(message, changes));
     this._registerMidiDirection();
+    registerRawHandler('blood-dmg-type', (data) => {
+      if (game.user?.isGM && data?.tokenId) this._recordDamageTypes(data.tokenId, data.types);
+    });
     this._trail.register();
     this._walls.register();
     this._tiles.register();
@@ -491,13 +675,16 @@ export class BloodEventHooks {
     // scene switch without re-arming — silently breaking drips until F5.
     this._lastPos.clear();
     this._lastDrip.clear();
+    this._recentCollateral.clear();
     this._oldHp.clear();
     this._oldDeathFails.clear();
     this._lastHitDir.clear();
     this._lastDamageType.clear();
     this._lastSnowDmgAt.clear();
+    this._lastSnowPuffMap.clear();
     this._processedRegionIds.clear();
     this._pendingAoETemplates.clear();
+    resetBloodlessWounds();
     this._trail.dispose();
     this._walls.dispose();
     this._tiles.dispose();
@@ -510,6 +697,10 @@ export class BloodEventHooks {
     this._lastSnowDmgAt.delete(doc.id);
     this._lastPos.delete(doc.id);
     this._lastDrip.delete(doc.id);
+    for (const key of this._recentCollateral.keys()) {
+      if (key.startsWith(`${doc.id}|`) || key.endsWith(`|${doc.id}`)) this._recentCollateral.delete(key);
+    }
+    clearBloodlessWound(doc, { clearBloody: true });
     this._trail.forget(doc.id);
     if (doc.actor) {
       this._oldHp.delete(doc.actor.uuid); // keyed by actor uuid
@@ -530,9 +721,9 @@ export class BloodEventHooks {
     if (!token?.center) return;
     if (bloodDisabled(token)) return; // ghosts/constructs: per-token config flag
     const clampedImpact = Math.min(1, Math.max(0.05, impact));
-    this._spawnHit(token, clampedImpact, dead, dir);
+    this._spawnHit(token, clampedImpact, dead, dir, null);
     if (settingGet('bloodBloodied', true)) {
-      addTokenBlood(token, Math.max(0.18, clampedImpact * 0.45), { minFloor: dead ? 0.85 : 0 });
+      addTokenBlood(token, Math.max(0.18, clampedImpact * 0.45), { minFloor: dead ? 0.85 : 0, color: hexOf(token) });
     }
   }
 
@@ -590,12 +781,39 @@ export class BloodEventHooks {
     const prevWounded = wounds ? prevPct >= threshold : prevPct <= threshold;
 
     const dir = delta > 0 ? (this._popHitDirection(token.id) ?? this._combatantDirection(token)) : null;
-    const dmgType = delta > 0 ? this._popDamageType(token.id) : null;
-    if (delta > 0 && dmgType) {
-      this._interactSnowOnDamage(token, dmgType, Math.min(1, Math.abs(delta) / max), dir);
+    const dmgTypes = delta > 0 ? this._popDamageTypes(token.id) : [];
+    const snowDmgType = _selectSnowDamageType(dmgTypes);
+    if (delta > 0 && snowDmgType) {
+      this._interactSnowOnDamage(token, snowDmgType, Math.min(1, Math.abs(delta) / max), dir);
+    }
+    // Slain creature collapsing into snow presses a body imprint and kicks up snow spray
+    if (delta > 0 && dead && !bloodDisabled(token)) {
+      const store = this.getStore();
+      if (store && store.snowCount() > 0) {
+        const doc = token.document;
+        blastSnowAt(store, token.center.x, token.center.y, tsizeOf(doc) * 0.85, 0.72, null, elevOf(doc), {
+          proneImprint: true,
+          level: doc?.level ?? currentLevelId()
+        });
+      }
     }
 
     if (bloodDisabled(token)) return; // ghosts/constructs never bleed at all
+
+    const bloodless = delta > 0 && isBloodlessDamage(dmgTypes);
+    const fullHealth = wounds ? hp <= 0 : hp >= max;
+    if (!wounded) {
+      clearBloodlessWound(token, { clearBloody: fullHealth });
+    }
+    if (delta > 0) {
+      if (!bloodless) {
+        markBloodyHit(token);
+      } else if (!prevWounded && wounded && !hasBloodyHit(token)) {
+        // Crossed the bleeding threshold purely via bloodless damage (fire/psychic/cold/etc.):
+        // suppress trails, stationary drips, and death-save pool growth until a bloody hit lands.
+        markBloodlessWound(token);
+      }
+    }
 
     // death saving throw failures (path from system table: dnd5e
     // attributes.death.failure, pf2e dying): a dying creature bleeds out —
@@ -605,20 +823,20 @@ export class BloodEventHooks {
     const failPath = deathFailsPath();
     // in `updates` the path is prefixed with `system.` (update diff object); in `actor.system` it is not
     const fails = failPath ? num(prop(updates, `system.${failPath}`)) : undefined;
-    if (Number.isFinite(fails) && fails > oldFails && fails > 0 && dead && settingGet('bloodDeathPool', true)) {
+    if (Number.isFinite(fails) && fails > oldFails && fails > 0 && dead && !isBloodlessWound(token) && settingGet('bloodDeathPool', true)) {
       this._deathPoolGrowth(token, fails);
     }
 
-    // Persistent token blood coat: accumulates on ANY damage taken (independent of the
+    // Persistent token blood coat: accumulates on bloody damage taken (independent of the
     // bleeding HP threshold) and stays on the token across healing until washed off.
-    if (delta > 0 && settingGet('bloodBloodied', true)) {
+    if (delta > 0 && !bloodless && settingGet('bloodBloodied', true)) {
       const hitImpact = Math.min(1, Math.abs(delta) / max);
-      const hitProfile = settingGet('bloodDamageProfiles', true) ? _damageProfile(dmgType) : PROFILE_DEFAULT;
+      const hitProfile = settingGet('bloodDamageProfiles', true) ? _selectBloodProfile(dmgTypes) : PROFILE_DEFAULT;
       const gain = computeHitBloodGain(hitImpact, dead, hitProfile.vol);
-      addTokenBlood(token, gain, { minFloor: dead ? 0.85 : 0 });
+      if (gain > 0) addTokenBlood(token, gain, { minFloor: dead ? 0.85 : 0, color: _bloodHex(token, hitProfile) });
     }
 
-    if (delta <= 0 || !wounded) return;
+    if (delta <= 0 || !wounded || bloodless) return;
 
     let impact = Math.min(1, Math.abs(delta) / max);
     // CROSSING the bleeding threshold on this hit (was unbloodied → now bleeding)
@@ -631,7 +849,7 @@ export class BloodEventHooks {
       // coordinates belong to the old scene's token; stains must not migrate across scenes
       const sid = token?.document?.scene?.id;
       if (!sid || sid !== canvas.scene?.id) return;
-      this._spawnHit(token, impact, dead, dir, dmgType ?? null);
+      this._spawnHit(token, impact, dead, dir, dmgTypes);
     }, HIT_DELAY_MS);
     this._hitTimers.add(tm);
   }
@@ -661,12 +879,85 @@ export class BloodEventHooks {
     const t = String(dmgType);
     if (MELT_DAMAGE_RE.test(t)) {
       meltSnowAt(store, cx, cy, tsize * (0.85 + impact * 0.65), 0.65 + impact * 0.5, { surface: elev, level: tLevel });
+    } else if (LIGHTNING_DAMAGE_RE.test(t)) {
+      // Lightning flash-melts a narrow core with steam and scorches the surrounding rim in one batched update
+      const batch = { remove: new Set<any>(), replace: new Map<any, any>(), add: [] as any[] };
+      meltSnowAt(store, cx, cy, tsize * (0.55 + impact * 0.45), 0.75 + impact * 0.35, { surface: elev, level: tLevel, spawnSteam: true, batch });
+      stainSnowColorAt(store, cx, cy, tsize * (0.95 + impact * 0.55), '#3c424ee0', 0.42, { surface: elev, level: tLevel, batch });
+      this._flushSnowBatch(store, batch);
     } else if (BLAST_DAMAGE_RE.test(t)) {
       const blastDir = dir ? Math.atan2(cy - dir.y, cx - dir.x) : null;
       blastSnowAt(store, cx, cy, tsize * (0.8 + impact * 0.6), 0.55 + impact * 0.5, blastDir, elev, { level: tLevel });
     } else if (COLD_DAMAGE_RE.test(t)) {
       freezeSnowAt(store, cx, cy, tsize * (0.7 + impact * 0.45), elev, tLevel);
+    } else if (CORRUPT_DAMAGE_RE.test(t)) {
+      const isNecro = /necrotic|blight|decay|некрот|гнил|увяд/i.test(t);
+      const tint = isNecro ? '#342c3ae0' : '#5c8c3ce0';
+      stainSnowColorAt(store, cx, cy, tsize * (0.8 + impact * 0.5), tint, 0.52 + impact * 0.25, { surface: elev, level: tLevel, slump: 1 });
     }
+  }
+
+  /** Lightweight cosmetic snow puff on weapon swings / attacks in snow (0 DB writes, 0 FPS impact). */
+  _onSnowAttackSwing(actorOrToken: any, targets: any[] | null = null) {
+    if (!bloodEnabled() || !settingGet('bloodStepPuffs', true)) return;
+    const store = this.getStore();
+    if (!store || store.snowCount() === 0) return;
+    const puffOne = (tok: any) => {
+      if (!tok?.center || tok.document?.hidden) return;
+      const id = tok.id ?? tok.document?.id;
+      const now = Date.now();
+      if (id && now - (this._lastSnowPuffMap.get(id) ?? 0) < 320) return;
+      const doc = tok.document;
+      const elev = elevOf(doc);
+      const tokLvl = doc?.level ?? currentLevelId();
+      const lv = snowLevelAt(store, tok.center.x, tok.center.y, elev, null, tokLvl);
+      if (lv < 2) return;
+      if (id) this._lastSnowPuffMap.set(id, now);
+      try {
+        spawnStepPuff({
+          x: tok.center.x,
+          y: tok.center.y,
+          color: SNOW_COLOR,
+          material: 2,
+          seed: mintSeed(),
+          size: tsizeOf(doc) * (0.65 + Math.min(0.6, lv * 0.05)),
+          dir: Math.random() * TAU,
+          elevation: elev,
+          level: tokLvl
+        });
+      } catch { /* cosmetic only */ }
+    };
+    const srcTok = actorOrToken?.center ? actorOrToken : (actorOrToken ? resolveToken(actorOrToken) : null);
+    if (srcTok) puffOne(srcTok);
+    if (Array.isArray(targets)) {
+      for (let i = 0; i < Math.min(4, targets.length); i++) puffOne(targets[i]?.object ?? targets[i]);
+    }
+  }
+
+  /** Moving a ground-level prop tile (cart, boulder, crate) across snow plows a trail beneath it. */
+  _onPreUpdateTileSnow(doc: any, changes: any) {
+    if (!game.user?.isGM || !bloodEnabled() || !doc || !changes) return;
+    if (changes.x === undefined && changes.y === undefined) return;
+    const now = Date.now();
+    if (now - this._lastTileSnowAt < 280) return;
+    const store = this.getStore();
+    if (!store || store.snowCount() === 0) return;
+    // Ignore overhead roofs / occlusion tiles
+    if (doc.roof || doc.occlusion?.mode > 0) return;
+    const w = Number(doc.width) || 0;
+    const h = Number(doc.height) || 0;
+    if (w <= 0 || h <= 0 || Math.max(w, h) > 600) return;
+    const nx = (changes.x ?? doc.x) + w * 0.5;
+    const ny = (changes.y ?? doc.y) + h * 0.5;
+    const ox = (Number(doc.x) || 0) + w * 0.5;
+    const oy = (Number(doc.y) || 0) + h * 0.5;
+    if (Math.hypot(nx - ox, ny - oy) < 20) return;
+    this._lastTileSnowAt = now;
+    const dir = Math.atan2(ny - oy, nx - ox);
+    blastSnowAt(store, nx, ny, Math.min(220, Math.max(w, h) * 0.52), 0.7, dir, Number(doc.elevation) || 0, {
+      proneImprint: true,
+      level: _docLevelId(doc)
+    });
   }
 
   /** Falling prone into snow: body imprint + flying snow clumps. */
@@ -687,22 +978,60 @@ export class BloodEventHooks {
     blastSnowAt(store, token.center.x, token.center.y, tsizeOf(doc) * 0.85, 0.8, null, elevOf(doc), { proneImprint: true, level: doc?.level ?? currentLevelId() });
   }
 
-  /** Apply an AoE spell effect (fire/thunder/cold) to a set of impact circles on the scene. */
+  _flushSnowBatch(store, batch) {
+    if (!batch || (!batch.remove.size && !batch.replace.size && !batch.add.length)) return;
+    const replaceList = batch.replace.size ? [...batch.replace.values()] : null;
+    const removeList = batch.remove.size ? [...batch.remove] : null;
+    const addList = batch.add.length ? batch.add : null;
+    if (typeof store.applyBatch === 'function') {
+      store.applyBatch({ replace: replaceList, remove: removeList, add: addList });
+    } else {
+      const allRem = [...(replaceList ? replaceList.map(s => s.i) : []), ...(removeList ?? [])];
+      if (allRem.length) store.remove(allRem);
+      const allAdd = [...(replaceList ?? []), ...(addList ?? [])];
+      if (allAdd.length) store.add(allAdd);
+    }
+  }
+
+  /** Apply an AoE spell effect (fire/thunder/cold/lightning/poison/necrotic) to impact circles in a single batched store update. */
   _applyAoESnowEffect(store, circles, dmgType, elev = null, levelId = null) {
     if (!store || !circles?.length || !dmgType) return 0;
     const targetLvl = levelId ?? currentLevelId();
+    const isLightning = LIGHTNING_DAMAGE_RE.test(dmgType);
+    const useBatch = circles.length > 1 || isLightning;
+    const batch = useBatch ? { remove: new Set<any>(), replace: new Map<any, any>(), add: [] as any[] } : null;
     let affected = 0;
-    for (let i = 0; i < circles.length; i++) {
-      const c = circles[i];
-      if (MELT_DAMAGE_RE.test(dmgType)) {
-        // spawn steam only over the first circle so a wall-of-fire chain does not spawn 20 clouds
-        affected += meltSnowAt(store, c.x, c.y, c.r, 0.9, { ...(elev !== null ? { surface: elev } : {}), level: targetLvl, spawnSteam: i === 0 });
-      } else if (BLAST_DAMAGE_RE.test(dmgType)) {
-        affected += blastSnowAt(store, c.x, c.y, c.r, 0.85, null, elev ?? 0, { level: targetLvl });
-      } else if (COLD_DAMAGE_RE.test(dmgType)) {
-        if (freezeSnowAt(store, c.x, c.y, c.r * 0.8, elev ?? 0, targetLvl)) affected++;
+    if (isLightning) {
+      const optsBase = { ...(elev !== null ? { surface: elev } : {}), level: targetLvl, batch };
+      for (let i = 0; i < circles.length; i++) {
+        const c = circles[i];
+        affected += meltSnowAt(store, c.x, c.y, c.r * 0.65, 0.85, { ...optsBase, spawnSteam: i === 0 });
+      }
+      for (let i = 0; i < circles.length; i++) {
+        const c = circles[i];
+        affected += stainSnowColorAt(store, c.x, c.y, c.r, '#3c424ee0', 0.42, optsBase);
+      }
+    } else {
+      for (let i = 0; i < circles.length; i++) {
+        const c = circles[i];
+        if (MELT_DAMAGE_RE.test(dmgType)) {
+          affected += meltSnowAt(store, c.x, c.y, c.r, 0.9, { ...(elev !== null ? { surface: elev } : {}), level: targetLvl, spawnSteam: i === 0, batch });
+        } else if (BLAST_DAMAGE_RE.test(dmgType)) {
+          affected += blastSnowAt(store, c.x, c.y, c.r, 0.85, null, elev, { level: targetLvl, spawnBurst: i === 0, batch });
+        } else if (COLD_DAMAGE_RE.test(dmgType)) {
+          if (freezeSnowAt(store, c.x, c.y, c.r * 0.8, elev, targetLvl, { batch })) affected++;
+        } else if (CORRUPT_DAMAGE_RE.test(dmgType)) {
+          const isNecro = /necrotic|blight|decay|некрот|гнил|увяд/i.test(dmgType);
+          affected += stainSnowColorAt(store, c.x, c.y, c.r, isNecro ? '#342c3ae0' : '#5c8c3ce0', 0.58, {
+            ...(elev !== null ? { surface: elev } : {}),
+            level: targetLvl,
+            slump: 1,
+            batch
+          });
+        }
       }
     }
+    this._flushSnowBatch(store, batch);
     return affected;
   }
 
@@ -795,9 +1124,7 @@ export class BloodEventHooks {
     const isShowstopperZone = behaviors.some(b => !b?.disabled && String(b?.type ?? '').startsWith('showstopper.'));
     if (isShowstopperZone && !flags?.showstopper?.damageType) return;
 
-    const nameHasAoEDamage = Boolean(
-      region.name && (MELT_DAMAGE_RE.test(region.name) || BLAST_DAMAGE_RE.test(region.name) || COLD_DAMAGE_RE.test(region.name))
-    );
+    const nameHasAoEDamage = Boolean(region.name && _isSnowReactiveType(region.name));
     // In dnd5e 6.0.0, AoE regions carry `flags.dnd5e` (`activity`, `item`, `origin`, `spellLevel`),
     // and may also carry `flags.core.MeasuredTemplate`, `flags['midi-qol']`, or `flags.showstopper.damageType`
     const isSpell = Boolean(
@@ -916,7 +1243,7 @@ export class BloodEventHooks {
    */
   _onPostUseActivity(activity, usageConfig: any = {}, results: any = {}) {
     if (!game.user.isGM || !bloodEnabled() || !activity) return;
-    const dmgType = _resolveSpellDamageType(activity?.item ?? activity, activity);
+    const dmgTypes = _resolveSpellDamageTypes(activity?.item ?? activity, activity);
 
     const templates = Array.isArray(results?.templates) ? results.templates : [];
     for (const tmpl of templates) {
@@ -926,11 +1253,11 @@ export class BloodEventHooks {
       else if (doc.distance || doc.t) this._onCreateMeasuredTemplate(doc);
     }
 
-    if (!dmgType) return;
+    if (!dmgTypes.length) return;
     const targets = game?.user?.targets ? [...game.user.targets] : [];
     for (const tok of targets) {
       if (!tok?.center) continue;
-      if (tok.id) this._lastDamageType.set(tok.id, { type: String(dmgType), at: Date.now() });
+      if (tok.id) this._recordDamageTypes(tok.id, dmgTypes);
     }
   }
 
@@ -945,11 +1272,11 @@ export class BloodEventHooks {
     }
     const rollList = Array.isArray(rolls) ? rolls : (rolls ? [rolls] : []);
     if (!rollList.length) return;
-    const subject = data?.subject ?? null;
+    const subject = data?.subject ?? data?.activity ?? null;
     this._onDamageRolled({
       rolls: rollList,
       activity: subject,
-      item: subject?.item ?? null
+      item: subject?.item ?? data?.item ?? null
     });
   }
 
@@ -1021,11 +1348,13 @@ export class BloodEventHooks {
       ...(Array.isArray(midiFlags?.otherDamageDetail) ? midiFlags.otherDamageDetail : []),
       ...(Array.isArray(midiFlags?.bonusDamageDetail) ? midiFlags.bonusDamageDetail : [])
     ];
+    const originUuid = typeof flags?.dnd5e?.origin === 'string' ? flags.dnd5e.origin : null;
     this._onDamageRolled({
       rolls: Array.isArray(message.rolls) ? message.rolls : [],
       damages,
       activityUuid,
       itemUuid,
+      originUuid,
       templateUuids,
       spellName: sys.item?.name ?? message.flavor ?? null
     });
@@ -1068,11 +1397,13 @@ export class BloodEventHooks {
       ...(Array.isArray(midiFlags?.otherDamageDetail) ? midiFlags.otherDamageDetail : []),
       ...(Array.isArray(midiFlags?.bonusDamageDetail) ? midiFlags.bonusDamageDetail : [])
     ];
+    const originUuid = typeof flags?.dnd5e?.origin === 'string' ? flags.dnd5e.origin : null;
     this._onDamageRolled({
       rolls: Array.isArray(changes.rolls) ? changes.rolls : (Array.isArray(message.rolls) ? message.rolls : []),
       damages,
       activityUuid,
       itemUuid,
+      originUuid,
       templateUuids,
       spellName: sys.item?.name ?? message.flavor ?? null
     });
@@ -1110,6 +1441,13 @@ export class BloodEventHooks {
     const origUuid = originUuid ?? actUuid ?? itmUuid ?? null;
     const nameNorm = String(spellName || item?.name || activity?.item?.name || activity?.name || '').trim().toLowerCase();
     const tmplSet = new Set(Array.isArray(templateUuids) ? templateUuids.filter(Boolean) : []);
+
+    const rollRealTypes = _extractDamageTypesFromRolls(rolls);
+    const listRealTypes = _extractDamageTypesFromList(damages);
+    const itemRealTypes = _resolveSpellDamageTypes(item ?? activity, activity);
+    const rollDmgTypes = rollRealTypes.length
+      ? rollRealTypes
+      : (listRealTypes.length ? listRealTypes : itemRealTypes);
 
     const rollDmgType = _extractDamageTypeFromRolls(rolls)
       ?? _extractDamageTypeFromList(damages)
@@ -1158,9 +1496,23 @@ export class BloodEventHooks {
 
     let affected = 0;
     let handledAoE = false;
+    const markAoETokens = (circles: any[], types: string[], levelId: any = null) => {
+      if (!circles?.length || !types.length) return;
+      for (const tok of canvas.tokens?.placeables ?? []) {
+        if (!tok?.id || !tok?.center) continue;
+        const tokLvl = tok.document?.level ?? currentLevelId();
+        if (levelId && tokLvl && levelId !== tokLvl) continue;
+        const pad = tsizeOf(tok.document) * 0.35;
+        if (circles.some(c => Math.hypot(tok.center.x - c.x, tok.center.y - c.y) <= (Number(c.r) || 0) + pad)) {
+          this._recordDamageTypes(tok.id, types);
+        }
+      }
+    };
     for (const e of matched) {
       this._pendingAoETemplates.delete(e.key);
       const finalDmg = rollDmgType ?? e.dmgType;
+      const finalTypes = rollDmgTypes.length ? rollDmgTypes : _normalizeDamageTypes(e.dmgType);
+      if (finalTypes.length) markAoETokens(e.circles, finalTypes, e.levelId ?? null);
       if (finalDmg) {
         handledAoE = true;
         affected += this._applyAoESnowEffect(store, e.circles, finalDmg, e.elev, e.levelId ?? null);
@@ -1186,6 +1538,10 @@ export class BloodEventHooks {
         if (!hit) continue;
         const circles = regionSnowCircles(reg.shapes);
         const finalDmg = rollDmgType ?? _resolveSpellDamageType(reg, activity);
+        const finalTypes = rollDmgTypes.length ? rollDmgTypes : _resolveSpellDamageTypes(reg, activity);
+        if (circles.length && finalTypes.length) {
+          markAoETokens(circles, finalTypes, _docLevelId(reg));
+        }
         if (circles.length && finalDmg) {
           handledAoE = true;
           const regLvl = _docLevelId(reg);
@@ -1206,16 +1562,18 @@ export class BloodEventHooks {
       }
     }
 
-    // If the spell has no AoE template (single-target), interact with snow beneath the targets after the damage roll
-    if (!handledAoE && rollDmgType && (MELT_DAMAGE_RE.test(rollDmgType) || BLAST_DAMAGE_RE.test(rollDmgType) || COLD_DAMAGE_RE.test(rollDmgType))) {
+    // If the spell has no AoE template (single-target), record damage types on targets
+    // (for ALL types including psychic/force) and interact with snow when snow-reactive
+    if (!handledAoE && (rollDmgTypes.length || (rollDmgType && _isSnowReactiveType(rollDmgType)))) {
       const targetList = Array.isArray(targets) && targets.length
         ? targets
         : (game?.user?.targets ? [...game.user.targets] : []);
+      const snowReactive = Boolean(rollDmgType && _isSnowReactiveType(rollDmgType));
       for (const rawTok of targetList) {
         const tok = rawTok?.object ?? rawTok;
         if (!tok?.center) continue;
-        if (tok.id) this._lastDamageType.set(tok.id, { type: String(rollDmgType), at: Date.now() });
-        this._interactSnowOnDamage(tok, rollDmgType, 0.65);
+        if (tok.id && rollDmgTypes.length) this._recordDamageTypes(tok.id, rollDmgTypes);
+        if (snowReactive) this._interactSnowOnDamage(tok, rollDmgType, 0.65);
       }
     }
 
@@ -1237,11 +1595,9 @@ export class BloodEventHooks {
     const tsize = tsizeOf(doc);
     const surf = surfaceAt(token.center.x, token.center.y, elevOf(doc), tLevel);
     const activeLvl = surf.lvl ?? tLevel;
-    const tintedSnow = new Map();
     const rawHex = hexOf(token);
-    const absorbed = absorbBloodIntoSnow(store, token.center.x, token.center.y, tsize * 0.7, surf.e, rawHex, tintedSnow, activeLvl);
+    const absorbed = absorbBloodIntoSnow(store, token.center.x, token.center.y, tsize * 0.7, surf.e, rawHex, null, activeLvl);
     const poolS = tsize * (0.55 + Math.min(3, fails) * 0.18) * (absorbed ? absorbed.sizeK : 1);
-    if (tintedSnow.size) trampleSnowStains(store, tintedSnow);
     const st = store.add([store.createStain({
       t: STAIN.POOL,
       x: token.center.x, y: token.center.y,
@@ -1262,7 +1618,7 @@ export class BloodEventHooks {
     // history removes the pool (in combat, native history is usually non-empty so undo
     // bypasses us — a deliberate scope limit of this feature)
     if (st.length) pushBloodOp('remove', st);
-    if (settingGet('bloodBloodied', true)) addTokenBlood(token, 0.15);
+    if (settingGet('bloodBloodied', true)) addTokenBlood(token, 0.15, { color: rawHex });
   }
 
   _spawnHit(token, impact, dead, dir, explicitDmgType = undefined) {
@@ -1279,14 +1635,18 @@ export class BloodEventHooks {
     const zoneMode = bloodZoneModeAt(token.center.x, token.center.y, tLevel);
     if (zoneMode === 'none') return;
     const zoneNw = zoneMode === 'tracked' ? { nw: 1 } : {};
-    // damage type → blood character (cauterization/necrosis/frostbite): type comes
-    // from midi workflow while fresh (same TTL as hit direction), otherwise falls back
-    // to the neutral profile so stale "fire" never sticks to a token forever
-    const dmgType = explicitDmgType !== undefined ? explicitDmgType : this._popDamageType(token.id);
-    if (explicitDmgType === undefined && dmgType) {
-      this._interactSnowOnDamage(token, dmgType, impact, dir);
+    // damage types → bloodless gate & blood character (necrosis/acid/bludgeoning): types come
+    // from dnd5e/midi workflow while fresh (same TTL as hit direction), otherwise fall back
+    // to the neutral profile so stale damage types never stick to a token forever
+    const dmgTypes = explicitDmgType !== undefined
+      ? _normalizeDamageTypes(explicitDmgType)
+      : this._popDamageTypes(token.id);
+    const snowDmgType = _selectSnowDamageType(dmgTypes);
+    if (explicitDmgType === undefined && snowDmgType) {
+      this._interactSnowOnDamage(token, snowDmgType, impact, dir);
     }
-    const profile = settingGet('bloodDamageProfiles', true) ? _damageProfile(dmgType) : PROFILE_DEFAULT;
+    if (isBloodlessDamage(dmgTypes)) return;
+    const profile = settingGet('bloodDamageProfiles', true) ? _selectBloodProfile(dmgTypes) : PROFILE_DEFAULT;
     const rawHex = _bloodHex(token, profile);
 
     // tone preset: grimdark is gorier, family is more restrained
@@ -1301,8 +1661,7 @@ export class BloodEventHooks {
     const activeLvl = surf.lvl ?? tLevel;
     const lvlProp = activeLvl ? { lvl: activeLvl } : {};
     const tid = surf.tid ? { tid: surf.tid } : {};
-    const tintedSnow = new Map();
-    const absorbed = absorbBloodIntoSnow(store, cx, cy, tsize * 0.65, surface, rawHex, tintedSnow, activeLvl);
+    const absorbed = absorbBloodIntoSnow(store, cx, cy, tsize * 0.65, surface, rawHex, null, activeLvl);
     const hex = absorbed ? absorbed.color : rawHex;
     const snowSizeK = absorbed ? absorbed.sizeK : 1;
     const baseSize = tsize * (0.5 + impact * 0.8) * scale * profile.vol * snowSizeK;
@@ -1473,12 +1832,226 @@ export class BloodEventHooks {
       });
     }
 
-    if (tintedSnow.size) trampleSnowStains(store, tintedSnow);
     store.add(stains);
     // push auto-blood onto the undo stack (see _deathPoolGrowth — same scope limit)
     if (stains.length) pushBloodOp('remove', stains);
+    // collateral splatter: nearby tokens (and melee attackers) get sprayed with the victim's blood
+    if (settingGet('bloodBloodied', true) && settingGet('bloodNearbySplash', true) && profile.vol > 0) {
+      this.splashNearbyTokens(token, {
+        impact,
+        dead,
+        dir,
+        color: rawHex,
+        profileVol: profile.vol,
+        violence,
+        scale,
+        level: activeLvl
+      });
+    }
     // corpse imprint: opt-in silhouette tile decal beneath the slain token (GM side)
     if (dead) maybeCorpseImprint(token);
+  }
+
+  /**
+   * Collateral blood splatter onto nearby tokens when blood sprays from a wound or kill.
+   * Respects strike direction (stronger along the exit spray cone and back-splash toward
+   * melee attackers), distance falloff, elevation/level isolation, blood zones, and solid walls.
+   * Applies the victim's blood color so killing a green-blooded monster stains bystanders green.
+   */
+  splashNearbyTokens(
+    source: any,
+    {
+      impact = 0.6,
+      dead = false,
+      dir = null,
+      sprayAngle = null,
+      color = null,
+      profileVol = 1,
+      violence = null,
+      scale = null,
+      level = null,
+      maxGain = null,
+      dedupe = true
+    }: {
+      impact?: number;
+      dead?: boolean;
+      dir?: { x: number; y: number } | null;
+      sprayAngle?: number | null;
+      color?: any;
+      profileVol?: number;
+      violence?: number | null;
+      scale?: number | null;
+      level?: string | null;
+      maxGain?: number | null;
+      dedupe?: boolean;
+    } = {}
+  ): Array<{ token: any; gain: number; color: string | null }> {
+    const out: Array<{ token: any; gain: number; color: string | null }> = [];
+    if (!game.user?.isGM || !bloodEnabled()) return out;
+    if (!settingGet('bloodBloodied', true) || !settingGet('bloodNearbySplash', true)) return out;
+    const volNum = Number(profileVol);
+    if (Number.isFinite(volNum) && volNum <= 0) return out;
+    if (!source) return out;
+
+    const grid = Number(canvas?.grid?.size) || 100;
+    const isToken = Boolean(source.center && source.document);
+    if (isToken && (source.document?.hidden || bloodDisabled(source))) return out;
+
+    const sx = isToken ? Number(source.center.x) : Number(source.x ?? source.center?.x);
+    const sy = isToken ? Number(source.center.y) : Number(source.y ?? source.center?.y);
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) return out;
+
+    const srcDoc = isToken ? source.document : null;
+    const srcId = source.id ?? srcDoc?.id ?? null;
+    const srcSize = isToken ? tsizeOf(srcDoc, grid) : Math.max(grid * 0.5, Number(source.size) || grid);
+    const srcElev = isToken ? elevOf(srcDoc) : (Number.isFinite(Number(source.elevation)) ? Number(source.elevation) : 0);
+    const normLevelId = (lv: any): string | null => {
+      if (typeof lv === 'string' && lv) return lv;
+      if (lv && typeof lv === 'object' && typeof lv.id === 'string' && lv.id) return lv.id;
+      return null;
+    };
+    const srcLvl = normLevelId(level) ?? (srcDoc ? _docLevelId(srcDoc) : normLevelId(source.level)) ?? currentLevelId();
+
+    const tone = _tonePreset();
+    const effViolence = clamp(
+      Number.isFinite(Number(violence)) && violence !== null
+        ? Number(violence)
+        : (settingGet('bloodViolence', 3) + tone.violenceK),
+      1,
+      10
+    );
+    const effScale = clamp(
+      Number.isFinite(Number(scale)) && scale !== null ? Number(scale) : settingGet('bloodScale', 1),
+      0.4,
+      2.5
+    );
+    const clampedImpact = clamp(Number(impact) || 0, 0.05, 1);
+    if (!dead && clampedImpact < 0.25) return out; // light scratches do not splatter bystanders
+    const effVol = Number.isFinite(volNum) ? volNum : 1;
+
+    const splashColor = color ?? (isToken ? hexOf(source) : null);
+
+    let hasDir = false;
+    let awayAngle = 0;
+    if (sprayAngle !== null && Number.isFinite(Number(sprayAngle))) {
+      hasDir = true;
+      awayAngle = Number(sprayAngle);
+    } else if (dir && Number.isFinite(Number(dir.x)) && Number.isFinite(Number(dir.y))) {
+      const adx = sx - Number(dir.x);
+      const ady = sy - Number(dir.y);
+      if (adx * adx + ady * ady > 1) {
+        hasDir = true;
+        awayAngle = Math.atan2(ady, adx);
+      }
+    }
+
+    const unit = Math.max(grid, srcSize * 0.85);
+    const violenceK = 0.84 + (effViolence - 1) * 0.05;
+    const scaleK = clamp(Math.sqrt(effScale), 0.65, 1.45);
+    const volSqrt = Math.sqrt(clamp(effVol, 0.2, 1.8));
+    const omniReach = unit * (dead ? (0.62 + clampedImpact * 0.28) : (0.34 + clampedImpact * 0.24)) * violenceK * scaleK * volSqrt;
+    const maxPossibleReach = omniReach * 1.42;
+    const baseGain = (dead ? (0.13 + clampedImpact * 0.08) : (0.06 + clampedImpact * 0.06))
+      * (0.85 + effViolence * 0.04)
+      * clamp(effVol, 0.25, 1.3);
+    const gainCap = maxGain !== null && Number.isFinite(Number(maxGain))
+      ? clamp(Number(maxGain), 0.04, 0.45)
+      : (dead ? 0.25 : 0.14);
+    // Collateral splatter alone never drenches a bystander like a fatal self-wound (~3.3 spatters at default violence)
+    const collateralCap = clamp(0.36 + effViolence * 0.02, 0.36, 0.52);
+    const backSplashOn = settingGet('bloodBackSplash', true);
+    const maxElevDiff = dead ? 12 : 8;
+    const srcR = srcSize * 0.5;
+    const now = Date.now();
+
+    if (this._recentCollateral.size > 64) {
+      for (const [k, rec] of this._recentCollateral) {
+        if (now - rec.at > COLLATERAL_DEDUPE_MS * 2) this._recentCollateral.delete(k);
+      }
+    }
+
+    for (const other of canvas.tokens?.placeables ?? []) {
+      if (!other || other === source || other.destroyed) continue;
+      if (srcId && other.id === srcId) continue;
+      const oDoc = other.document;
+      if (!oDoc || oDoc.hidden || !other.center) continue;
+
+      const otherLvl = _docLevelId(oDoc);
+      if (srcLvl && otherLvl && srcLvl !== otherLvl) continue;
+
+      const elevDiff = Math.abs(elevOf(oDoc) - srcElev);
+      if (elevDiff > maxElevDiff) continue;
+
+      const ox = Number(other.center.x);
+      const oy = Number(other.center.y);
+      if (!Number.isFinite(ox) || !Number.isFinite(oy)) continue;
+
+      const dx = ox - sx;
+      const dy = oy - sy;
+      const centerDist = Math.hypot(dx, dy);
+      const othR = tsizeOf(oDoc, grid) * 0.5;
+      const edgeDist = Math.max(0, centerDist - srcR - othR);
+      if (edgeDist > maxPossibleReach) continue;
+
+      let dirReachMult = 1.0;
+      let dirStrength = 0.95;
+      if (hasDir && centerDist > 1) {
+        const ang = Math.atan2(dy, dx);
+        const cosAway = Math.cos(ang - awayAngle);
+        if (cosAway >= 0) {
+          const f = Math.pow(cosAway, 1.5);
+          dirReachMult = 1 + 0.40 * f;
+          dirStrength = 0.78 + 0.52 * f;
+        } else {
+          const backAlign = -cosAway;
+          if (backSplashOn) {
+            dirReachMult = 1 + (dead ? 0.10 : 0.06) * Math.pow(backAlign, 1.6);
+            dirStrength = 0.78 + 0.22 * Math.pow(backAlign, 1.5);
+          } else {
+            dirReachMult = 1 - 0.35 * backAlign;
+            dirStrength = 0.78 - 0.35 * backAlign;
+          }
+        }
+      }
+
+      const effectiveReach = omniReach * dirReachMult;
+      if (edgeDist > effectiveReach) continue;
+
+      if (bloodZoneModeAt(ox, oy, otherLvl) === 'none') continue;
+      if (isSplashBlockedByWall(sx, sy, ox, oy, srcLvl)) continue;
+
+      const normDist = clamp(edgeDist / Math.max(1, effectiveReach), 0, 1);
+      const falloff = Math.pow(1 - normDist, 1.25);
+      const elevFactor = elevDiff > 0 ? Math.max(0.45, 1 - elevDiff / (maxElevDiff * 1.6)) : 1;
+      const rawGain = Math.min(gainCap, baseGain * dirStrength * falloff * elevFactor);
+      if (rawGain < 0.04) continue;
+
+      let applyGain = rawGain;
+      if (dedupe && srcId && other.id) {
+        const dedupeKey = `${srcId}|${other.id}`;
+        const prev = this._recentCollateral.get(dedupeKey);
+        if (prev && now - prev.at < COLLATERAL_DEDUPE_MS) {
+          const deltaGain = rawGain - prev.gain;
+          if (deltaGain < 0.025) continue;
+          applyGain = deltaGain;
+          this._recentCollateral.set(dedupeKey, { at: now, gain: rawGain });
+        } else {
+          this._recentCollateral.set(dedupeKey, { at: now, gain: rawGain });
+        }
+      }
+
+      const curCoat = getTokenBlood(other);
+      if (curCoat >= collateralCap) continue;
+      const room = collateralCap - curCoat;
+      const damp = curCoat > 0 ? clamp(0.45 + 0.55 * (room / collateralCap), 0.45, 1) : 1;
+      applyGain = Math.min(applyGain * damp, room);
+      if (applyGain < 0.025) continue;
+
+      addTokenBlood(other, applyGain, splashColor ? { color: splashColor } : {});
+      out.push({ token: other, gain: applyGain, color: typeof splashColor === 'string' ? splashColor : null });
+    }
+
+    return out;
   }
 
   /**
@@ -1541,6 +2114,73 @@ export class BloodEventHooks {
       }
       return;
     }
+    let cachedMoveAction: string | null = null;
+    const getMoveAction = () => {
+      if (cachedMoveAction === null) cachedMoveAction = resolveMoveAction(doc, changes, options);
+      return cachedMoveAction;
+    };
+    // Vertical fall / flight takeoff & landing / in-place pivot snow reactions
+    if (!doc.hidden) {
+      const store = this.getStore();
+      if (store && store.snowCount() > 0) {
+        const grid = canvas?.grid?.size ?? 100;
+        const tsize = tsizeOf(doc, grid);
+        const hw = (Math.abs(doc.width ?? 1) * grid) / 2;
+        const hh = (Math.abs(doc.height ?? 1) * grid) / 2;
+        const cx = (changes.x ?? doc.x) + hw;
+        const cy = (changes.y ?? doc.y) + hh;
+        const lvlId = changes.level ?? doc.level ?? currentLevelId();
+        const elev0 = elevOf(doc);
+        const hasElevChange = changes.elevation !== undefined && Number.isFinite(Number(changes.elevation));
+        const elev1 = hasElevChange ? Number(changes.elevation) : elev0;
+        if (hasElevChange) {
+          const moveAct = getMoveAction();
+          const isFall = Boolean(
+            options?.fall === true
+            || doc?.actor?.statuses?.has?.('falling')
+            || doc?.statuses?.has?.('falling')
+            || (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('falling'))
+          );
+          const drop = elev0 - elev1;
+          const landSurfE = surfaceAt(cx, cy, elev1, lvlId).e;
+          // Falling from height (>= 10 ft) onto ground or elevated surface snow blasts a deep impact crater!
+          if (drop >= 10 && (isFall || moveAct !== 'fly') && Math.abs(elev1 - landSurfE) <= 0.51) {
+            blastSnowAt(store, cx, cy, tsize * Math.min(1.6, 0.85 + drop * 0.025), Math.min(1.6, 0.75 + drop * 0.03), null, elev1, {
+              proneImprint: true,
+              level: lvlId
+            });
+          } else if (!isFall && moveAct === 'fly') {
+            const minElev = Math.min(elev0, elev1);
+            const maxElev = Math.max(elev0, elev1);
+            const surfE = surfaceAt(cx, cy, minElev, lvlId).e;
+            if (minElev <= surfE + 0.5 && maxElev >= surfE + 5) {
+              // Wingbeat downdraft on takeoff/landing scatters snow dust & compresses drift
+              blastSnowAt(store, cx, cy, tsize * 0.95, 0.55, null, minElev, { level: lvlId });
+            }
+          }
+        }
+        // In-place rotation >= 45 deg on snow raises a lightweight cosmetic snow puff (0 DB writes)
+        if (changes.x === undefined && changes.y === undefined && changes.rotation !== undefined && settingGet('bloodStepPuffs', true)) {
+          const dRot = Math.abs((((Number(changes.rotation) - (Number(doc.rotation) || 0)) + 540) % 360) - 180);
+          if (dRot >= 45) {
+            const now = Date.now();
+            if (now - (this._lastSnowPuffMap.get(doc.id) ?? 0) >= 380) {
+              const lv = snowLevelAt(store, cx, cy, elev1, null, lvlId);
+              if (lv >= 2) {
+                this._lastSnowPuffMap.set(doc.id, now);
+                try {
+                  spawnStepPuff({
+                    x: cx, y: cy, color: SNOW_COLOR, material: 2, seed: mintSeed(),
+                    size: tsize * 0.75, dir: (Number(changes.rotation) || 0) * (Math.PI / 180),
+                    elevation: elev1, level: lvlId
+                  });
+                } catch { /* cosmetic only */ }
+              }
+            }
+          }
+        }
+      }
+    }
     if (changes.x === undefined && changes.y === undefined) return;
     if (Math.abs((changes.x ?? doc.x) - doc.x) < 0.5 && Math.abs((changes.y ?? doc.y) - doc.y) < 0.5) return;
     // hidden tokens leave no player-visible tracks: footprints/smears are synced
@@ -1549,28 +2189,34 @@ export class BloodEventHooks {
     if (doc.hidden) return;
     // stationary bleeding checks whether the token is standing still: record pose on every move
     this._lastPos.set(doc.id, { x: changes.x ?? doc.x, y: changes.y ?? doc.y, at: Date.now() });
-    this._checkWaterWash(doc, changes, options, false);
+    const moveAction = getMoveAction();
+    this._checkWaterWash(doc, changes, options, false, moveAction);
     // a bleeding token does not need footprints: the bleeding trail already marks its path,
     // and per-step puffs made wounded movement visually noisy (smears + prints + fountains).
     // However, if a wounded creature crawls or is dragged through snow, its snow furrow still carves.
-    const moveAction = resolveMoveAction(doc, changes, options);
     if (!isBleeding(doc.object) || moveAction === 'teleport' || moveAction === 'jump') {
-      this._trail.footprints(doc, changes, options);
+      this._trail.footprints(doc, changes, options, { moveAction });
     } else if (isCrawlingOrDragged(doc)) {
-      this._trail.snowDragFurrow(doc, changes, options);
+      this._trail.snowDragFurrow(doc, changes, options, { moveAction });
+    } else if ((this.getStore()?.snowCount?.() ?? 0) > 0) {
+      // A wounded creature wading through snow still carves snow tracks/trenches soaked with its blood
+      this._trail.footprints(doc, changes, options, { snowOnly: true, moveAction });
     }
-    this._trail.bleedingTrail(doc, changes, options); // bleeding trail of wounded tokens
+    this._trail.bleedingTrail(doc, changes, options, { moveAction }); // bleeding trail of wounded tokens
   }
 
   /**
    * Wild Canvas integration: walking through (or landing in) water washes persisted
    * blood off the token and cleans its soles. Flying tokens pass dry above the surface.
    */
-  _checkWaterWash(doc, changes, options: any = {}, crossLevel = false) {
+  _checkWaterWash(doc, changes, options: any = {}, crossLevel = false, moveActionOverride: string | null = null) {
+    // Fast skip: if the token has neither dirty soles nor bloodied coat, water washing is a no-op
+    // (avoids 5+ Wild Canvas surface probes and ~30 Foundry settings.get calls on every clean walk step).
+    if (!this._trail.hasSoles(doc.id) && getTokenBlood(doc) <= 0) return;
     if (!isWildCanvasActive()) return;
     const scene = doc?.scene ?? doc?.parent ?? canvas?.scene;
     if (!scene) return;
-    const moveAction = resolveMoveAction(doc, changes, options);
+    const moveAction = moveActionOverride ?? resolveMoveAction(doc, changes, options);
     if (moveAction === 'fly') return;
 
     const grid = canvas?.grid?.size ?? 100;
@@ -1697,9 +2343,7 @@ export class BloodEventHooks {
       const dx = token.center.x + (Math.random() - 0.5) * tsize * 0.35;
       const dy = token.center.y + (Math.random() - 0.5) * tsize * 0.35;
       const rawHex = hexOf(token);
-      const tintedSnow = new Map();
-      const absorbed = absorbBloodIntoSnow(store, dx, dy, tsize * 0.5, surf.e, rawHex, tintedSnow, activeLvl);
-      if (tintedSnow.size) trampleSnowStains(store, tintedSnow);
+      const absorbed = absorbBloodIntoSnow(store, dx, dy, tsize * 0.5, surf.e, rawHex, null, activeLvl);
       store.add([store.createStain({
         t: Math.random() < 0.35 ? STAIN.POOL : STAIN.DROPLETS,
         x: dx,
@@ -1719,54 +2363,63 @@ export class BloodEventHooks {
       })]);
       this._lastDrip.set(doc.id, now);
       this._lastPos.set(doc.id, { x: doc.x, y: doc.y, at: now }); // next drip after another full interval
-      if (settingGet('bloodBloodied', true)) addTokenBlood(token, 0.07);
+      if (settingGet('bloodBloodied', true)) addTokenBlood(token, 0.07, { color: rawHex });
     }
   }
 
   /* ---------------------- hit direction (best effort) ---------------------- */
 
   _registerMidiDirection() {
-    const record = (target, source, type = null) => {
+    const record = (target, source, types: any = null) => {
       if (!target?.id) return;
       if (source?.center && target.id !== source.id) {
         this._lastHitDir.set(target.id, { x: source.center.x, y: source.center.y, at: Date.now() });
       }
-      if (type) this._lastDamageType.set(target.id, { type: String(type), at: Date.now() });
+      if (types) this._recordDamageTypes(target.id, types);
     };
     try {
       // built-in dnd5e 6.0.0 hooks (also work without midi-qol): pass damages array [{value, type, types: Set}]
-      const onDnd5eDamage = (actor, damages) => {
+      const onDnd5eDamage = (actor, damages, broadcast = false) => {
         if (!actor) return;
-        const dmgType = _extractDamageTypeFromList(damages);
-        if (!dmgType) return;
+        const dmgTypes = _extractDamageTypesFromList(damages);
+        if (!dmgTypes.length) return;
         const tok = resolveToken(actor);
         if (!tok?.id) return;
-        this._lastDamageType.set(tok.id, { type: String(dmgType), at: Date.now() });
+        this._recordDamageTypes(tok.id, dmgTypes);
+        // When a non-GM player applies damage to their own actor from a chat card, relay the
+        // resolved damage types to the GM client so bloodless types suppress blood there too.
+        if (broadcast && !game.user?.isGM) {
+          emitGM('blood-dmg-type', { tokenId: tok.id, types: dmgTypes });
+        }
         // When fire/thunder/cold damage is dealt on the GM client, immediately interact with snow beneath the target
         // (even if the damage is absorbed by temp HP hp.temp so updateActor never changes hp.value)
-        if (game.user?.isGM && bloodEnabled()) {
-          this._interactSnowOnDamage(tok, dmgType, 0.65);
+        const snowDmgType = _selectSnowDamageType(dmgTypes);
+        if (game.user?.isGM && bloodEnabled() && snowDmgType) {
+          this._interactSnowOnDamage(tok, snowDmgType, 0.65);
         }
       };
-      Hooks.on('dnd5e.preCalculateDamage', onDnd5eDamage);
-      Hooks.on('dnd5e.calculateDamage', onDnd5eDamage);
+      Hooks.on('dnd5e.preCalculateDamage', (actor, damages) => onDnd5eDamage(actor, damages, false));
+      Hooks.on('dnd5e.calculateDamage', (actor, damages) => onDnd5eDamage(actor, damages, true));
       Hooks.on('midi-qol.DamageRollComplete', (workflow) => this._onMidiDamageRollComplete(workflow));
     } catch { /* empty */ }
     if (!game.modules.get('midi-qol')?.active) return;
-    // damage type from workflow: damageDetail (aggregate) → damageList (per-target) →
-    // item's first damage part. Strictly best-effort: unknown → neutral profile
-    const sniffType = (wf, target, damageItem = null) => {
+    // damage types from workflow: damageItem (per-target) → workflow aggregate →
+    // damageList (per-target) → item damage definitions. Strictly best-effort: unknown → neutral profile
+    const sniffTypes = (wf, target, damageItem = null): string[] => {
       const diDetails = damageItem?.calculatedDamages ?? damageItem?.damageDetail;
-      const diFirst = diDetails?.find?.(x => Number(x?.value) > 0) ?? diDetails?.[0];
-      if (diFirst?.type) return diFirst.type;
-      const d = wf?.damageDetail?.find?.(x => Number(x?.value) > 0) ?? wf?.damageDetail?.[0];
-      if (d?.type) return d.type;
+      const fromDi = _extractDamageTypesFromList(diDetails);
+      if (fromDi.length) return fromDi;
+      const wfAll = [
+        ...(Array.isArray(wf?.damageDetail) ? wf.damageDetail : []),
+        ...(Array.isArray(wf?.otherDamageDetail) ? wf.otherDamageDetail : []),
+        ...(Array.isArray(wf?.bonusDamageDetail) ? wf.bonusDamageDetail : [])
+      ];
+      const fromWf = _extractDamageTypesFromList(wfAll);
+      if (fromWf.length) return fromWf;
       const item = target?.id ? wf?.damageList?.find?.(x => x?.tokenId === target.id || x?.targetUuid?.includes?.(target.id)) : null;
-      const itemDetails = item?.calculatedDamages ?? item?.damageDetail;
-      const dd = itemDetails?.find?.(x => Number(x?.value) > 0) ?? itemDetails?.[0];
-      if (dd?.type) return dd.type;
-      const part = wf?.item?.system?.damage?.parts?.[0]?.[1];
-      return typeof part === 'string' && part && part !== 'healing' ? part : null;
+      const fromItemList = _extractDamageTypesFromList(item?.calculatedDamages ?? item?.damageDetail);
+      if (fromItemList.length) return fromItemList;
+      return _resolveSpellDamageTypes(wf?.item ?? wf?.activity, wf?.activity);
     };
     try {
       // midi-qol 12+ (14.x installed): DamageApplied is NOT emitted at all — active
@@ -1774,7 +2427,7 @@ export class BloodEventHooks {
       // workflow.token is the attacker; directional SPLASH and bursts are driven by these.
       Hooks.on('midi-qol.isDamaged', (token, opts: any = {}) => {
         const wf = opts?.workflow;
-        record(token, wf?.token ?? null, sniffType(wf, token, opts?.damageItem ?? opts?.ditem));
+        record(token, wf?.token ?? null, sniffTypes(wf, token, opts?.damageItem ?? opts?.ditem));
       });
       // legacy fallback for older midi versions: scan hook arguments for a token pair
       Hooks.on('midi-qol.DamageApplied', (...args) => {
@@ -1789,6 +2442,17 @@ export class BloodEventHooks {
     } catch { /* empty */ }
   }
 
+  _recordDamageTypes(tokenId, rawTypes) {
+    if (!tokenId) return;
+    const types = _normalizeDamageTypes(rawTypes);
+    if (!types.length) return;
+    this._lastDamageType.set(tokenId, {
+      types,
+      type: _selectSnowDamageType(types) ?? types[0],
+      at: Date.now()
+    });
+  }
+
   _popHitDirection(tokenId) {
     const d = this._lastHitDir.get(tokenId);
     if (!d) return null;
@@ -1796,12 +2460,20 @@ export class BloodEventHooks {
     return Date.now() - d.at < 10000 ? d : null;
   }
 
-  /** Fresh (≤10 s) damage type for a token — or null (neutral profile). */
-  _popDamageType(tokenId) {
+  /** Fresh (≤10 s) damage type list for a token — or [] (neutral profile). */
+  _popDamageTypes(tokenId): string[] {
     const d = this._lastDamageType.get(tokenId);
-    if (!d) return null;
+    if (!d) return [];
     this._lastDamageType.delete(tokenId);
-    return Date.now() - d.at < 10000 ? d.type : null;
+    if (Date.now() - d.at >= 10000) return [];
+    if (Array.isArray(d.types) && d.types.length) return _normalizeDamageTypes(d.types);
+    return _normalizeDamageTypes(d.type);
+  }
+
+  /** Fresh (≤10 s) single representative damage type for a token — or null. */
+  _popDamageType(tokenId) {
+    const types = this._popDamageTypes(tokenId);
+    return _selectSnowDamageType(types);
   }
 
   /**

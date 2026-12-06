@@ -1,0 +1,306 @@
+<div class="effect-settings-form sst-iv-form">
+  <nav class="tab-bar" role="tablist">
+    {{#if isGM}}
+    <button type="button" class="tab-btn {{#if (eq activeTab "lights")}}active{{/if}}" data-iv-tab="lights">
+      <i class="fas fa-fire" aria-hidden="true"></i>
+      <span>{{localize "showstopper.ImmersiveVision.TabLights"}}</span>
+    </button>
+    {{/if}}
+    <button type="button" class="tab-btn {{#if (eq activeTab "fog")}}active{{/if}}" data-iv-tab="fog">
+      <i class="fas fa-smog" aria-hidden="true"></i>
+      <span>{{localize "showstopper.ImmersiveVision.TabFog"}}</span>
+    </button>
+    <button type="button" class="tab-btn {{#if (eq activeTab "vision")}}active{{/if}}" data-iv-tab="vision">
+      <i class="fas fa-eye" aria-hidden="true"></i>
+      <span>{{localize "showstopper.ImmersiveVision.TabVision"}}</span>
+    </button>
+    {{#if isGM}}
+    <button type="button" class="tab-btn {{#if (eq activeTab "outdoor")}}active{{/if}}" data-iv-tab="outdoor">
+      <i class="fas fa-sun" aria-hidden="true"></i>
+      <span>{{localize "showstopper.ImmersiveVision.TabOutdoor"}}</span>
+    </button>
+    {{/if}}
+  </nav>
+
+  {{#if isGM}}
+  <div class="sst-iv-panel {{#unless (eq activeTab "lights")}}hidden{{/unless}}" data-iv-panel="lights">
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-fire" aria-hidden="true"></i>
+        {{localize "showstopper.ImmersiveVision.SectionLights"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.ImmersiveVision.LightsEnabled.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="lightsEnabled" {{#if cfg.lightsEnabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.LightsEnabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="lights">
+        <label>{{localize "showstopper.ImmersiveVision.LightSoftEdge.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="lightSoftEdge" value="{{cfg.lightSoftEdge}}" min="0" max="100" step="5" />
+          <input type="number" value="{{cfg.lightSoftEdge}}" min="0" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.LightSoftEdge.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="lights">
+        <label>{{localize "showstopper.ImmersiveVision.LightPhotometric.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="lightPhotometric" value="{{cfg.lightPhotometric}}" min="0" max="100" step="5" />
+          <input type="number" value="{{cfg.lightPhotometric}}" min="0" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.LightPhotometric.Hint"}}</p>
+      </div>
+
+      <div class="form-group">
+        <label>{{localize "showstopper.ImmersiveVision.VisionSoftEdge.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="visionSoftEdge" value="{{cfg.visionSoftEdge}}" min="0" max="100" step="5" />
+          <input type="number" value="{{cfg.visionSoftEdge}}" min="0" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.VisionSoftEdge.Hint"}}</p>
+      </div>
+    </fieldset>
+
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-door-open" aria-hidden="true"></i>
+        {{localize "showstopper.DoorLighting.SectionTitle"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.DoorLighting.Enabled.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="doorLightingEnabled" {{#if doorLighting.enabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.DoorLighting.Enabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="door" data-field-type="checkbox">
+        <label>{{localize "showstopper.DoorLighting.BlockOpenLeaves.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="doorLightingBlockOpenLeaves" {{#if doorLighting.blockOpenLeaves}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.DoorLighting.BlockOpenLeaves.Hint"}}</p>
+      </div>
+    </fieldset>
+  </div>
+  {{/if}}
+
+  <div class="sst-iv-panel {{#unless (eq activeTab "fog")}}hidden{{/unless}}" data-iv-panel="fog">
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-smog" aria-hidden="true"></i>
+        {{localize "showstopper.SoftFog.SectionFog"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.SoftFog.Enabled.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="softFogEnabled" {{#if softFog.enabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SoftFog.Enabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="fog">
+        <label>{{localize "showstopper.SoftFog.Radius.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="softFogRadius" value="{{softFog.radius}}" min="15" max="200" step="5" />
+          <input type="number" value="{{softFog.radius}}" min="15" max="200" step="5" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.SoftFog.Radius.Hint"}}</p>
+      </div>
+    </fieldset>
+  </div>
+
+  <div class="sst-iv-panel {{#unless (eq activeTab "vision")}}hidden{{/unless}}" data-iv-panel="vision">
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-desktop" aria-hidden="true"></i>
+        {{localize "showstopper.ImmersiveVision.SectionClient"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.ImmersiveVision.ClientEnabled.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="clientEnabled" {{#if cfg.clientEnabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.ClientEnabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="client">
+        <label>{{localize "showstopper.ImmersiveVision.ClientPeripheralScale.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="clientPeripheralScale" value="{{cfg.clientPeripheralScale}}" min="0" max="150" step="5" />
+          <input type="number" value="{{cfg.clientPeripheralScale}}" min="0" max="150" step="5" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.ClientPeripheralScale.Hint"}}</p>
+      </div>
+    </fieldset>
+
+    {{#if isGM}}
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-glasses" aria-hidden="true"></i>
+        {{localize "showstopper.ImmersiveVision.SectionPeripheral"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.ImmersiveVision.PeripheralEnabled.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="peripheralEnabled" {{#if cfg.peripheralEnabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.PeripheralEnabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="periph">
+        <label>{{localize "showstopper.ImmersiveVision.PeripheralStart.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="peripheralStart" value="{{cfg.peripheralStart}}" min="30" max="90" step="5" />
+          <input type="number" value="{{cfg.peripheralStart}}" min="30" max="90" step="5" class="range-num sst-range-num" />
+        </div>
+      </div>
+
+      <div class="form-group" data-sub="periph">
+        <label>{{localize "showstopper.ImmersiveVision.PeripheralRange.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="peripheralRange" value="{{cfg.peripheralRange}}" min="3" max="30" step="1" />
+          <input type="number" value="{{cfg.peripheralRange}}" min="3" max="30" step="1" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.PeripheralRange.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="periph">
+        <label>{{localize "showstopper.ImmersiveVision.PeripheralBlur.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="peripheralBlur" value="{{cfg.peripheralBlur}}" min="0" max="100" step="5" />
+          <input type="number" value="{{cfg.peripheralBlur}}" min="0" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+      </div>
+
+      <div class="form-group" data-sub="periph">
+        <label>{{localize "showstopper.ImmersiveVision.PeripheralDesat.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="peripheralDesat" value="{{cfg.peripheralDesat}}" min="0" max="100" step="5" />
+          <input type="number" value="{{cfg.peripheralDesat}}" min="0" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+      </div>
+
+      <div class="form-group" data-sub="periph">
+        <label>{{localize "showstopper.ImmersiveVision.PeripheralDim.Name"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="peripheralDim" value="{{cfg.peripheralDim}}" min="0" max="100" step="5" />
+          <input type="number" value="{{cfg.peripheralDim}}" min="0" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-dragon" aria-hidden="true"></i>
+        {{localize "showstopper.ImmersiveVision.SectionProfiles"}}
+      </legend>
+
+      <div class="form-group" data-field-type="checkbox">
+        <label>{{localize "showstopper.ImmersiveVision.ProfilesEnabled.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="profilesEnabled" {{#if cfg.profilesEnabled}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.ProfilesEnabled.Hint"}}</p>
+      </div>
+
+      <div class="form-group" data-field-type="checkbox" data-sub="profiles">
+        <label>{{localize "showstopper.ImmersiveVision.ProfilesAuto.Name"}}</label>
+        <div class="form-fields">
+          <input type="checkbox" name="profilesAuto" {{#if cfg.profilesAuto}}checked{{/if}} />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.ProfilesAuto.Hint"}}</p>
+      </div>
+
+      <div class="form-group">
+        <label>{{localize "showstopper.ImmersiveVision.TokenPreviewTool"}}</label>
+        <div class="form-fields">
+          <button type="button" class="form-btn {{#if tokenEyeActive}}active{{/if}}" data-iv-token-preview="true">
+            <i class="fas fa-eye" aria-hidden="true"></i>
+            {{localize "showstopper.ImmersiveVision.TokenPreviewBtn"}}
+          </button>
+        </div>
+      </div>
+    </fieldset>
+    {{/if}}
+  </div>
+
+  {{#if isGM}}
+  <div class="sst-iv-panel {{#unless (eq activeTab "outdoor")}}hidden{{/unless}}" data-iv-panel="outdoor">
+    <fieldset class="settings-fieldset">
+      <legend>
+        <i class="fas fa-sun" aria-hidden="true"></i>
+        {{localize "showstopper.ImmersiveVision.SectionOutdoor"}}
+      </legend>
+
+      {{#if hasScene}}
+      <div class="form-group">
+        <label>{{localize "showstopper.ImmersiveVision.Outdoor.Preset"}}</label>
+        <div class="form-fields">
+          <select name="outdoorPreset">
+            {{#each outdoorPresets}}
+            <option value="{{this.id}}" {{#if this.selected}}selected{{/if}}>{{this.label}}</option>
+            {{/each}}
+          </select>
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.Outdoor.PresetHint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="outdoor">
+        <label>{{localize "showstopper.ImmersiveVision.Outdoor.Direction"}}</label>
+        <div class="form-fields">
+          <select name="outdoorDirection">
+            {{#each outdoorDirections}}
+            <option value="{{this.id}}" {{#if this.selected}}selected{{/if}}>{{this.label}}</option>
+            {{/each}}
+          </select>
+        </div>
+      </div>
+
+      <div class="form-group" data-sub="outdoor">
+        <label>{{localize "showstopper.ImmersiveVision.Outdoor.SpillRadius"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="outdoorSpillRadius" value="{{outdoor.spillRadius}}" min="3" max="25" step="1" />
+          <input type="number" value="{{outdoor.spillRadius}}" min="3" max="25" step="1" class="range-num sst-range-num" />
+        </div>
+        <p class="field-hint">{{localize "showstopper.ImmersiveVision.Outdoor.SpillRadiusHint"}}</p>
+      </div>
+
+      <div class="form-group" data-sub="outdoor">
+        <label>{{localize "showstopper.ImmersiveVision.Outdoor.Intensity"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="outdoorIntensity" value="{{outdoor.intensity}}" min="10" max="100" step="5" />
+          <input type="number" value="{{outdoor.intensity}}" min="10" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+      </div>
+
+      <div class="form-group" data-sub="outdoor">
+        <label>{{localize "showstopper.ImmersiveVision.Outdoor.Softness"}}</label>
+        <div class="form-fields range-field sst-field-pair">
+          <input type="range" name="outdoorSoftness" value="{{outdoor.softness}}" min="20" max="100" step="5" />
+          <input type="number" value="{{outdoor.softness}}" min="20" max="100" step="5" class="range-num sst-range-num" />
+        </div>
+      </div>
+      {{else}}
+      <p class="field-hint">{{localize "showstopper.ImmersiveVision.Outdoor.NoScene"}}</p>
+      {{/if}}
+    </fieldset>
+  </div>
+  {{/if}}
+
+  <footer class="form-footer">
+    <button type="submit" class="form-btn btn-primary">
+      <i class="fas fa-save" aria-hidden="true"></i>
+      {{localize "showstopper.SoftFog.Save"}}
+    </button>
+  </footer>
+</div>

@@ -89,6 +89,7 @@ declare var SVGElement: any;
 declare var canvas2d: any;
 declare var requestIdleCallback: any;
 declare var cancelIdleCallback: any;
+declare var performance: any;
 
 // DOM names used in TYPE positions (annotations): `declare var` only provides
 // a value binding, so type alias declarations are also needed

@@ -27,6 +27,7 @@
 
 import { hashStr, Rng } from './rng.mjs';
 import { parseColor, shadeHex } from './colors.mjs';
+import { snowAlbedoUrl, onSnowAdapter } from './snow-bridge.mjs';
 
 export const CELL = 384;
 const BASE = 256;      // logical drawing space
@@ -69,6 +70,8 @@ const TAU = Math.PI * 2;
 let _maskAtlas = null;
 let _detailAtlas = null;
 let _tintBodyCanvas = null;
+let _silReadCanvas = null;
+let _silReadCtx = null;
 const _tintCache = new Map(); // packed idx|rgb|mat (int) → canvas (LRU)
 
 function cellOrigin(idx) {
@@ -812,6 +815,9 @@ function drawHandprint(mask, detail, idx, rng) {
  */
 
 let _maskSnowAtlas = null;
+let _snowSilCache = new Map();
+let _snowSilDataCache = new Map();
+let _bloodSilDataCache = new Map();
 let _snowStamp = null;
 
 /** Soft diffuse snow-puff stamp (no dense central core), shared per client. */
@@ -848,32 +854,28 @@ function snowDot(ctx, x, y, r, a) {
  */
 function snowPillow(ctx, rng, cx, cy, radius, _lobes = 5, _baseAlpha = 0.48) {
   const stretchA = rng.angle();
-  const stretchK = rng.range(0.055, 0.095);
-  // Smooth wind-shaped drift contour (low harmonics k=2..5 without fine jagged "cauliflower"),
-  // shared across all concentric layers — prevents double edges on 3D ao/bank/plateau slopes!
-  const baseWob = makeWobble(rng, [[2, 0.075], [3, 0.048], [4, 0.026], [5, 0.012]]);
+  const stretchK = rng.range(0.06, 0.11);
+  // Smooth painterly wind-sculpted drift contour (clean low harmonics k=2..5, no ragged noise)
+  const baseWob = makeWobble(rng, [[2, 0.085], [3, 0.055], [4, 0.030], [5, 0.014]]);
   const sharedWob = (a: number) => baseWob(a) + Math.cos(2 * (a - stretchA)) * stretchK;
 
-  // 18 smooth concentric steps from 1.00 down to 0.54 * radius form a wide velvety
-  // dome slope (Partition of Unity): overlapping stamps sum smoothly without hard steps,
-  // while the outer 0.72..1.00 * radius band undergoes powdery erosion in applySnowSurfaceTexture.
+  // Wide silky dome feather (0.68..1.00 * R) so stacked 3D passes (ao -> bank -> terrace -> plateau -> crest)
+  // blend into ONE continuous, velvety, pillowy 3D mound with zero stair-stepped contour rings!
   ctx.fillStyle = '#ffffff';
-  const steps = 18;
+  const steps = 20;
   for (let s = 0; s < steps; s++) {
-    const t = s / (steps - 1); // 0 (outer fluff 1.00) -> 1 (inner core 0.72)
-    const rMul = 1.00 - t * 0.28;
-    ctx.globalAlpha = 0.05 + t * t * 0.175;
+    const t = s / (steps - 1); // 0 (outer rim 1.00) -> 1 (core 0.68)
+    const rMul = 1.00 - t * 0.32;
+    ctx.globalAlpha = 0.04 + t * t * 0.16;
     ctx.beginPath();
     blobSubpath(ctx, cx, cy, radius * rMul, sharedWob, { points: 96, jitter: 0 });
     ctx.fill();
   }
 
-  // Wide 100%-opaque snow core (0..0.73 * radius):
-  // neighboring snowbank domes overlap via solid white cores without gray rings ("cauliflower"),
-  // while the fluffy powder shoulder at 0.73..1.00 * radius dissolves smoothly along the outer rim.
+  // Opaque velvety core (0..0.68 * radius)
   ctx.globalAlpha = 1;
   ctx.beginPath();
-  blobSubpath(ctx, cx, cy, radius * 0.73, sharedWob, { points: 96, jitter: 0 });
+  blobSubpath(ctx, cx, cy, radius * 0.68, sharedWob, { points: 96, jitter: 0 });
   ctx.fill();
 }
 
@@ -1074,22 +1076,22 @@ function drawSnowSmear(mask, idx, rng) {
     traceCapsule(wMul);
   }
 
-  // Large pillow-like swells of displaced snow along both berm crests (without fine teeth)
-  const flankSwells = 14 + rng.int(4);
+  // Soft pillow-like swells of displaced snow along both berm crests (without harsh jagged teeth)
+  const flankSwells = 10 + rng.int(4);
   for (let i = 0; i < flankSwells; i++) {
-    const t = 0.12 + ((i + rng.next() * 0.65) / flankSwells) * 0.76;
+    const t = 0.14 + ((i + rng.next() * 0.65) / flankSwells) * 0.72;
     const endFade = Math.sin(t * Math.PI);
     const idxPt = Math.min(N, Math.max(0, Math.round(t * N)));
     const bp = basePts[idxPt];
     const side = (i & 1) ? 1 : -1;
     const wSide = side < 0 ? bp.wTop : bp.wBot;
-    const cxClump = bp.p.x + rng.range(-3.0, 3.0);
-    const cyClump = bp.p.y + side * wSide * rng.range(0.70, 0.86);
-    const rClump = rng.range(11.5, 17.5) * (0.70 + 0.30 * endFade);
-    const wob = makeWobble(rng, [[2, 0.12], [3, 0.07]]);
-    ctx.globalAlpha = 0.78 * Math.pow(endFade, 0.45);
+    const cxClump = bp.p.x + rng.range(-2.5, 2.5);
+    const cyClump = bp.p.y + side * wSide * rng.range(0.58, 0.74);
+    const rClump = rng.range(10.0, 15.0) * (0.72 + 0.28 * endFade);
+    const wob = makeWobble(rng, [[2, 0.10], [3, 0.05]]);
+    ctx.globalAlpha = 0.54 * Math.pow(endFade, 0.5);
     ctx.beginPath();
-    blobSubpath(ctx, cxClump, cyClump, rClump, wob, { points: 18, jitter: 0.02, jitRng: rng });
+    blobSubpath(ctx, cxClump, cyClump, rClump, wob, { points: 18, jitter: 0.015, jitRng: rng });
     ctx.fill();
   }
   ctx.globalAlpha = 1;
@@ -1190,6 +1192,8 @@ function ensureSnowMask() {
   _maskSnowAtlas = document.createElement('canvas');
   _maskSnowAtlas.width = ATLAS_W;
   _maskSnowAtlas.height = ATLAS_H;
+  // Hint CPU backing before drawing so `snowSilhouetteData` never stalls the GPU pipeline on readback!
+  _maskSnowAtlas.getContext('2d', { willReadFrequently: true });
   for (const [kind, n] of LAYOUT) {
     if (!SNOW_GENS[kind]) continue; // kind uses the shared mask even in snow
     for (let i = 0; i < n; i++) {
@@ -1731,6 +1735,8 @@ let _snowSurfaceMaps: {
   uPowder: Float32Array;
   uVeil: Float32Array;
   uSparkle: Float32Array;
+  uCrust: Float32Array;
+  uGrain: Float32Array;
   dHeight: Float32Array;
   dPocket: Float32Array;
   dClod: Float32Array;
@@ -1738,6 +1744,59 @@ let _snowSurfaceMaps: {
 
 let _snowWorldTile: any = null;
 let _snowWorldPatCache = new WeakMap<any, any>();
+let _snowAlbedoImg: any = null;
+let _snowAlbedoReady = false;
+let _snowAlbedoLoading = false;
+const _snowAlbedoListeners = new Set<() => void>();
+let _snowAlbedoPatCache = new WeakMap<any, any>();
+let _snowAlbedoRgb512: Uint8Array | null = null;
+let _snowAlbedoFullData: { data: Uint8Array; size: number } | null = null;
+
+function _resolveSnowAlbedoUrl(): string | null {
+  return snowAlbedoUrl();
+}
+
+function _ensureSnowAlbedoLoaded(onReady?: () => void) {
+  if (_snowAlbedoReady) {
+    if (onReady) {
+      try { onReady(); } catch { /* noop */ }
+    }
+    return;
+  }
+  if (onReady) _snowAlbedoListeners.add(onReady);
+  const url = _resolveSnowAlbedoUrl();
+  if (!url || _snowAlbedoLoading || typeof Image === 'undefined') return;
+  _snowAlbedoLoading = true;
+  try {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      _snowAlbedoImg = img;
+      _snowAlbedoReady = true;
+      _snowAlbedoLoading = false;
+      _snowAlbedoPatCache = new WeakMap();
+      _snowAlbedoRgb512 = null;
+      _snowAlbedoFullData = null;
+      for (const fn of [..._snowAlbedoListeners]) {
+        try { fn(); } catch { /* noop */ }
+      }
+      _snowAlbedoListeners.clear();
+    };
+    img.onerror = () => {
+      _snowAlbedoLoading = false;
+      _snowAlbedoListeners.clear();
+    };
+    img.src = url;
+  } catch {
+    _snowAlbedoLoading = false;
+  }
+}
+
+onSnowAdapter(() => {
+  if (_snowAlbedoListeners.size > 0 && !_snowAlbedoReady && !_snowAlbedoLoading) {
+    _ensureSnowAlbedoLoaded();
+  }
+});
 
 /**
  * Precompute seamless 512×512 micro- and meso-relief maps for natural snow (NO cellular F2−F1 ridges):
@@ -1821,6 +1880,8 @@ function ensureSnowSurfaceMaps() {
   const uPowder = new Float32Array(S * S);
   const uVeil = new Float32Array(S * S);
   const uSparkle = new Float32Array(S * S);
+  const uCrust = new Float32Array(S * S);
+  const uGrain = new Float32Array(S * S);
   const dHeight = new Float32Array(S * S);
   const dPocket = new Float32Array(S * S);
   const dClod = new Float32Array(S * S);
@@ -1842,58 +1903,51 @@ function ensureSnowSurfaceMaps() {
       const wx = x + warpX;
       const wy = y + warpY;
 
-      // 1) Soft fluffy snow pillows (no cellular rings):
-      //    sum of smooth FBM domes (scales 64, 32, 16) with a convex snow-cap profile
+      // 1) Broad organic snow pillows (scales 64, 32, 16)
       const billow64 = sampleQuintic(g0, 7, (wx * 1.0 + wy * 0.5) / 64, (wy * 1.0 - wx * 0.5) / 64);
       const billow32 = sampleQuintic(g1, 15, (wx * 1.0 - wy * 0.5 + 37) / 32, (wy * 1.0 + wx * 0.5 + 91) / 32);
       const billow16 = sampleQuintic(g2, 31, (rx3 + warpX * 0.7) / 16, (ry3 + warpY * 0.7) / 16);
-      // Soft convex transform: broad fluffy crowns and gentle hollows
       const softDome64 = 1.0 - Math.abs(billow64) * 0.55 + billow64 * 0.45 - 0.55;
       const softDome32 = 1.0 - Math.abs(billow32) * 0.48 + billow32 * 0.52 - 0.55;
       uPillow[idx] = 0.52 * softDome64 + 0.34 * softDome32 + 0.18 * billow16;
 
-      // 2) Smooth wind sastrugi (NW→SE): streamlined spindrift waves without harsh steps
-      const wAlong = (wx * 1.18 + wy * 0.96) / 52.0
-        + 0.42 * sampleQuintic(g2, 15, (rx2 + 19) / 32, (ry2 + 83) / 32);
-      const wCross = (wx * 0.96 - wy * 1.18) / 40.0
-        + 0.38 * sampleQuintic(g1, 15, (rx1 + 53) / 32, (ry1 + 17) / 32);
-      const sWave1 = Math.sin(wAlong * TAU + 0.32 * Math.sin(wAlong * TAU));
-      const sWave2 = Math.sin((wAlong * 1.9 + 0.35 * Math.cos(wCross * Math.PI)) * TAU);
-      const crossFade = 0.42 + 0.58 * (0.5 + 0.5 * Math.cos(wCross * Math.PI * 1.3));
-      uSastrugi[idx] = (0.34 * sWave1 + 0.16 * sWave2) * crossFade;
+      // 2) Crisp wind-carved sastrugi (NW→SE spindrift ridges with asymmetric leeward drops)
+      const wAlong = (wx * 1.24 + wy * 0.92) / 46.0
+        + 0.46 * sampleQuintic(g2, 15, (rx2 + 19) / 32, (ry2 + 83) / 32);
+      const wCross = (wx * 0.92 - wy * 1.24) / 34.0
+        + 0.40 * sampleQuintic(g1, 15, (rx1 + 53) / 32, (ry1 + 17) / 32);
+      const phase1 = wAlong * TAU + 0.42 * Math.sin(wAlong * TAU);
+      const sWave1 = Math.sin(phase1);
+      const sWave2 = Math.sin((wAlong * 2.1 + 0.38 * Math.cos(wCross * Math.PI)) * TAU);
+      const crossFade = 0.38 + 0.62 * (0.5 + 0.5 * Math.cos(wCross * Math.PI * 1.35));
+      uSastrugi[idx] = (0.42 * sWave1 + 0.22 * sWave2) * crossFade;
 
-      // 3) Velvety snow powder and crystalline grain (12px, 6px, 3px scales + micro-noise):
-      //    uses convex crystal micro-peaks only, with zero polygonal cell walls!
-      const oct12 = sampleQuintic(g1, 31, rx1 / 16, ry1 / 16);
-      const oct8 = sampleQuintic(g0, 63, rx2 / 8, ry2 / 8);
-      const oct4 = sampleQuintic(g2, 127, rx3 / 4, ry3 / 4);
-      const fineFrost = g0[idx] * 0.42
-        + g1[((y + 1) & MASK) << 9 | ((x + 2) & MASK)] * 0.33
-        + g2[((y + 3) & MASK) << 9 | ((x + 5) & MASK)] * 0.25;
+      // 3) Medium packed snow crust & wind-scoured dimples (scales 16, 8, 4 px)
+      const oct16 = sampleQuintic(g1, 31, rx1 / 16, ry1 / 16);
+      const oct12 = sampleQuintic(g0, 31, (rx2 + 47) / 16, (ry2 + 83) / 16);
+      const oct8 = sampleQuintic(g2, 63, (rx3 + warpX * 0.35) / 8, (ry3 + warpY * 0.35) / 8);
+      const oct4 = sampleQuintic(g1, 127, (rx1 + 19) / 4, (ry1 + 73) / 4);
+      const ridge8 = 1.0 - Math.abs(oct8) * 1.55; // sculpted packed snow flakes/crust ridges
 
-      evalGrain(63, 43, (x + warpX * 0.28) / 8, (y + warpY * 0.28) / 8);
-      const crystalD1 = wD1, crystalV = wVal;
-      const crystalPeak = crystalD1 < 0.48
-        ? Math.pow((0.48 - crystalD1) / 0.48, 1.6) * (0.35 + 0.65 * crystalV)
-        : 0;
+      uPowder[idx] = 0.40 * oct16 + 0.32 * oct12 + 0.28 * oct8;
+      uCrust[idx] = 0.36 * oct12 + 0.34 * ridge8 + 0.30 * oct4;
 
-      uPowder[idx] = 0.30 * oct12 + 0.30 * oct8 + 0.24 * oct4 + 0.22 * crystalPeak + 0.16 * fineFrost;
+      // 4) Fine crisp snow-crystal micro-grain (2..4 px tactile powder texture in 1:1 resolution)
+      const oct2 = sampleQuintic(g0, 255, (x + 17) / 2, (y + 31) / 2);
+      const hiHash = g2[((y * 3 + x) & MASK) << 9 | ((x * 3 - y) & MASK)];
+      uGrain[idx] = 0.46 * oct4 + 0.36 * oct2 + 0.18 * hiHash;
 
-      // 4) Lacy powder veil (0..1): airy frost islands and ground gaps for light snow (`lv = 1`)
+      // 5) Painterly snow-patch field (0..1) for lv=1 light frost & organic edges
+      const veilBroad = 0.5 + 0.5 * sampleQuintic(g0, 7, (wx + 31) / 64, (wy + 19) / 64);
       const veilMacro = 0.5 + 0.5 * sampleQuintic(g2, 15, (wx + 61) / 32, (wy + 23) / 32);
-      const veilMid = 0.5 + 0.5 * oct12;
-      const veilFine = 0.5 + 0.5 * oct8;
-      uVeil[idx] = Math.max(0, Math.min(1, 0.46 * veilMacro + 0.34 * veilMid + 0.20 * veilFine));
+      const veilMid = 0.5 + 0.5 * oct16;
+      uVeil[idx] = Math.max(0, Math.min(1, 0.40 * veilBroad + 0.38 * veilMacro + 0.22 * veilMid));
 
-      // 5) Glinting "diamond dust" — pinpoint ice facets catching sunlight
-      const glintNoise = g2[idx] * 0.6 + g0[((y + 7) & MASK) << 9 | ((x + 11) & MASK)] * 0.4;
-      const crystalSpark = (crystalD1 < 0.24 && crystalV > 0.74)
-        ? Math.min(1, (0.24 - crystalD1) * 4.2 * (crystalV - 0.50))
-        : 0;
-      const microSpark = glintNoise > 0.74 ? Math.min(1, (glintNoise - 0.74) * 3.4) : 0;
-      uSparkle[idx] = Math.max(crystalSpark, microSpark * 0.85);
+      // 6) Crisp 1–2 px sunlit ice crystal glints (rare, sharp diamond-dust sparkle)
+      const glintBase = g2[idx] * 0.55 + g1[((y + 13) & MASK) << 9 | ((x + 29) & MASK)] * 0.45;
+      uSparkle[idx] = glintBase > 0.78 ? Math.min(1, (glintBase - 0.78) * 4.5) : 0;
 
-      // 6) Trampled snow in trenches and footprints: loose clods and soft pockets (no cracked "cobwebs")
+      // 7) Trampled snow in trenches and footprints: loose clods and soft pockets (no cracked "cobwebs")
       const dwx = x + 8.5 * sampleQuintic(g1, 15, (rx2 + 41) / 32, (ry2 + 89) / 32);
       const dwy = y + 8.5 * sampleQuintic(g0, 15, (rx1 + 107) / 32, (ry1 + 23) / 32);
       evalGrain(31, 89, dwx / 16, dwy / 16);
@@ -1918,16 +1972,17 @@ function ensureSnowSurfaceMaps() {
     }
   }
 
-  _snowSurfaceMaps = { uPillow, uSastrugi, uPowder, uVeil, uSparkle, dHeight, dPocket, dClod };
+  _snowSurfaceMaps = { uPillow, uSastrugi, uPowder, uVeil, uSparkle, uCrust, uGrain, dHeight, dPocket, dClod };
   return _snowSurfaceMaps;
 }
 
 /**
- * Seamless 512×512 world-space snow micro-texture tile:
- * composited via `source-atop` across all snow tiers in world scene coordinates (1:1 scale,
- * never stretched on giant 800px drifts or compressed on tiny frost patches).
- * Sunlit facets and snow crystals add radiant `#ffffff`, while micro-hollows add a delicate
- * cool sky-blue bounce (`rgb(184, 204, 230)`), eliminating any "gray concrete" look.
+ * Seamless 512×512 1:1 world-space tactile snow texture tile:
+ * composited via `source-atop` at FULL chunk resolution over the 3D heightfield body so snow has
+ * crisp, unmistakable tactile texture without losing 144 FPS performance:
+ *  - Macro wind-carved sastrugi waves with directional NW→SE shading
+ *  - Medium packed snow crust dimples & soft clumps (3D gradient shaded)
+ *  - Fine crystalline powder grain (2–4 px) + rare sharp 1–2 px diamond-dust glints
  */
 function ensureSnowWorldTile() {
   if (_snowWorldTile) return _snowWorldTile;
@@ -1943,40 +1998,67 @@ function ensureSnowWorldTile() {
   const d = img?.data;
   if (!d || d.length < S * S * 4) return null;
 
-  const { uPillow, uSastrugi, uPowder, uSparkle } = ensureSnowSurfaceMaps();
-  const sampleH = (k: number) => 0.44 * uPillow[k] + 0.28 * uSastrugi[k] + 0.52 * uPowder[k];
+  const { uPillow, uSastrugi, uCrust, uGrain, uSparkle } = ensureSnowSurfaceMaps();
+  const sampleMacro = (k: number) => 0.42 * uPillow[k] + 0.58 * uSastrugi[k];
+  const sampleMid = (k: number) => 0.72 * uCrust[k] + 0.28 * uPillow[k];
 
   for (let y = 0; y < S; y++) {
     const row = y << 9;
-    const ym6 = ((y - 6) & MASK) << 9, yp6 = ((y + 6) & MASK) << 9;
-    const ym2 = ((y - 2) & MASK) << 9, yp2 = ((y + 2) & MASK) << 9;
+    const ym10 = ((y - 10) & MASK) << 9, yp10 = ((y + 10) & MASK) << 9;
+    const ym4 = ((y - 4) & MASK) << 9, yp4 = ((y + 4) & MASK) << 9;
     const ym1 = ((y - 1) & MASK) << 9, yp1 = ((y + 1) & MASK) << 9;
     let p = y * S * 4;
     for (let x = 0; x < S; x++, p += 4) {
       const k = row | x;
-      const h = sampleH(k);
-      // NW→SE shading across three scales: soft snow swells (±6px), velvety powder (±2px), and micro-crystals (±1px)
-      const slope6 = sampleH(ym6 | ((x - 6) & MASK)) - sampleH(yp6 | ((x + 6) & MASK));
-      const slope2 = sampleH(ym2 | ((x - 2) & MASK)) - sampleH(yp2 | ((x + 2) & MASK));
-      const slope1 = uPowder[ym1 | ((x - 1) & MASK)] - uPowder[yp1 | ((x + 1) & MASK)];
+      const hMacro = sampleMacro(k);
+      // Balanced painterly winter snow texture:
+      //  - 65% sweeping wind-sculpted sastrugi waves & soft snow pillows (broad, silky, unmistakable snow!)
+      //  - 25% soft medium crust undulations (gentle organic dimples, no noisy stucco/carpet chatter)
+      //  - 10% fine crystalline powder grain & crisp 1-2 px ice glints
+      const slopeWave = sampleMacro(ym10 | ((x - 10) & MASK)) - sampleMacro(yp10 | ((x + 10) & MASK));
+      const slopeCrust = sampleMid(ym4 | ((x - 4) & MASK)) - sampleMid(yp4 | ((x + 4) & MASK));
+      const slopeGrain = uGrain[ym1 | ((x - 1) & MASK)] - uGrain[yp1 | ((x + 1) & MASK)];
+      const grain = uGrain[k];
+      const crust = uCrust[k];
       const spark = uSparkle[k];
 
-      const shade = (h - 0.34) * 0.45 + slope6 * 0.85 + slope2 * 0.95 + slope1 * 0.82 + spark * 1.15;
-      if (shade >= -0.04) {
-        // Sunlit snowflakes, fluffy crests, and icy glints -> pure dazzling white
-        const sPos = Math.max(0, shade + 0.04);
-        const a = Math.min(0.68, Math.tanh(sPos * 1.28) * 0.52 + spark * 0.32);
+      const shade =
+        (hMacro - 0.05) * 0.42 +
+        slopeWave * 1.48 +
+        slopeCrust * 0.42 +
+        crust * 0.10 +
+        slopeGrain * 0.16 +
+        grain * 0.09;
+
+      if (spark > 0.28) {
+        // Rare crisp 1-2 px sunlit ice crystal glint
+        const a = Math.min(0.56, 0.20 + (spark - 0.28) * 0.50);
         d[p] = 255;
-        d[p + 1] = 255;
-        d[p + 2] = 255;
+        d[p + 1] = 253;
+        d[p + 2] = 248;
+        d[p + 3] = Math.round(a * 255);
+      } else if (shade >= 0.03) {
+        // Warm sunlit wind-ridge crests & soft snow pillows
+        const sPos = shade - 0.03;
+        const a = Math.min(0.32, Math.tanh(sPos * 1.15) * 0.30);
+        d[p] = 252;
+        d[p + 1] = 249;
+        d[p + 2] = 245;
+        d[p + 3] = Math.round(a * 255);
+      } else if (shade <= -0.03) {
+        // Clean glacial sky-blue shadows inside wind troughs & soft crust hollows
+        const sNeg = -shade - 0.03;
+        const a = Math.min(0.30, Math.tanh(sNeg * 1.15) * 0.29);
+        const deep = Math.min(1, sNeg * 1.1);
+        d[p] = Math.round(118 - deep * 30);
+        d[p + 1] = Math.round(140 - deep * 26);
+        d[p + 2] = Math.round(176 - deep * 18);
         d[p + 3] = Math.round(a * 255);
       } else {
-        // Airy subsurface scattering in snow micro-hollows (translucent glacial sky bounce)
-        const a = Math.min(0.13, Math.tanh((-shade - 0.04) * 1.0) * 0.13);
-        d[p] = 184;
-        d[p + 1] = 204;
-        d[p + 2] = 230;
-        d[p + 3] = Math.round(a * 255);
+        d[p] = 200;
+        d[p + 1] = 210;
+        d[p + 2] = 224;
+        d[p + 3] = 0;
       }
     }
   }
@@ -2000,7 +2082,8 @@ function applySnowSurfaceTexture(
   idx: number,
   isSnowTrench: boolean,
   isSnowPrint: boolean,
-  texStyle = 0
+  texStyle = 0,
+  isTintedSnow = false
 ) {
   const imgData = ctx.getImageData(0, 0, CELL, CELL);
   const d = imgData?.data;
@@ -2023,24 +2106,24 @@ function applySnowSurfaceTexture(
 
   if (!isDisturbed) {
     const { uPillow, uSastrugi, uPowder, uVeil, uSparkle } = maps;
-    const wPil = texStyle === 0 ? 0.62 : texStyle === 2 ? 0.58 : 0.50;
-    const wSas = texStyle === 1 ? 0.52 : texStyle === 4 ? 0.42 : 0.24;
-    const wPow = texStyle === 3 ? 0.56 : 0.46;
+    const wPil = texStyle === 0 ? 0.66 : texStyle === 2 ? 0.62 : 0.56;
+    const wSas = texStyle === 1 ? 0.54 : texStyle === 4 ? 0.46 : 0.32;
+    const wPow = 0.18;
 
-    const isAoPass = rawLum < 95;
-    const isSlopePass = rawLum >= 95 && rawLum < 185;
-    const isLightFrost = rawLum >= 185 && rawLum < 203;
-    const reliefMul = isAoPass ? 0.24 : isSlopePass ? 0.52 : 0.68;
+    const isAoPass = !isTintedSnow && rawLum < 95;
+    const isSlopePass = !isTintedSnow && rawLum >= 95 && rawLum < 185;
+    const isLightFrost = !isTintedSnow && rawLum >= 185 && rawLum < 203;
+    const reliefMul = isAoPass ? 0.0 : isSlopePass ? 0.58 : 0.52;
 
     const sampleH = (k: number) => wPil * uPillow[k] + wSas * uSastrugi[k] + wPow * uPowder[k];
 
     for (let y = 0; y < CELL; y++) {
       const v = (y + oy) & MASK;
       const vRow = v << 9;
-      const vm6 = ((v - 6) & MASK) << 9;
-      const vp6 = ((v + 6) & MASK) << 9;
-      const vm2 = ((v - 2) & MASK) << 9;
-      const vp2 = ((v + 2) & MASK) << 9;
+      const vm9 = ((v - 9) & MASK) << 9;
+      const vp9 = ((v + 9) & MASK) << 9;
+      const vm4 = ((v - 4) & MASK) << 9;
+      const vp4 = ((v + 4) & MASK) << 9;
       let p = y * CELL * 4;
       for (let x = 0; x < CELL; x++, p += 4) {
         const a = d[p + 3];
@@ -2049,67 +2132,85 @@ function applySnowSurfaceTexture(
         const k = vRow | u;
 
         const h = sampleH(k);
-        const pow = uPowder[k];
         const veil = uVeil[k];
         const spark = uSparkle[k];
 
-        const mesoSlope = sampleH(vm6 | ((u - 6) & MASK)) - sampleH(vp6 | ((u + 6) & MASK));
-        const fineSlope = sampleH(vm2 | ((u - 2) & MASK)) - sampleH(vp2 | ((u + 2) & MASK));
+        if (!isAoPass) {
+          // Broad, silky painterly shading (macro ±9px & meso ±4px swells — zero grainy static)
+          const macroSlope = sampleH(vm9 | ((u - 9) & MASK)) - sampleH(vp9 | ((u + 9) & MASK));
+          const mesoSlope = sampleH(vm4 | ((u - 4) & MASK)) - sampleH(vp4 | ((u + 4) & MASK));
 
-        const linDelta = (
-          h * 11.0
-          + mesoSlope * 26.0
-          + fineSlope * 18.0
-          + spark * 16.0
-        ) * reliefMul;
+          const linDelta = (
+            h * 9.0
+            + macroSlope * 24.0
+            + mesoSlope * 11.0
+            + spark * 6.0
+          ) * reliefMul;
 
-        // Subtle pillow shading: shadows shift toward translucent glacial blue (blue channel dips less than red!),
-        // while highlights resolve to clean snow-white with no muddy gray.
-        const rawDelta = linDelta >= 0
-          ? 16.0 * Math.tanh(linDelta / 16.0)
-          : 9.5 * Math.tanh(linDelta / 9.5);
+          const posCap = isSlopePass ? 16.0 : 14.0;
+          const negCap = isSlopePass ? 12.0 : 9.0;
+          const rawDelta = linDelta >= 0
+            ? posCap * Math.tanh(linDelta / posCap)
+            : negCap * Math.tanh(linDelta / negCap);
 
-        const dr = rawDelta < 0 ? rawDelta * 1.24 : rawDelta;
-        const dg = rawDelta < 0 ? rawDelta * 0.96 : rawDelta;
-        const db = rawDelta < 0 ? rawDelta * 0.58 : rawDelta;
+          // Clean glacial blue tint in shadows (red dips slightly more than blue), pure white on highlights
+          const dr = rawDelta < 0 ? rawDelta * 1.25 : rawDelta;
+          const dg = rawDelta < 0 ? rawDelta * 0.92 : rawDelta;
+          const db = rawDelta < 0 ? rawDelta * 0.45 : rawDelta;
 
-        const r = d[p] + dr;
-        const g = d[p + 1] + dg;
-        const b = d[p + 2] + db;
-        d[p] = r < 0 ? 0 : r > 255 ? 255 : r;
-        d[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
-        d[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+          const r = d[p] + dr;
+          const g = d[p + 1] + dg;
+          const b = d[p + 2] + db;
+          d[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+          d[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+          d[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        }
 
-        if (isLightFrost) {
-          // Light frost (`lv = 1`): airy lacy veil of fresh snow with soft ground peek-through
-          // and powdery frost edges (monotonic across all 0 < a <= 255 with no harsh halos).
+        if (isLightFrost || isTintedSnow) {
+          // Light snow (`lv = 1`): crisp lacy frost-white dusting with delicate ground/blood peek-through,
+          // icy-blue micro-shading and crystal glints (immediately distinct from solid L2 snow cover!)
           const an = a / 255;
-          const env = Math.sin(an * Math.PI);
-          const lace = (veil - 0.42) * 0.65 + pow * 0.48;
-          const shifted = Math.max(0, Math.min(1, an * 0.94 + lace * (0.32 + 0.34 * env)));
-          const soft = shifted * shifted * (3 - 2 * shifted);
-          const veilAlpha = Math.max(0.18, Math.min(1.0, 0.34 + veil * 0.72 + pow * 0.28));
-          d[p + 3] = Math.round(soft * veilAlpha * 255);
+          const island = isLightFrost
+            ? (veil - 0.50) * 3.8 + uPowder[k] * 0.52 + (an - 0.56) * 1.65
+            : (veil - 0.50) * 4.4 + uPowder[k] * 0.48 + (an - 0.44) * 2.5;
+          const clamped = Math.max(0, Math.min(1, (isLightFrost ? 0.42 : 0.38) + island));
+          const smooth = clamped * clamped * (3 - 2 * clamped);
+          const edgeFade = Math.min(1, an * 2.1);
+          const tintShift = uPillow[k] * 12 + uPowder[k] * 6;
+          const sparkBoost = spark > 0.22 ? (spark - 0.22) * 42 : 0;
+          if (!isTintedSnow) {
+            d[p] = Math.max(0, Math.min(252, Math.round(216 + tintShift + sparkBoost)));
+            d[p + 1] = Math.max(0, Math.min(253, Math.round(226 + tintShift * 0.8 + sparkBoost)));
+            d[p + 2] = Math.max(0, Math.min(255, Math.round(240 + tintShift * 0.4 + sparkBoost)));
+          }
+          const frostPeakA = isLightFrost ? (0.46 + 0.34 * veil) : 0.92;
+          d[p + 3] = Math.round(smooth * edgeFade * frostPeakA * 255);
+        } else if (isAoPass && a > 0 && a < 254) {
+          // Ultra-smooth feathered cast shadow penumbra (zero grain, soft cinematic falloff)
+          const an = a / 254;
+          const softPenumbra = Math.pow(an, 1.45);
+          d[p + 3] = Math.round(softPenumbra * softPenumbra * (3 - 2 * softPenumbra) * 255);
         } else if (a > 0 && a < 248) {
-          // Fluffy powder fringe along snow cover and snowdrift borders (`lv >= 2`):
-          // solid core (`a >= 248`) stays 100% opaque while the wide bell slope (`0.54..1.00*R`)
-          // breaks up into soft fluffy snow powder without felt-like discs or blurry fog.
+          // Silky continuous falloff along snowbank slopes (`lv >= 2`):
+          // soft linear-smooth gradient prevents contour banding between stacked 3D passes!
           const an = a / 248;
           const env = Math.sin(an * Math.PI);
-          const powderJitter = pow * 0.64 + (veil - 0.5) * 0.46 + fineSlope * 0.22;
-          const amp = isAoPass ? 0.22 : isSlopePass ? 0.30 : 0.36;
-          const shifted = Math.max(0, Math.min(1, an + powderJitter * env * amp));
-          const fluffy = shifted * shifted * (3 - 2 * shifted);
-          d[p + 3] = Math.round(fluffy * 255);
+          const smoothWave = (veil - 0.5) * 0.28;
+          const amp = isSlopePass ? 0.22 : 0.24;
+          const shifted = Math.max(0, Math.min(1, an + smoothWave * env * amp));
+          const silky = isSlopePass
+            ? Math.pow(shifted, 1.18) * (0.45 + 0.55 * (shifted * shifted * (3 - 2 * shifted)))
+            : (0.30 * shifted + 0.70 * shifted * shifted * (3 - 2 * shifted));
+          d[p + 3] = Math.round(silky * 255);
         }
       }
     }
   } else {
-    // Trampled snow / trench / print: crumbly snow clods and cool ice-blue pockets without dark sootiness
+    // Trampled snow / trench / print: smooth compressed snow trough with soft sculptural clods (zero gritty sandpaper!)
     const { dHeight, dPocket, dClod, uSparkle } = maps;
-    const isRim = parsed.r >= 245 && parsed.g >= 245 && parsed.b >= 245;
+    const isRim = parsed.r >= 235 && parsed.g >= 235 && parsed.b >= 235;
     const isWall = parsed.r < 170;
-    const baseContrast = isRim ? 0.42 : isWall ? 0.65 : 0.88;
+    const baseContrast = isRim ? 0.14 : isWall ? 0.24 : 0.26;
     for (let y = 0; y < CELL; y++) {
       const v = (y + oy) & MASK;
       const vRow = v << 9;
@@ -2128,10 +2229,10 @@ function applySnowSurfaceTexture(
 
         const an = a / 255;
         const contrast = baseContrast * (0.62 + 0.38 * an);
-        const net = (clod * 26.0 + Math.max(0, dSlope) * 22.0 + spark * 16.0 - pocket * 22.0 - Math.max(0, -dSlope) * 16.0) * contrast;
+        const net = (clod * 16.0 + Math.max(0, dSlope) * 14.0 + spark * 10.0 - pocket * 14.0 - Math.max(0, -dSlope) * 12.0) * contrast;
         const dVal = net >= 0
-          ? 22.0 * Math.tanh(net / 22.0)
-          : 13.0 * Math.tanh(net / 13.0);
+          ? 14.0 * Math.tanh(net / 14.0)
+          : 10.0 * Math.tanh(net / 10.0);
 
         const dr = dVal < 0 ? dVal * 1.22 : dVal;
         const dg = dVal < 0 ? dVal * 0.96 : dVal;
@@ -2146,8 +2247,8 @@ function applySnowSurfaceTexture(
 
         if (a > 2 && a < 242) {
           const env = Math.sin(an * Math.PI);
-          const clodRelief = clod * 0.58 - pocket * 0.45;
-          const eroded = Math.max(0, Math.min(1, an + clodRelief * env * 0.30));
+          const clodRelief = clod * 0.36 - pocket * 0.28;
+          const eroded = Math.max(0, Math.min(1, an + clodRelief * env * 0.22));
           d[p + 3] = Math.round(eroded * eroded * (3 - 2 * eroded) * 255);
         }
       }
@@ -2200,11 +2301,178 @@ export const BloodAtlas = {
   /** Reset cached atlases/patterns (for tests). */
   reset() {
     _maskAtlas = _detailAtlas = _maskSnowAtlas = null;
+    _snowSilCache.clear();
+    _snowSilDataCache.clear();
+    _bloodSilDataCache.clear();
+    _silReadCanvas = null;
+    _silReadCtx = null;
     _snowStamp = null;
     _snowWorldTile = null;
     _snowWorldPatCache = new WeakMap();
+    _snowAlbedoPatCache = new WeakMap();
+    _snowAlbedoRgb512 = null;
+    _snowAlbedoFullData = null;
     _tintBodyCanvas = null;
     _tintCache.clear();
+  },
+
+  /** Kick off async loading of the hand-painted FA-style snow albedo WebP (invokes `onReady` once decoded). */
+  preloadSnowAlbedo(onReady?: () => void) {
+    _ensureSnowAlbedoLoaded(onReady);
+  },
+
+  /** Whether the high-resolution FA-style snow albedo image is decoded and ready for 1:1 GPU compositing. */
+  hasSnowAlbedo(): boolean {
+    return _snowAlbedoReady && Boolean(_snowAlbedoImg);
+  },
+
+  /** Return the seamless 1024×1024 FA-style hand-painted snow albedo CanvasPattern (world-space 1:1) or null while loading. */
+  snowAlbedoPattern(ctx: any) {
+    if (!ctx || typeof ctx.createPattern !== 'function') return null;
+    if (!_snowAlbedoReady || !_snowAlbedoImg) {
+      _ensureSnowAlbedoLoaded();
+      return null;
+    }
+    let pat = _snowAlbedoPatCache.get(ctx);
+    if (pat !== undefined) return pat;
+    pat = ctx.createPattern(_snowAlbedoImg, 'repeat');
+    if (pat && typeof pat.setTransform === 'function' && typeof globalThis.DOMMatrix === 'function') {
+      // ~640px world period (crisp 100px-grid FA battlemap scale: painterly strokes, snow crust & diamond sparkles)
+      pat.setTransform(new globalThis.DOMMatrix().scale(0.62, 0.62));
+    }
+    _snowAlbedoPatCache.set(ctx, pat);
+    return pat;
+  },
+
+  /**
+   * One-time 512×512 RGB pixel cache of `snow-albedo.webp` (unboosted FA luminance) for
+   * pre-M2 `renderer.mts` compatibility (`& 511` / `<< 9` stride).
+   */
+  snowAlbedoPixels(): Uint8Array | null {
+    if (_snowAlbedoRgb512) return _snowAlbedoRgb512;
+    if (!_snowAlbedoReady || !_snowAlbedoImg || typeof document === 'undefined') return null;
+    try {
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = 512;
+      const g = cv.getContext('2d');
+      if (!g || typeof g.getImageData !== 'function') return null;
+      g.drawImage(_snowAlbedoImg, 0, 0, 512, 512);
+      const rgba = g.getImageData(0, 0, 512, 512).data;
+      const rgb = new Uint8Array(512 * 512 * 3);
+      for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+        rgb[j] = rgba[i];
+        rgb[j + 1] = rgba[i + 1];
+        rgb[j + 2] = rgba[i + 2];
+      }
+      _snowAlbedoRgb512 = rgb;
+      return rgb;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Full native-resolution (1024×1024) unboosted RGB pixel cache of `snow-albedo.webp`
+   * for crisp `scale = 1.0` CPU heightfield compositing without 512×512 downsampling.
+   */
+  snowAlbedoData(): { data: Uint8Array; size: number } | null {
+    if (_snowAlbedoFullData) return _snowAlbedoFullData;
+    if (!_snowAlbedoReady || !_snowAlbedoImg || typeof document === 'undefined') return null;
+    try {
+      const rawSize = Number(_snowAlbedoImg.naturalWidth || _snowAlbedoImg.width || 1024);
+      const size = rawSize >= 1024 ? 1024 : 512;
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = size;
+      const g = cv.getContext('2d');
+      if (!g || typeof g.getImageData !== 'function') return null;
+      g.drawImage(_snowAlbedoImg, 0, 0, size, size);
+      const rgba = g.getImageData(0, 0, size, size).data;
+      const rgb = new Uint8Array(size * size * 3);
+      for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+        rgb[j] = rgba[i];
+        rgb[j + 1] = rgba[i + 1];
+        rgb[j + 2] = rgba[i + 2];
+      }
+      _snowAlbedoFullData = { data: rgb, size };
+      return _snowAlbedoFullData;
+    } catch {
+      return null;
+    }
+  },
+
+  /** Expose seamless 512×512 snow wind/pillow surface fields for the 3D heightfield renderer. */
+  snowSurfaceMaps() {
+    return ensureSnowSurfaceMaps();
+  },
+
+  /** Fast cached pure-white silhouette cell from `_maskSnowAtlas` (no per-pixel shading) for heightfield elevation baking. */
+  snowSilhouette(kind: string, variant: number) {
+    const idx = KIND_BASE[kind] + variant;
+    const cached = _snowSilCache.get(idx);
+    if (cached) return cached;
+    this.ensure();
+    const maskAtlas = SNOW_KINDS.has(kind) ? ensureSnowMask() : _maskAtlas;
+    const { sx, sy } = cellOrigin(idx);
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = CELL;
+    const c = cv.getContext('2d');
+    c.drawImage(maskAtlas, sx, sy, CELL, CELL, 0, 0, CELL, CELL);
+    _snowSilCache.set(idx, cv);
+    return cv;
+  },
+
+  /**
+   * Compact 128×128 CPU alpha map (`Uint8Array`) for crisp zero-readback heightfield rasterization.
+   * Built ONCE per `(kind, variant)` (~16 KB each) via a reusable CPU-backed scratch canvas so
+   * first-step snow carving never triggers a 25–90 ms GPU→CPU `getImageData` stall!
+   */
+  snowSilhouetteData(kind: string, variant: number): { data: Uint8Array; size: number } {
+    const idx = KIND_BASE[kind] + variant;
+    const cached = _snowSilDataCache.get(idx);
+    if (cached) return cached;
+    this.ensure();
+    const maskAtlas = SNOW_KINDS.has(kind) ? ensureSnowMask() : _maskAtlas;
+    const { sx, sy } = cellOrigin(idx);
+    const S = 128;
+    if (!_silReadCanvas || !_silReadCtx) {
+      _silReadCanvas = document.createElement('canvas');
+      _silReadCanvas.width = _silReadCanvas.height = S;
+      _silReadCtx = _silReadCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    _silReadCtx.clearRect(0, 0, S, S);
+    _silReadCtx.drawImage(maskAtlas, sx, sy, CELL, CELL, 0, 0, S, S);
+    const rgba = _silReadCtx.getImageData(0, 0, S, S).data;
+    const alpha = new Uint8Array(S * S);
+    for (let i = 0; i < S * S; i++) alpha[i] = rgba[(i << 2) + 3];
+    const entry = { data: alpha, size: S };
+    _snowSilDataCache.set(idx, entry);
+    return entry;
+  },
+
+  /**
+   * Compact 128×128 CPU alpha map (`Uint8Array`) of the granular BLOOD mask (`_maskAtlas`)
+   * for zero-readback capillary blood absorption & micro-melting directly inside the 3D snow heightfield!
+   */
+  bloodSilhouetteData(kind: string, variant: number): { data: Uint8Array; size: number } {
+    const idx = KIND_BASE[kind] + variant;
+    const cached = _bloodSilDataCache.get(idx);
+    if (cached) return cached;
+    this.ensure();
+    const S = 128;
+    const { sx, sy } = cellOrigin(idx);
+    if (!_silReadCanvas || !_silReadCtx) {
+      _silReadCanvas = document.createElement('canvas');
+      _silReadCanvas.width = _silReadCanvas.height = S;
+      _silReadCtx = _silReadCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    _silReadCtx.clearRect(0, 0, S, S);
+    _silReadCtx.drawImage(_maskAtlas, sx, sy, CELL, CELL, 0, 0, S, S);
+    const rgba = _silReadCtx.getImageData(0, 0, S, S).data;
+    const alpha = new Uint8Array(S * S);
+    for (let i = 0; i < S * S; i++) alpha[i] = rgba[(i << 2) + 3];
+    const entry = { data: alpha, size: S };
+    _bloodSilDataCache.set(idx, entry);
+    return entry;
   },
 
   /**
@@ -2219,8 +2487,8 @@ export const BloodAtlas = {
     if (!tile) return null;
     pat = ctx.createPattern(tile, 'repeat');
     if (pat && typeof pat.setTransform === 'function' && typeof globalThis.DOMMatrix === 'function') {
-      // 0.65 world px per texel (~333 px period): crisp sparkling snow grain at both 100% and 200% zoom!
-      pat.setTransform(new globalThis.DOMMatrix().scale(0.65, 0.65));
+      // Natural scene-scale wind-swept snow pattern (~440px tile period: sweeping sastrugi waves, soft crust & fine powder)
+      pat.setTransform(new globalThis.DOMMatrix().scale(0.86, 0.86));
     }
     _snowWorldPatCache.set(ctx, pat);
     return pat;
@@ -2262,63 +2530,100 @@ export const BloodAtlas = {
     const isSnowPrint = material === 2 && (kind === 'footprint' || kind === 'pawprint' || kind === 'clawprint' || kind === 'hoofprint');
     const isSnowMound = material === 2 && !isSnowTrench && !isSnowPrint;
 
+    // Standard internal snow pass RGBs (so dark necrotic/lightning-scorch snow keeps its true tint instead of remapping to AO blue)
+    const rgbInt = (parsed.r << 16) | (parsed.g << 8) | parsed.b;
+    const isStdSnowPass = (
+      rgbInt === 0xffffff || rgbInt === 0xf2f6fc || rgbInt === 0xeef3fa || rgbInt === 0xe4ebf4 ||
+      rgbInt === 0xd8e0ec || rgbInt === 0xe8ecf2 || rgbInt === 0xdce8f6 || rgbInt === 0xc5d6ea ||
+      rgbInt === 0xdce4ee || rgbInt === 0x9aa4b4 || rgbInt === 0x121b2e || rgbInt === 0x242e3c ||
+      rgbInt === 0x384454 || rgbInt === 0x4a5666 || rgbInt === 0x58687c || rgbInt === 0x66768a ||
+      rgbInt === 0x76869a || rgbInt === 0x96a4b6 || rgbInt === 0xa4b2c4 ||
+      rgbInt === 0x8e98a6 || rgbInt === 0x8a94a2 || rgbInt === 0x92969e || rgbInt === 0x8892a0 ||
+      rgbInt === 0x909aa8 || rgbInt === 0x8c96a4 || rgbInt === 0xbcc4d0 || rgbInt === 0xb6beca ||
+      rgbInt === 0xc0c4cc || rgbInt === 0xb4bcc8 || rgbInt === 0xbec6d2 || rgbInt === 0xb8c0cc ||
+      rgbInt === 0xccd4e0 || rgbInt === 0xc8d0dc || rgbInt === 0xd0d4dc || rgbInt === 0xc6ceda ||
+      rgbInt === 0xced6e2 || rgbInt === 0xcad2de ||
+      rgbInt === 0x4a6286 || rgbInt === 0xeef4fc || rgbInt === 0x889cb8 || rgbInt === 0x546c8c ||
+      rgbInt === 0x5e7496 || rgbInt === 0x9eb0c8 || rgbInt === 0x666a72
+    );
     // Natural snow palette: crisp sunlit snow-white albedo (RGB 242..255) on crowns and cover
     // + cool glacial silver-blue half-shadows (scattered sky light within snow) on leeward slopes,
     // free of gray "concrete" or garish cyan.
     const isWarmBloody = parsed.r > parsed.b + 16 || parsed.g > parsed.b + 16;
+    const isTintedSnow = material === 2 && !isStdSnowPass && (
+      isWarmBloody || parsed.r < 208 || Math.abs(parsed.r - parsed.b) > 22 || Math.abs(parsed.g - parsed.b) > 22
+    );
     let snowParsed = parsed;
     let texStyle = 0;
     const rawLum = Math.max(0, Math.min(255, Math.round(0.299 * parsed.r + 0.587 * parsed.g + 0.114 * parsed.b)));
-    if (material === 2 && !isWarmBloody) {
+    if (material === 2 && !isTintedSnow) {
       texStyle = idx % 5;
       if (isSnowMound) {
         if (rawLum >= 250) {
           // crest (#ffffff): dazzling sunlit cornice crest of the snowdrift
           snowParsed = { r: 255, g: 255, b: 255, a: parsed.a };
+        } else if (rawLum < 36) {
+          // lv = 5 overShadow (#121b2e): clean cool overhanging shadow cast onto tokens and ground
+          snowParsed = { r: 20, g: 38, b: 72, a: parsed.a };
+        } else if (rawLum < 54) {
+          // lv = 5 ao (#242e3c): clean deep winter cast shadow of a towering barchan drift
+          snowParsed = { r: 26, g: 46, b: 84, a: parsed.a };
+        } else if (rawLum < 74) {
+          // lv = 4 ao (#384454): clean cool cast shadow of a shoulder-high snowdrift
+          snowParsed = { r: 44, g: 68, b: 108, a: parsed.a };
         } else if (rawLum < 95) {
-          // ao (#3e4856): cool winter ambient shadow at the base of the drift
-          snowParsed = { r: 130, g: 150, b: 182, a: parsed.a };
-        } else if (rawLum < 155) {
-          // bank / slope (#707e90..#7c8a9c): sculpted leeward drift slope (cool glacial bounce)
-          const t = Math.max(0, Math.min(1, (rawLum - 120) / 20));
-          snowParsed = {
-            r: Math.round(178 + t * 14),
-            g: Math.round(198 + t * 12),
-            b: Math.round(224 + t * 6),
-            a: parsed.a
-          };
+          // lv = 3 ao (#4a5666): fresh winter cast shadow at the base of a low drift
+          snowParsed = { r: 78, g: 106, b: 148, a: parsed.a };
+        } else if (rawLum < 110) {
+          // lv = 5 bank (#58687c): clean, luminous glacial-azure leeward wall of a towering drift
+          snowParsed = { r: 96, g: 136, b: 190, a: parsed.a };
+        } else if (rawLum < 124) {
+          // lv = 4 bank (#66768a): fresh glacial-blue leeward slope of a high snowdrift
+          snowParsed = { r: 122, g: 160, b: 206, a: parsed.a };
+        } else if (rawLum < 138) {
+          // lv = 3 bank (#76869a): airy sky-blue leeward slope of a low snowdrift
+          snowParsed = { r: 154, g: 186, b: 222, a: parsed.a };
+        } else if (rawLum < 160) {
+          // lv = 2 slope (snowTone.flatEdge): soft pastel ice-blue rim of flat snow cover
+          snowParsed = { r: 186, g: 208, b: 232, a: parsed.a };
+        } else if (rawLum < 170) {
+          // lv = 5 terrace (#96a4b6): mid-slope wind shoulder of a towering barchan
+          snowParsed = { r: 156, g: 188, b: 224, a: parsed.a };
         } else if (rawLum < 185) {
-          // terrace (#a8b4c4): intermediate wind terrace of a deep drift (lv = 5)
-          snowParsed = { r: 216, g: 230, b: 246, a: parsed.a };
+          // lv = 4 terrace (#a4b2c4): upper shoulder transition of a high drift
+          snowParsed = { r: 182, g: 208, b: 236, a: parsed.a };
         } else if (rawLum < 203) {
-          // lv = 1 (Light frost, #bcc6d4): fresh sparkling frosty snow
-          snowParsed = { r: 248, g: 251, b: 255, a: parsed.a };
+          // lv = 1 (Light frost, #b4bcc8..#c0c4cc): clean bright white snow patches
+          snowParsed = { r: 248, g: 252, b: 255, a: parsed.a };
         } else if (rawLum < 218) {
-          // lv = 2 (Medium cover, #ccd6e4): clean fluffy snow blanket
-          snowParsed = { r: 250, g: 253, b: 255, a: parsed.a };
+          // lv = 2 (Medium cover, #c6ceda..#d0d4dc): calm silky snow blanket
+          snowParsed = { r: 220, g: 232, b: 245, a: parsed.a };
         } else if (rawLum < 229) {
-          // lv = 3 (Low drift, #d8e0ec): bright snow plateau of a low drift
-          snowParsed = { r: 252, g: 254, b: 255, a: parsed.a };
+          // lv = 3 (Low drift, #d8e0ec): raised sunlit snow plateau of a low drift
+          snowParsed = { r: 230, g: 240, b: 250, a: parsed.a };
         } else if (rawLum < 238) {
-          // lv = 4 (High drift, #e2eaf4): sunlit dome of a high drift
-          snowParsed = { r: 254, g: 255, b: 255, a: parsed.a };
+          // lv = 4 (High drift, #e4ebf4): high sunlit dome of a deep drift
+          snowParsed = { r: 236, g: 244, b: 253, a: parsed.a };
+        } else if (rawLum < 245) {
+          // lv = 5 (Deep drift base plateau, #eef3fa): upper windward shoulder below the towering crown
+          snowParsed = { r: 232, g: 242, b: 252, a: parsed.a };
         } else {
-          // lv = 5 (Deep drift, #ecf2fa): radiant peak of a deep snow dune
-          snowParsed = { r: 255, g: 255, b: 255, a: parsed.a };
+          // lv = 5 overDome (#f2f6fc): towering silky snow crown rising above token height
+          snowParsed = { r: 246, g: 251, b: 255, a: parsed.a };
         }
       } else {
-        // Snow trenches and footprints: bright berm and cool silvery-ice walls/bed without dark grime
+        // Snow trenches and footprints: calibrated to Foundry lighting headroom (never blooms white under torches)
         if (parsed.r >= 240) {
-          snowParsed = { r: 253, g: 254, b: 255, a: parsed.a };
+          snowParsed = { r: 186, g: 194, b: 205, a: parsed.a };
         } else if (parsed.r < 135) {
-          // wall (#7c8ea8): shaded NW wall of the rut/print
-          snowParsed = { r: 160, g: 180, b: 208, a: parsed.a };
+          // wall (#7c8ea8): deep shaded NW wall of the rut/print
+          snowParsed = { r: 90, g: 110, b: 142, a: parsed.a };
         } else if (parsed.r < 165) {
-          // lip (#96a6bc): soft beveled rim of the print
-          snowParsed = { r: 186, g: 203, b: 225, a: parsed.a };
+          // lip (#96a6bc): sculpted beveled rim of the print
+          snowParsed = { r: 120, g: 138, b: 166, a: parsed.a };
         } else {
           // bed (#b4c2d4): compressed snow on the floor of the trench or footprint
-          snowParsed = { r: 206, g: 220, b: 238, a: parsed.a };
+          snowParsed = { r: 142, g: 158, b: 180, a: parsed.a };
         }
       }
     }
@@ -2341,9 +2646,9 @@ export const BloodAtlas = {
     }
     bctx.globalCompositeOperation = 'source-in';
     if (isSnowTrench || isSnowPrint) {
-      const isWall = !isWarmBloody && parsed.r >= 95 && parsed.r < 135;
-      const isLip = !isWarmBloody && parsed.r >= 135 && parsed.r < 165;
-      const isBed = !isWarmBloody && parsed.r >= 165 && parsed.r <= 215;
+      const isWall = !isTintedSnow && parsed.r >= 95 && parsed.r < 135;
+      const isLip = !isTintedSnow && parsed.r >= 135 && parsed.r < 165;
+      const isBed = !isTintedSnow && parsed.r >= 165 && parsed.r <= 215;
       if (isWall || isLip) {
         bctx.fillStyle = shadeHex(snowParsed, 0.00);
       } else if (isBed) {
@@ -2378,7 +2683,7 @@ export const BloodAtlas = {
       ctx.globalAlpha = mat.detailAlpha;
       ctx.drawImage(_detailAtlas, sx, sy, CELL, CELL, 0, 0, CELL, CELL);
     } else if (isSnowMound || isSnowTrench || isSnowPrint) {
-      applySnowSurfaceTexture(ctx, snowParsed, rawLum, idx, isSnowTrench, isSnowPrint, texStyle);
+      applySnowSurfaceTexture(ctx, snowParsed, rawLum, idx, isSnowTrench, isSnowPrint, texStyle, isTintedSnow);
     }
 
     // Wet specular highlights — only for glossy non-snow materials (blood)

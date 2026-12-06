@@ -4,19 +4,19 @@ const MODULE_ID = 'showstopper';
 const COMPACT_THRESHOLD = 1_000_000;
 const DAMAGE_TYPE_COLORS: Record<string, string> = {
   acid: '#84cc16',
-  bludgeoning: '#94a3b8',
+  bludgeoning: '#8c857b',
   cold: '#38bdf8',
   fire: '#f97316',
   force: '#e879f9',
   lightning: '#60a5fa',
   necrotic: '#a78bfa',
-  piercing: '#cbd5e1',
+  piercing: '#7f93ad',
   poison: '#4ade80',
   psychic: '#f472b6',
-  radiant: '#facc15',
-  slashing: '#fca5a5',
+  radiant: '#eab308',
+  slashing: '#f87171',
   thunder: '#818cf8',
-  unknown: '#94a3b8'
+  unknown: '#8c857b'
 };
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
@@ -37,7 +37,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   static DEFAULT_OPTIONS = {
     id: 'showstopper-stats',
     tag: 'div',
-    classes: ['ss-stats-app'],
+    classes: ['showstopper-app', 'ss-stats-app'],
     position: { width: 960, height: 640 },
     window: {
       title: 'showstopper.Stats.Title',

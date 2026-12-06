@@ -402,8 +402,8 @@ export class BloodStore {
     // material: only blood (0/omitted) and snow (2) are supported
     const m = Number(p.m) === 2 ? 2 : 0;
     if (m === 2) stain.m = 2;
-    // snow level (1 light frost, 2 medium cover, 3..5 low/high/deep 3D drift): only for m=2
-    if (m === 2 && Number.isInteger(p.lv) && p.lv >= 1 && p.lv <= 5) stain.lv = p.lv;
+    // snow level (1..15: light frost -> 5 ft towering snowdrift, 3 levels ≈ 1 ft): only for m=2
+    if (m === 2 && Number.isInteger(p.lv) && p.lv >= 1 && p.lv <= 7) stain.lv = p.lv;
     // footprint subtype (1 animal paw, 2 claws, 3 hoof; 0/omitted = boot/foot): only for STAIN.FOOTPRINT
     if (stain.t === STAIN.FOOTPRINT && Number.isInteger(p.fp) && p.fp >= 1 && p.fp <= 3) stain.fp = p.fp;
     return stain;
@@ -564,6 +564,25 @@ export class BloodStore {
     }
   }
 
+  /** Broadcast & persist mutations that were already applied locally with `{ broadcast: false, persist: false }`. */
+  syncDeferredBatch({ replace = null, remove = null } = {}) {
+    const rNext = Array.isArray(replace) ? replace : [];
+    const rIds = rNext.map(s => s.i);
+    const kill = Array.isArray(remove) ? remove : [];
+    if (!rNext.length && !kill.length) return;
+    const sockRemove = rIds.length && kill.length
+      ? [...rIds, ...kill]
+      : (rIds.length ? rIds : kill);
+    const payload: any = { from: game.user.id, sceneId: this.sceneId };
+    if (rNext.length) {
+      payload.replace = rNext;
+      payload.add = rNext;
+    }
+    if (sockRemove.length) payload.remove = sockRemove;
+    emitAll('blood:apply', payload);
+    if (game.user.isGM) this._schedulePersist();
+  }
+
   remove(ids, { broadcast = true, persist = true } = {}) {
     this._warnReadOnly();
     if (!ids?.length || !this.stains.length) return;
@@ -587,21 +606,28 @@ export class BloodStore {
       removed.push(id);
     }
     if (!removed.length) return;
-    // Compact only starting from the first removed index `minIdx` (instead of a full filter from 0):
-    // removing recent stains near the tail of a 100k-element array runs in O(1)
-    let w = minIdx;
-    for (let r = minIdx; r < this.stains.length; r++) {
-      const st = this.stains[r];
-      if (!kill.has(st.i)) {
-        this.stains[w] = st;
-        this._idxById.set(st.i, w);
-        w++;
+    // Fast path when every stain was removed (e.g. clearMaterial on single-material scene)
+    if (removed.length >= this.stains.length) {
+      this.stains.length = 0;
+      this._maxS = 0;
+      needRecalcMaxS = false;
+    } else {
+      // Compact only starting from the first removed index `minIdx` (instead of a full filter from 0):
+      // removing recent stains near the tail of a 100k-element array runs in O(1)
+      let w = minIdx;
+      for (let r = minIdx; r < this.stains.length; r++) {
+        const st = this.stains[r];
+        if (!kill.has(st.i)) {
+          this.stains[w] = st;
+          this._idxById.set(st.i, w);
+          w++;
+        }
       }
+      this.stains.length = w;
     }
-    this.stains.length = w;
     if (needRecalcMaxS) this._recalcMaxS();
 
-    this._renderer?.removeStains(removed);
+    this._renderer?.removeStains(removed, { trackReplace: removed.length <= 64 });
     if (broadcast) emitAll('blood:apply', { from: game.user.id, sceneId: this.sceneId, remove: removed });
     if (persist && game.user.isGM) this._schedulePersist();
     this._changed('remove', removed);

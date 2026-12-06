@@ -203,11 +203,11 @@ class RText extends RSprite {
 }
 
 class RGraphics extends RNode {
-  constructor() { super(); this._ops = []; this._fill = null; this._line = null; }
-  clear() { this._ops = []; this._fill = null; this._line = null; }
-  lineStyle(w, c, a) { this._line = { w, c, a: a ?? 1 }; }
-  beginFill(c, a) { this._fill = { c, a: a ?? 1 }; }
-  endFill() { this._ops.push({ op: 'end' }); }
+  constructor() { super(); this._ops = []; }
+  clear() { this._ops = []; }
+  lineStyle(w, c, a) { this._ops.push({ op: 'line', w, c, a: a ?? 1 }); }
+  beginFill(c, a) { this._ops.push({ op: 'fill', c, a: a ?? 1 }); }
+  endFill() { this._ops.push({ op: 'endFill' }); }
   moveTo(x, y) { this._ops.push({ op: 'm', x, y }); }
   lineTo(x, y) { this._ops.push({ op: 'l', x, y }); }
   closePath() { this._ops.push({ op: 'close' }); }
@@ -215,21 +215,47 @@ class RGraphics extends RNode {
   drawEllipse(x, y, rw, rh) { this._ops.push({ op: 'ell', x, y, rw, rh }); }
   drawPolygon(...pts) { this._ops.push({ op: 'poly', pts: pts.flat() }); }
   drawSelf(g) {
-    // Replay: m/l/poly/circ/ell into path, end → fill+stroke with current styles
+    let curFill = null;
+    let curLine = null;
+    let hasPath = false;
     const flush = () => {
-      if (this._fill) { g.globalAlpha *= 1; g.fillStyle = cssColor(this._fill.c, this._fill.a); g.fill(); }
-      if (this._line) { g.strokeStyle = cssColor(this._line.c, this._line.a); g.lineWidth = this._line.w; g.stroke(); }
+      if (!hasPath) return;
+      if (curFill) { g.fillStyle = cssColor(curFill.c, curFill.a); g.fill(); }
+      if (curLine && curLine.w > 0) { g.strokeStyle = cssColor(curLine.c, curLine.a); g.lineWidth = curLine.w; g.stroke(); }
       g.beginPath();
+      hasPath = false;
     };
     g.beginPath();
     for (const o of this._ops) {
-      if (o.op === 'end') flush();
-      else if (o.op === 'm') g.moveTo(o.x, o.y);
-      else if (o.op === 'l') g.lineTo(o.x, o.y);
-      else if (o.op === 'close') g.closePath();
-      else if (o.op === 'circ') g.arc(o.x, o.y, Math.max(0.01, o.r), 0, Math.PI * 2);
-      else if (o.op === 'ell') g.ellipse(o.x, o.y, Math.max(0.01, o.rw), Math.max(0.01, o.rh), 0, 0, Math.PI * 2);
-      else if (o.op === 'poly') { const p = o.pts; if (p.length >= 4) { g.moveTo(p[0], p[1]); for (let i = 2; i + 1 < p.length; i += 2) g.lineTo(p[i], p[i + 1]); g.closePath(); } }
+      if (o.op === 'line') { flush(); curLine = o.w > 0 ? { w: o.w, c: o.c, a: o.a } : null; }
+      else if (o.op === 'fill') { flush(); curFill = { c: o.c, a: o.a }; }
+      else if (o.op === 'endFill') { flush(); curFill = null; }
+      else if (o.op === 'm') { g.moveTo(o.x, o.y); hasPath = true; }
+      else if (o.op === 'l') { g.lineTo(o.x, o.y); hasPath = true; }
+      else if (o.op === 'close') { g.closePath(); }
+      else if (o.op === 'circ') {
+        flush();
+        g.arc(o.x, o.y, Math.max(0.01, o.r), 0, Math.PI * 2);
+        hasPath = true;
+        flush();
+      }
+      else if (o.op === 'ell') {
+        flush();
+        g.ellipse(o.x, o.y, Math.max(0.01, o.rw), Math.max(0.01, o.rh), 0, 0, Math.PI * 2);
+        hasPath = true;
+        flush();
+      }
+      else if (o.op === 'poly') {
+        flush();
+        const p = o.pts;
+        if (p.length >= 4) {
+          g.moveTo(p[0], p[1]);
+          for (let i = 2; i + 1 < p.length; i += 2) g.lineTo(p[i], p[i + 1]);
+          g.closePath();
+          hasPath = true;
+          flush();
+        }
+      }
     }
     flush();
   }

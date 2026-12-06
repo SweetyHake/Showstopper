@@ -137,3 +137,41 @@
 .inventory-notification.fade-out {
   animation: notificationExit 0.3s ease-in forwards;
 }
+
+/* dnd5e 6.1 multi-rarity (`system.rarities`) gradient highlight */
+.ss-rarity-gradient-text {
+  background-image: var(--ss-rarity-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.ss-rarity-gradient-input {
+  background-image: var(--ss-rarity-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  caret-color: var(--ss-rarity-caret, var(--color-text-primary));
+}
+
+.inventory-notification.is-multi-rarity {
+  border-color: transparent;
+  background:
+    linear-gradient(135deg, rgba(30, 30, 30, 0.95) 0%, rgba(20, 20, 20, 0.95) 100%) padding-box,
+    var(--ss-rarity-gradient) border-box;
+}
+
+.inventory-notification.is-multi-rarity .item-icon {
+  border-color: transparent;
+  background:
+    linear-gradient(180deg, #3a373d 0%, #242228 100%) padding-box,
+    var(--ss-rarity-gradient) border-box;
+}
+
+.inventory-notification.is-multi-rarity .item-name {
+  text-shadow: none;
+}

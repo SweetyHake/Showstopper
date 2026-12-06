@@ -1,5 +1,15 @@
 # Changelog
 
+## 14.6.0
+
+- Add native 3D Canvas (`levels-3d-preview`) integration: 3D camera sweeps and shakes, 3D token animations and hit-flashes, 3D projected blood decals and ballistic spray particles, 3D floating damage numbers, and `libWrapper` registration for shared hooks (`createScrollingText`, `moveMany`, `_prepareKeyboardMovementUpdates`, `cycleTokens`)
+- Add Immersive Lighting & Vision: soft light edges, photometric falloff curve, peripheral vision post-filter with creature vision profiles, outdoor light spill, Token-Eye preview, and unified Lighting & Fog configuration window
+- Add Smooth UI Scroll for Foundry VTT interfaces with dedicated configuration dialog
+- Add Boundless UX integration (character pins, cinematic camera flight, fog brush, and points of interest)
+- Add Automated Animations ranged projectile sync for attack animations and collateral blood splashes on nearby tokens
+- Redesign the Roll Statistics window in Showstopper's unified dark and light UI design system
+- Refine blood system, door lighting, soft fog, token movement, damage numbers, and inventory notifications
+
 ## 14.5.0
 
 - Add Soft Fog of War visibility filter with live preview and merged Fog & Lighting settings dialog

@@ -67,6 +67,7 @@ export const BLOOD_SETTING_SECTIONS = [
             { key: 'rainWash', type: 'checkbox' },
             { key: 'tone', type: 'select', choices: TONE_CHOICES },
             { key: 'damageProfiles', type: 'checkbox' },
+            { key: 'noBloodTypes', type: 'text' },
             { key: 'backSplash', type: 'checkbox' },
             { key: 'castOff', type: 'checkbox' },
             { key: 'wallDrips', type: 'checkbox' }
@@ -77,6 +78,7 @@ export const BLOOD_SETTING_SECTIONS = [
         icon: 'fas fa-eye',
         fields: [
             { key: 'bloodied', type: 'checkbox' },
+            { key: 'nearbySplash', type: 'checkbox' },
             { key: 'corpseImprints', type: 'checkbox' },
             { key: 'particles', type: 'checkbox' },
             { key: 'stepPuffs', type: 'checkbox' },

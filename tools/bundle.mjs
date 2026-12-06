@@ -27,12 +27,15 @@ const FREE_JS_ENTRIES = [
     './scripts/animations/attack-triggers.mjs',
     './scripts/animations/token-movement.mjs',
     './scripts/general/smooth-camera.mjs',
+    './scripts/general/smooth-scroll.mjs',
     './scripts/general/soft-fog.mjs',
     './scripts/general/door-lighting.mjs',
+    './scripts/general/immersive-vision.mjs',
     './scripts/vignette/vignette.js',
     './scripts/general/damage-numbers.mjs',
     './scripts/general/inventory-notifications.mjs',
     './scripts/blood/entry.mjs',
+    './scripts/integrations/boundless-ux/index.mjs',
 ];
 
 const FREE_CSS_ENTRIES = [
@@ -41,6 +44,8 @@ const FREE_CSS_ENTRIES = [
     './styles/vignette.css',
     './styles/stats.css',
     './styles/blood.css',
+    './styles/boundless-integration.css',
+    './styles/smooth-ui.css',
 ];
 
 const PLUS_JS_ENTRIES = [

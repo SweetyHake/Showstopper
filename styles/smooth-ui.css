@@ -1,0 +1,113 @@
+/* Showstopper Smooth UI — window minimize/close, HUD, context menu, and tooltip transitions */
+
+@keyframes ss-hud-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ss-hud-col-open {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ss-ctx-open {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.application.ss-window-dragging,
+.window-app.ss-window-dragging {
+  transition: none !important;
+  user-select: none;
+  contain: layout style;
+}
+
+.application.ss-window-dragging > .window-content,
+.window-app.ss-window-dragging > .window-content {
+  pointer-events: none !important;
+}
+
+body.ss-scrollbar-dragging {
+  user-select: none !important;
+}
+
+/* Silky minimize / maximize / close transitions (preserves Foundry's _awaitTransition contract) */
+body.ss-smooth-windows .application.minimizing {
+  transition:
+    max-height 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    max-width 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 170ms ease-out;
+}
+
+body.ss-smooth-windows .application.minimizing[style*="max-height: 0"] {
+  opacity: 0;
+}
+
+body.ss-smooth-windows .application.maximizing {
+  transition:
+    max-height 230ms cubic-bezier(0.22, 1, 0.36, 1),
+    max-width 230ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Token / Tile / Drawing HUD: animate opacity on root (preserve canvas inline scale) and pop columns */
+body.ss-smooth-windows .placeable-hud {
+  animation: ss-hud-fade 140ms ease-out backwards;
+}
+
+body.ss-smooth-windows .placeable-hud > .col {
+  animation: ss-hud-col-open 160ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+/* Context menu pop-in */
+body.ss-smooth-windows #context-menu {
+  transform-origin: top center;
+  animation: ss-ctx-open 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+/* Snappier, springy tooltip reveal (replaces core's slow 500ms linear opacity fade) */
+body.ss-smooth-windows #tooltip {
+  transform: translate3d(0, 4px, 0) scale(0.98);
+  transition:
+    opacity 120ms ease-out,
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+body.ss-smooth-windows #tooltip.active {
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity 150ms ease-out,
+    transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Respect OS reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  body.ss-smooth-windows .placeable-hud,
+  body.ss-smooth-windows .placeable-hud > .col,
+  body.ss-smooth-windows #context-menu {
+    animation: none !important;
+  }
+
+  body.ss-smooth-windows .application.minimizing,
+  body.ss-smooth-windows .application.maximizing,
+  body.ss-smooth-windows #tooltip,
+  body.ss-smooth-windows #tooltip.active {
+    transition-duration: 0.01ms !important;
+    transform: none !important;
+  }
+}

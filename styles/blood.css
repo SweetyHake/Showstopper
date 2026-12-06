@@ -14,10 +14,12 @@
   top: 0;
   left: 0;
   z-index: 55;
+  box-sizing: border-box;
   pointer-events: none;
   border: 1px dashed var(--ss-blood-paint);
   border-radius: 50%;
   box-shadow: 0 0 0 1px var(--ss-shadow-25), inset 0 0 0 1px var(--ss-shadow-25);
+  transform: translate(-50%, -50%);
 }
 
 .ss-blood-brush-ring--erase {
@@ -195,19 +197,25 @@
   background: var(--ss-danger-bg);
 }
 
-/* --- 2b. Contextual Snow depth strip (Plus only: + auto, 1..5) --- */
+/* --- 2b. Contextual Snow depth strip (Plus only: + auto, 1..7) --- */
+
+.ss-blood-hud__snow-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
 
 .ss-blood-hud__snow-bar {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 3px;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
 }
 
 .ss-blood-hud__snow-btn {
   height: 26px;
-  min-width: 26px;
+  min-width: 0;
   min-height: 26px;
-  min-inline-size: 26px;
+  min-inline-size: 0;
   min-block-size: 26px;
   padding: 0;
   display: inline-flex;

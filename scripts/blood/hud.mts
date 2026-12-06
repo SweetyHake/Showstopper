@@ -19,7 +19,7 @@ import { MODULE_ID } from '../config.mjs';
 import { parseColor } from './colors.mjs';
 import { BRUSH_ELEV_MIN, BRUSH_ELEV_MAX } from './elevation.mjs';
 import { BloodSettingsApp } from './settings-app.mjs';
-import { hasSnowAdapter, onSnowAdapter } from './snow-bridge.mjs';
+import { hasSnowAdapter, onSnowAdapter, MAX_SNOW_LEVEL } from './snow-bridge.mjs';
 
 const L = (key) => game.i18n.localize(`${MODULE_ID}.blood.hud.${key}`);
 
@@ -60,7 +60,9 @@ const SNOW_DEPTH_ITEMS: Array<{ depth: number; key: string; icon?: string; label
   { depth: 2, key: 'lv2', label: '2' },
   { depth: 3, key: 'lv3', label: '3' },
   { depth: 4, key: 'lv4', label: '4' },
-  { depth: 5, key: 'lv5', label: '5' }
+  { depth: 5, key: 'lv5', label: '5' },
+  { depth: 6, key: 'lv6', label: '6' },
+  { depth: 7, key: 'lv7', label: '7' }
 ];
 
 const _ALL_PRESET_COLORS = new Set(
@@ -171,7 +173,8 @@ export function createBrushHUD(ctx) {
   modesRow.append(bloodModeBtn, snowModeBtn, eraseModeBtn);
   body.appendChild(modesRow);
 
-  /* --- 2b. Contextual Snow depth strip (Plus only, when Snow active) --- */
+  /* --- 2b. Contextual Snow depth strip (Plus only, when Snow active): Auto + 1..5 ft presets + exact 1..15 layer slider --- */
+  const snowToolsWrap = el('div', 'ss-blood-hud__snow-wrap');
   const snowTools = el('div', 'ss-blood-hud__snow-bar');
   snowTools.setAttribute('role', 'toolbar');
   const snowDepthBtns: any[] = [];
@@ -190,7 +193,8 @@ export function createBrushHUD(ctx) {
     snowTools.appendChild(btn);
     snowDepthBtns.push(btn);
   }
-  body.appendChild(snowTools);
+  snowToolsWrap.appendChild(snowTools);
+  body.appendChild(snowToolsWrap);
 
   /* --- 2c. Icon-labeled flat sliders with manual numeric inputs (Size, Density, Opacity %) --- */
   const slidersWrap = el('div', 'ss-blood-hud__sliders');
@@ -478,10 +482,11 @@ export function createBrushHUD(ctx) {
     eraseModeBtn.dataset.tooltip = eraseLabel;
     eraseModeBtn.setAttribute('aria-pressed', String(isErase));
 
-    // Contextual snow depth strip (Plus only)
-    snowTools.style.display = (snowAvail && !isErase && isSnow) ? '' : 'none';
+    // Contextual snow depth strip (Plus only: Auto +1 and layers 1..7)
+    const showSnowDepth = snowAvail && !isErase && isSnow;
+    snowToolsWrap.style.display = showSnowDepth ? '' : 'none';
     snowTools.setAttribute('aria-label', snowLabel);
-    const curDepth = clamp(Math.round(Number(p.snowDepth) || 0), 0, 5);
+    const curDepth = clamp(Math.round(Number(p.snowDepth) || 0), 0, MAX_SNOW_LEVEL);
     for (const btn of snowDepthBtns) {
       const d = Number(btn.dataset.snowDepth);
       const key = btn.dataset.snowKey;
@@ -537,7 +542,7 @@ export function createBrushHUD(ctx) {
     noWashBtn.setAttribute('aria-pressed', String(Boolean(p.noWash)));
 
     snowSkirtBtn.style.display = (snowAvail && isSnow && !isErase) ? '' : 'none';
-    const skirtApplicable = curDepth >= 3;
+    const skirtApplicable = curDepth === 0 || curDepth >= 3;
     snowSkirtBtn.setAttribute('aria-label', L('snowSkirt'));
     snowSkirtBtn.dataset.tooltip = L('snowSkirtTip');
     snowSkirtBtn.setAttribute('aria-pressed', String(Boolean(p.snowSkirt) && skirtApplicable));
@@ -546,7 +551,7 @@ export function createBrushHUD(ctx) {
     eraseMatBtn.style.display = (isErase && snowAvail) ? '' : 'none';
     const eraseMatLabel = L('eraseOnlyMat').replace('{material}', subName);
     eraseMatBtn.setAttribute('aria-label', eraseMatLabel);
-    eraseMatBtn.dataset.tooltip = `${eraseMatLabel} — ${L('eraseMatOnly')}`;
+    eraseMatBtn.dataset.tooltip = `${eraseMatLabel}, ${L('eraseMatOnly')}`;
     eraseMatBtn.setAttribute('aria-pressed', String(Boolean(p.eraseMatOnly)));
 
     // Bottom bar right controls

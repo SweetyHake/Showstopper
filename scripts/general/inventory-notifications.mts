@@ -1,7 +1,8 @@
 /**
- * Showstopper Inventory+ (Foundry VTT v14+, dnd5e / pf2e / sf2e):
+ * Showstopper Inventory+ (Foundry VTT v14+, dnd5e / pf2e):
  *  - Floating notifications when the player's assigned actor gains or loses items;
- *  - Rarity color highlights for item names in actor/item sheets and hover tooltips;
+ *  - Rarity color highlights (including multi-rarity gradients from dnd5e 6.1 `system.rarities`)
+ *    for item names in actor/item sheets and hover tooltips;
  *  - Subtle dark icon backdrop gradient for item portraits.
  */
 
@@ -11,13 +12,12 @@ const SETTING_NS = "inventoryNotifications";
 const BACKDROP_STYLE_ID = "ss-inventory-backdrop-style";
 const CONTAINER_ID = "inventory-notifications-container";
 
-const SUPPORTED_SYSTEMS = new Set(["dnd5e", "pf2e", "sf2e"]);
+const SUPPORTED_SYSTEMS = new Set(["dnd5e", "pf2e"]);
 
 const LS = (key: string) => `${MODULE_ID}.InventoryNotifications.${key}`;
 
-function isPf2eFamily(): boolean {
-  const id = game.system?.id;
-  return id === "pf2e" || id === "sf2e";
+function isPf2e(): boolean {
+  return game.system?.id === "pf2e";
 }
 
 function isSupportedSystem(): boolean {
@@ -38,7 +38,7 @@ const DND5E_RARITY_KEYS: readonly RarityKey[] = ["common", "uncommon", "rare", "
 const PF2E_RARITY_KEYS: readonly RarityKey[] = ["common", "uncommon", "rare", "unique"];
 
 function activeRarityKeys(): readonly RarityKey[] {
-  return isPf2eFamily() ? PF2E_RARITY_KEYS : DND5E_RARITY_KEYS;
+  return isPf2e() ? PF2E_RARITY_KEYS : DND5E_RARITY_KEYS;
 }
 
 const DEFAULT_RARITY_PALETTE: Readonly<Record<RarityKey, string>> = Object.freeze({
@@ -123,7 +123,7 @@ function normalizeRarityKey(raw: unknown): RarityKey | null {
 
 function isTrackableItem(item: any): boolean {
   if (!item) return false;
-  if (isPf2eFamily()) {
+  if (isPf2e()) {
     if (typeof item.isOfType === "function") return Boolean(item.isOfType("physical"));
     return PF2E_PHYSICAL_TYPES.has(String(item.type ?? "").toLowerCase());
   }
@@ -132,18 +132,47 @@ function isTrackableItem(item: any): boolean {
 }
 
 function isUnidentifiedForUser(item: any): boolean {
-  if (!isPf2eFamily() || game.user?.isGM) return false;
-  if (item?.isIdentified === false) return true;
-  return item?.system?.identification?.status === "unidentified";
+  if (game.user?.isGM) return false;
+  if (isPf2e()) {
+    if (item?.isIdentified === false) return true;
+    return item?.system?.identification?.status === "unidentified";
+  }
+  return item?.system?.identified === false;
 }
 
-function readItemRarity(item: any): RarityKey | null {
-  if (!item || isUnidentifiedForUser(item)) return null;
-  const raw = item.system?.rarity
-    ?? item.system?.traits?.rarity
-    ?? item.rarity
-    ?? null;
-  return normalizeRarityKey(raw);
+/**
+ * Read item rarity keys in canonical ascending order:
+ *  - dnd5e 6.1+: `system.rarities` (Set<string> / string[]), supporting multi-rarity items
+ *  - dnd5e <= 6.0 / pf2e: single `system.rarity` or `system.traits.rarity`
+ */
+function readItemRarities(item: any): RarityKey[] {
+  if (!item || isUnidentifiedForUser(item)) return [];
+  const found = new Set<RarityKey>();
+
+  const rawSet = item.system?.rarities;
+  if (rawSet && (rawSet instanceof Set || Array.isArray(rawSet) || typeof rawSet[Symbol.iterator] === "function")) {
+    for (const entry of rawSet) {
+      const k = normalizeRarityKey(entry);
+      if (k) found.add(k);
+    }
+  }
+
+  if (!found.size) {
+    const raw = item.system?.rarity
+      ?? item.system?.traits?.rarity
+      ?? item.rarity
+      ?? null;
+    const k = normalizeRarityKey(raw);
+    if (k) found.add(k);
+  }
+
+  if (!found.size) return [];
+  const order = activeRarityKeys();
+  return [...found].sort((a, b) => {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
 }
 
 function readItemDisplayName(item: any): string {
@@ -196,6 +225,49 @@ function resolveDisplayColor(key: RarityKey): string {
   return color;
 }
 
+function buildRarityGradient(rarities: readonly RarityKey[], angleDeg = 90): string {
+  const palette = getPalette();
+  const colors = rarities.map(k => palette[k]);
+  return `linear-gradient(${angleDeg}deg, ${colors.join(", ")})`;
+}
+
+function clearRarityStyle(el: any): void {
+  if (!el || !el.dataset?.ssRaritySig) return;
+  el.style.color = "";
+  el.style.removeProperty("--ss-rarity-gradient");
+  el.style.removeProperty("--ss-rarity-caret");
+  el.classList.remove("ss-rarity-gradient-text", "ss-rarity-gradient-input");
+  delete el.dataset.ssRaritySig;
+}
+
+function applyRarityStyle(el: any, rarities: readonly RarityKey[]): void {
+  if (!el) return;
+  if (!rarities.length) {
+    clearRarityStyle(el);
+    return;
+  }
+  const palette = getPalette();
+  const colors = rarities.map(k => (rarities.length === 1 ? resolveDisplayColor(k) : palette[k]));
+  const sig = `${rarities.join(",")}|${colors.join(",")}`;
+  if (el.dataset.ssRaritySig === sig) return;
+
+  if (rarities.length === 1) {
+    el.style.removeProperty("--ss-rarity-gradient");
+    el.style.removeProperty("--ss-rarity-caret");
+    el.classList.remove("ss-rarity-gradient-text", "ss-rarity-gradient-input");
+    el.style.color = colors[0];
+  } else {
+    const grad = buildRarityGradient(rarities, 90);
+    el.style.color = "";
+    el.style.setProperty("--ss-rarity-gradient", grad);
+    el.style.setProperty("--ss-rarity-caret", colors[0]);
+    const isInput = String(el.tagName || "").toUpperCase() === "INPUT";
+    el.classList.toggle("ss-rarity-gradient-input", isInput);
+    el.classList.toggle("ss-rarity-gradient-text", !isInput);
+  }
+  el.dataset.ssRaritySig = sig;
+}
+
 function syncIconBackdropStyle(): void {
   const existing = document.getElementById(BACKDROP_STYLE_ID);
   if (!isBackdropOn()) {
@@ -222,7 +294,7 @@ interface ItemSnapshot {
   name: string;
   img: string;
   quantity: number;
-  rarity: RarityKey | null;
+  rarities: RarityKey[];
 }
 
 class InventoryNotificationFeed {
@@ -268,7 +340,7 @@ class InventoryNotificationFeed {
         name: readItemDisplayName(item),
         img: readItemDisplayImg(item),
         quantity: readItemQuantity(item),
-        rarity: readItemRarity(item)
+        rarities: readItemRarities(item)
       });
     }
     this._snapshots.set(actor.id, snap);
@@ -292,7 +364,7 @@ class InventoryNotificationFeed {
         name: readItemDisplayName(live),
         img: readItemDisplayImg(live),
         quantity: qty,
-        rarity: readItemRarity(live)
+        rarities: readItemRarities(live)
       });
       this.captureActor(actor);
     }, 500);
@@ -312,7 +384,7 @@ class InventoryNotificationFeed {
         name: readItemDisplayName(item),
         img: readItemDisplayImg(item),
         quantity: displayQty,
-        rarity: readItemRarity(item)
+        rarities: readItemRarities(item)
       });
     }
     this.captureActor(actor);
@@ -341,17 +413,17 @@ class InventoryNotificationFeed {
       name: readItemDisplayName(item),
       img: readItemDisplayImg(item),
       quantity: Math.abs(delta),
-      rarity: readItemRarity(item)
+      rarities: readItemRarities(item)
     });
     this.captureActor(actor);
   }
 
-  pushToast({ action, name, img, quantity, rarity }: {
+  pushToast({ action, name, img, quantity, rarities }: {
     action: "gained" | "lost";
     name: string;
     img: string;
     quantity: number;
-    rarity: RarityKey | null;
+    rarities: RarityKey[];
   }): void {
     if (!isNotificationsOn()) return;
     const cleanName = name.replace(/\s*\[[^\]]*\]/g, "").trim();
@@ -379,17 +451,23 @@ class InventoryNotificationFeed {
     toast.dataset.itemName = cleanName;
     toast.dataset.action = action;
 
-    const borderHex = rarity ? getPalette()[rarity] : null;
-    if (borderHex) {
-      toast.style.borderColor = borderHex;
-      toast.style.setProperty("--rarity-color", borderHex);
+    const palette = getPalette();
+    const multi = rarities.length > 1;
+    const primaryHex = rarities.length ? palette[rarities[rarities.length - 1]] : null;
+    if (multi) {
+      toast.classList.add("is-multi-rarity");
+      toast.style.setProperty("--ss-rarity-gradient", buildRarityGradient(rarities, 135));
+      if (primaryHex) toast.style.setProperty("--rarity-color", primaryHex);
+    } else if (primaryHex) {
+      toast.style.borderColor = primaryHex;
+      toast.style.setProperty("--rarity-color", primaryHex);
     }
 
     const icon = document.createElement("img");
     icon.className = "item-icon";
     icon.src = img || "icons/svg/item-bag.svg";
     icon.alt = cleanName;
-    if (borderHex) icon.style.borderColor = borderHex;
+    if (!multi && primaryHex) icon.style.borderColor = primaryHex;
 
     const info = document.createElement("div");
     info.className = "item-info";
@@ -403,6 +481,7 @@ class InventoryNotificationFeed {
     const nameEl = document.createElement("span");
     nameEl.className = "item-name";
     nameEl.textContent = cleanName;
+    if (multi) applyRarityStyle(nameEl, rarities);
 
     info.append(actionEl, nameEl);
 
@@ -456,28 +535,18 @@ function highlightActorSheet(root: any, actor: any): void {
     if (!id) continue;
     const item = actor.items.get(id);
     if (!isTrackableItem(item)) continue;
-    const key = readItemRarity(item);
-    if (!key) continue;
-    const color = resolveDisplayColor(key);
+    const rarities = readItemRarities(item);
     const title = row.querySelector(ACTOR_ROW_TITLE_SELECTOR);
-    if (title && title.dataset.ssRarityColor !== color) {
-      title.style.color = color;
-      title.dataset.ssRarityColor = color;
-    }
+    if (title) applyRarityStyle(title, rarities);
   }
 }
 
 function highlightItemSheet(root: any, item: any): void {
   if (!isColorizeOn() || !root || !item) return;
   if (!isTrackableItem(item)) return;
-  const key = readItemRarity(item);
-  if (!key) return;
-  const color = resolveDisplayColor(key);
+  const rarities = readItemRarities(item);
   const title = root.querySelector(ITEM_SHEET_TITLE_SELECTOR);
-  if (title && title.dataset.ssRarityColor !== color) {
-    title.style.color = color;
-    title.dataset.ssRarityColor = color;
-  }
+  if (title) applyRarityStyle(title, rarities);
 }
 
 class TooltipRarityObserver {
@@ -526,11 +595,10 @@ class TooltipRarityObserver {
     fromUuid(uuid).then((doc: any) => {
       if (seq !== this._requestSeq || !tipEl.isConnected) return;
       if (!isTrackableItem(doc)) return;
-      const key = readItemRarity(doc);
-      if (!key) return;
-      const color = resolveDisplayColor(key);
+      const rarities = readItemRarities(doc);
+      if (!rarities.length) return;
       for (const el of targets) {
-        if (el.isConnected) el.style.color = color;
+        if (el.isConnected) applyRarityStyle(el, rarities);
       }
     }).catch(() => { /* invalid or unreachable UUID */ });
   }
@@ -696,9 +764,9 @@ Hooks.once("ready", () => {
       if (actor) _feed.captureActor(actor);
     }
   });
-});
 
-// Support both ApplicationV2 (dnd5e / modern pf2e) and ApplicationV1 sheets (pf2e)
-Hooks.on("renderApplicationV2", handleRenderedSheet);
-Hooks.on("renderActorSheet", handleRenderedSheet);
-Hooks.on("renderItemSheet", handleRenderedSheet);
+  // Support both ApplicationV2 (dnd5e / modern pf2e) and ApplicationV1 sheets (pf2e)
+  Hooks.on("renderApplicationV2", handleRenderedSheet);
+  Hooks.on("renderActorSheet", handleRenderedSheet);
+  Hooks.on("renderItemSheet", handleRenderedSheet);
+});

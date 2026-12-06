@@ -11,8 +11,45 @@ import { resolveLevel } from './elevation.mjs';
 export const TAU = Math.PI * 2;
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const round1 = (v) => Math.round(v * 10) / 10;
-/** Read a setting with a silent fallback (pre-ready world / unregistered keys). */
+const _settingCache = new Map();
+let _settingHooksBound = false;
+const SETTING_CACHE_TTL_MS = 1000;
+function _bindSettingCacheHooks() {
+    if (_settingHooksBound)
+        return;
+    const H = globalThis.Hooks;
+    if (typeof H?.on !== 'function')
+        return;
+    _settingHooksBound = true;
+    const clearPrefix = `${MODULE_ID}.`;
+    H.on('updateSetting', (setting) => {
+        if (!setting?.key || String(setting.key).startsWith(clearPrefix))
+            _settingCache.clear();
+    });
+    H.on('closeSettingsConfig', () => { _settingCache.clear(); });
+}
+/** Read a setting with a silent fallback (pre-ready world / unregistered keys).
+ *  In a live browser session (`game.ready`), caches values briefly (1s TTL, invalidated
+ *  immediately on `updateSetting` / `closeSettingsConfig`) so hot movement hooks never
+ *  pay Foundry v14's DataModel `settings.get` overhead dozens of times per step. */
 export function settingGet(key, fallback) {
+    const g = globalThis.game;
+    if (typeof globalThis.window !== 'undefined' && g?.ready === true) {
+        _bindSettingCacheHooks();
+        const hit = _settingCache.get(key);
+        const now = performance.now();
+        if (hit && now - hit.at < SETTING_CACHE_TTL_MS) {
+            return hit.val ?? fallback;
+        }
+        try {
+            const raw = g.settings.get(MODULE_ID, key);
+            _settingCache.set(key, { val: raw, at: now });
+            return raw ?? fallback;
+        }
+        catch {
+            return fallback;
+        }
+    }
     try {
         return game.settings.get(MODULE_ID, key) ?? fallback;
     }
@@ -134,6 +171,82 @@ export function wallRayHit(x0, y0, ang, maxD, levelOrId = null) {
     }
     catch {
         return null;
+    }
+}
+/**
+ * Whether a physical blood-spray segment between two scene points is blocked by a
+ * solid wall or closed door on `levelOrId` (non-blocking movement walls, open doors,
+ * and the passable side of one-way walls let spray pass through). Respects `bloodWallsBlock`.
+ */
+export function isSplashBlockedByWall(x0, y0, x1, y1, levelOrId = null) {
+    if (!settingGet('bloodWallsBlock', true))
+        return false;
+    try {
+        const dx = x1 - x0, dy = y1 - y0;
+        if (dx * dx + dy * dy < 1)
+            return false;
+        const lvl = resolveLevel(levelOrId);
+        const lvlId = typeof levelOrId === 'string' && levelOrId
+            ? levelOrId
+            : (typeof lvl?.id === 'string' && lvl.id ? lvl.id : null);
+        // Prefer Foundry v14's native quadtree move collision backend (handles doors, one-way walls,
+        // thresholds, and multi-level walls natively); fall back to exact segment checks when absent.
+        const backend = globalThis.CONFIG?.Canvas?.polygonBackends?.move;
+        if (backend && typeof backend.testCollision === 'function') {
+            try {
+                const opts = { type: 'move', mode: 'any' };
+                if (lvl)
+                    opts.level = lvl;
+                return Boolean(backend.testCollision({ x: x0, y: y0 }, { x: x1, y: y1 }, opts));
+            }
+            catch { /* fall through to manual wall segment scan */ }
+        }
+        const walls = canvas.walls?.placeables;
+        if (!walls?.length)
+            return false;
+        for (const w of walls) {
+            const doc = w?.document;
+            if (!doc || doc.disabled)
+                continue;
+            if (doc.move === 0)
+                continue; // ethereal / sight-only walls do not block liquid spray
+            if ((Number(doc.door) || 0) > 0 && Number(doc.ds) === 1)
+                continue; // open door
+            if (lvl && typeof doc.includedInLevel === 'function') {
+                if (!doc.includedInLevel(lvl))
+                    continue;
+            }
+            else if (lvlId) {
+                if (typeof doc.level === 'string' && doc.level && doc.level !== lvlId)
+                    continue;
+                if (doc.levels?.size && !doc.levels.has(lvlId))
+                    continue;
+            }
+            const c = doc.c;
+            if (!Array.isArray(c) || c.length < 4)
+                continue;
+            const dir = Number(doc.dir) || 0;
+            if (dir === 1 || dir === 2) {
+                // Match Foundry's orient2dFast(A, B, origin): LEFT(1) blocks orient > 0, RIGHT(2) blocks orient < 0
+                const orient = (c[1] - y0) * (c[2] - x0) - (c[0] - x0) * (c[3] - y0);
+                if (dir === 1 && orient <= 0)
+                    continue;
+                if (dir === 2 && orient >= 0)
+                    continue;
+            }
+            const ex = c[2] - c[0], ey = c[3] - c[1];
+            const den = dx * ey - dy * ex;
+            if (Math.abs(den) < 1e-9)
+                continue;
+            const t = ((c[0] - x0) * ey - (c[1] - y0) * ex) / den;
+            const u = ((c[0] - x0) * dy - (c[1] - y0) * dx) / den;
+            if (t > 0.02 && t < 0.98 && u >= 0 && u <= 1)
+                return true;
+        }
+        return false;
+    }
+    catch {
+        return false;
     }
 }
 export const SNOW_WEATHER_RE = /snow|blizzard|flurr|sleet|winter|ice.?storm|permafrost|снег|метель|вьюг|буран|пург|мороз/i;

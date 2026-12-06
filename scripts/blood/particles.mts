@@ -37,6 +37,7 @@ import { emitAll, registerSocketHandler } from '../core/socket-manager.mjs';
 import { Rng } from './rng.mjs';
 import { BloodAtlas } from './textures.mjs';
 import { isLevelVisible, levelBaseElevation } from './elevation.mjs';
+import { is3DCanvasSceneReady, spawnBloodParticles3D } from '../integrations/levels-3d.mjs';
 
 const MAX_PARTICLES = 30_000;
 // Uint16 index limit: max quads per single batch. Container 0 fills EXACTLY up to
@@ -217,6 +218,9 @@ export function spawnBurstLocal(payload: any = {}) {
   if (!_enabled() || !canvas?.ready) return;
   if (payload.sceneId && canvas.scene?.id && payload.sceneId !== canvas.scene.id) return;
   if (payload.level && !isLevelVisible(payload.level)) return;
+  if (is3DCanvasSceneReady()) {
+    spawnBloodParticles3D(payload);
+  }
   _spawnBurst(payload);
   _ensureTicker();
 }
@@ -231,6 +235,9 @@ export function spawnBurstLocal(payload: any = {}) {
 export function spawnStepPuff({ x, y, color = '#a51414d8', material = 0, seed = 1, size = 40, dir = null, elevation = null, level = null }: any = {}) {
   if (!_enabled() || !canvas?.ready) return;
   if (level && !isLevelVisible(level)) return;
+  if (is3DCanvasSceneReady() && (material | 0) === 0) {
+    spawnBloodParticles3D({ x, y, color, size, dir, elevation, isStepPuff: true });
+  }
   if (!_ensureTexture()) return;
   const puffElev = Number.isFinite(Number(elevation)) ? Number(elevation) : levelBaseElevation(level);
   const rng = new Rng((seed | 0) || 1);

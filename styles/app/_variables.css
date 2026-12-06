@@ -45,9 +45,16 @@
   --ss-color-text-subtle: #a58e7c;                 /* hints, disabled */
   --ss-accent: var(--color-border-highlight, #ff6400); /* interactive ONLY */
   --ss-accent-contrast: #ffffff;                   /* text/icon ON accent */
+  --ss-color-success: #50cd67;
+  --ss-success-bg: rgba(80, 205, 103, 0.15);       /* nat20 / success pill tint */
   --ss-color-warning: #e9a03a;
+  --ss-warning-bg: rgba(233, 160, 58, 0.16);       /* crit / warning pill tint */
   --ss-color-error: #e93a3a;
+  --ss-color-error-text: #f06a6a;                  /* high-contrast error text on plum surfaces */
   --ss-danger-bg: rgba(233, 58, 58, 0.12);         /* active eraser / danger tint */
+  --ss-danger-border: rgba(233, 58, 58, 0.35);     /* subtle danger border */
+  --ss-accent-border: rgba(255, 128, 0, 0.4);      /* soft accent border for active tiles */
+  --ss-bg-sticky: #12101a;                         /* opaque plum surface for sticky table headers */
   --ss-inset-bg: rgba(0, 0, 0, 0.25);              /* recessed groups (fieldset) */
 
   /* ====== blood & snow (blood system) ====== */
@@ -61,6 +68,7 @@
   --ss-scrollbar-thumb-hover: #5a554f;
 
   /* ====== shadows ====== */
+  --ss-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.2), 0 1px 2px rgba(0, 0, 0, 0.15);
   --ss-shadow-elevated: 0 4px 12px rgba(0, 0, 0, 0.3), 0 2px 4px rgba(0, 0, 0, 0.2);
   --ss-shadow-25: rgba(0, 0, 0, 0.25);             /* general-purpose alpha shadow */
 }
@@ -81,15 +89,23 @@
   --ss-color-text-secondary: #4a4640;
   /* subtle darkened from #7a756d: sat at ~3.7:1 on #eae7e3 (below 4.5 for small text) */
   --ss-color-text-subtle: #6b665e;
+  --ss-color-success: #208030;
+  --ss-success-bg: rgba(32, 128, 48, 0.12);
   --ss-color-warning: #9a6a1a;  /* dark-theme #e9a03a only gives ~2:1 on light surfaces */
+  --ss-warning-bg: rgba(154, 106, 26, 0.14);
   --ss-color-error: #cc2222;
+  --ss-color-error-text: #b91c1c;
   --ss-danger-bg: rgba(204, 34, 34, 0.1);
+  --ss-danger-border: rgba(204, 34, 34, 0.3);
+  --ss-accent-border: rgba(255, 100, 0, 0.35);
+  --ss-bg-sticky: #eae7e3;
   --ss-inset-bg: rgba(0, 0, 0, 0.05);
   --ss-accent-contrast: #ffffff;
   --ss-blood-paint: #b0362c;
   --ss-snow-ring: #1e6fb8;
   --ss-snow-ring-halo: rgba(18, 24, 36, 0.55);
   /* elevated: light-theme counterpart with lower alpha for a softer shadow */
+  --ss-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
   --ss-shadow-elevated: 0 4px 12px rgba(0, 0, 0, 0.12), 0 2px 4px rgba(0, 0, 0, 0.08);
   --ss-shadow-25: rgba(0, 0, 0, 0.15);
   --ss-scrollbar-track: #e0ddd8;

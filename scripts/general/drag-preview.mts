@@ -17,6 +17,7 @@
 
 import { MODULE_ID, FALLBACK_IMAGE, localize, isRealImage } from '../player-portraits/constants.mjs';
 import { registerAPI } from '../core/runtime.mjs';
+import { is3DCanvasActive, get3DCanvasElement } from '../integrations/levels-3d.mjs';
 import {
   buildPlainBody,
   buildRingBase,
@@ -521,6 +522,12 @@ export class DragPreviewManager {
   _updateDropFeedback(e, actor = this.draggedActor) {
     if (!canvas.ready || !actor) return;
 
+    if (is3DCanvasActive()) {
+      // In 3D Canvas, PIXI `#board` is hidden; keep the HTML cursor ghost visible instead of building an invisible 2D sprite.
+      if (this.dragGhost) this.dragGhost.style.opacity = "";
+      return;
+    }
+
     if (!this._dropPreviewCtx && !this._dropPreviewStarting) {
       this._dropPreviewStarting = true;
       // Store the promise for our `getTokenDocument` patch: a fast drop awaits this
@@ -1007,7 +1014,9 @@ export class DragPreviewManager {
     try {
       if (!canvas.ready || !event || !actor?.uuid) return;
 
-      const canvasEl = canvas.app.canvas ?? canvas.app.view;
+      const canvasEl = (is3DCanvasActive() ? get3DCanvasElement() : null)
+        ?? canvas.app.canvas
+        ?? canvas.app.view;
       const canvasRect = canvasEl.getBoundingClientRect();
 
       if (

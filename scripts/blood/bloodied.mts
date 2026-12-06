@@ -17,6 +17,7 @@
 
 import { MODULE_ID } from '../config.mjs';
 import { hashStr, mintSeed, Rng } from './rng.mjs';
+import { parseColor, toHex8, mixHex } from './colors.mjs';
 import { sceneWeatherInfo } from './util.mjs';
 
 const STAMP_POOL_COUNT = 20;
@@ -31,6 +32,7 @@ const PENDING_BLOOD_TTL_MS = 2500;
 
 export const TOKEN_BLOOD_FLAG = 'tokenBlood';
 export const TOKEN_BLOOD_SEED_FLAG = 'tokenBloodSeed';
+export const TOKEN_BLOOD_COLOR_FLAG = 'tokenBloodColor';
 
 /* ------------------------ wound severity curve ------------------------ */
 
@@ -901,8 +903,26 @@ class WoundCoatSprite extends PIXI.Sprite {
 /* ------------------------- persistent token blood state ------------------------- */
 
 const _activeCoats = new WeakMap<object, WoundCoatSprite>();
-const _pendingBlood = new Map<string, { value: number; seed: string | null; at: number }>();
+const _pendingBlood = new Map<string, { value: number; seed: string | null; color: string | null; clearColor: boolean; at: number }>();
 const _writeSeq = new Map<string, number>();
+const _writeLocks = new Map<string, Promise<void>>();
+
+function _normalizeHex8(color: any): string | null {
+  if (!color) return null;
+  if (typeof color === 'string') {
+    const parsed = parseColor(color);
+    return parsed ? toHex8(parsed) : null;
+  }
+  if (typeof color === 'object' && Number.isFinite(Number(color.r)) && Number.isFinite(Number(color.g)) && Number.isFinite(Number(color.b))) {
+    return toHex8({
+      r: Number(color.r),
+      g: Number(color.g),
+      b: Number(color.b),
+      a: Number.isFinite(Number(color.a)) ? Number(color.a) : DEFAULT_BLOOD_OPACITY
+    });
+  }
+  return null;
+}
 
 function _clampBlood(v: number): number {
   const n = Number(v);
@@ -969,9 +989,57 @@ function _readFlagSeed(target: any): string | undefined {
   return s ? s : undefined;
 }
 
+function _readFlagColor(target: any): string | undefined {
+  if (!target) return undefined;
+  let raw: any;
+  try {
+    if (typeof target.getFlag === 'function') raw = target.getFlag(MODULE_ID, TOKEN_BLOOD_COLOR_FLAG);
+    else raw = target.flags?.[MODULE_ID]?.[TOKEN_BLOOD_COLOR_FLAG];
+  } catch {
+    return undefined;
+  }
+  if (typeof raw !== 'string') return undefined;
+  return _normalizeHex8(raw) ?? undefined;
+}
+
+function _inFlightPending(carrier: any) {
+  const key = _carrierKey(carrier);
+  if (!key || !_writeLocks.has(key)) return null;
+  const p = _pendingBlood.get(key);
+  return (p && Date.now() - p.at < PENDING_BLOOD_TTL_MS) ? p : null;
+}
+
+/** Read the persisted blood coat color (#rrggbbaa) of a token or actor, or null if using own blood color. */
+export function getTokenBloodColor(tokenOrDoc: any): string | null {
+  const { doc, actor, carrier } = _resolveBloodCarrier(tokenOrDoc);
+  if (!carrier) return null;
+  const inFlight = _inFlightPending(carrier);
+  if (inFlight) return inFlight.value > 0 && !inFlight.clearColor ? inFlight.color : null;
+  const primary = _readFlagColor(carrier);
+  if (primary !== undefined) return primary;
+  if (doc && carrier === actor) {
+    const fallback = _readFlagColor(doc);
+    if (fallback !== undefined) return fallback;
+  }
+  return null;
+}
+
+function _ownTokenHex8(tokenOrDoc: any): string | null {
+  try {
+    const fn = (globalThis as any).showstopper?.blood?.tokenColor;
+    if (typeof fn === 'function') {
+      const res = fn(tokenOrDoc);
+      if (res && typeof res === 'object') return _normalizeHex8(res);
+    }
+  } catch { /* noop */ }
+  return null;
+}
+
 function _readStoredBloodSeed(tokenOrDoc: any): string | undefined {
   const { doc, actor, carrier } = _resolveBloodCarrier(tokenOrDoc);
   if (!carrier) return undefined;
+  const inFlight = _inFlightPending(carrier);
+  if (inFlight) return inFlight.value > 0 ? (inFlight.seed ?? undefined) : undefined;
   const primary = _readFlagSeed(carrier);
   if (primary !== undefined) return primary;
   if (doc && carrier === actor) {
@@ -995,6 +1063,8 @@ export function getTokenBloodSeed(tokenOrDoc: any): string {
 export function getTokenBlood(tokenOrDoc: any): number {
   const { doc, actor, carrier } = _resolveBloodCarrier(tokenOrDoc);
   if (!carrier) return 0;
+  const inFlight = _inFlightPending(carrier);
+  if (inFlight) return inFlight.value;
   const primary = _readFlagLevel(carrier);
   if (primary !== undefined) return primary;
   if (doc && carrier === actor) {
@@ -1009,8 +1079,10 @@ export function getTokenBlood(tokenOrDoc: any): number {
  * independent of the bleeding HP threshold, scaled by damage share and damage profile.
  */
 export function computeHitBloodGain(impact: number, dead = false, profileVol = 1): number {
+  const numVol = Number(profileVol);
+  if (Number.isFinite(numVol) && numVol <= 0) return 0;
   const clampedImpact = Math.max(0, Math.min(1, Number(impact) || 0));
-  const volK = Math.max(0.35, Number(profileVol) || 1);
+  const volK = Math.max(0.35, Number.isFinite(numVol) ? numVol : 1);
   const base = Math.max(0.125, clampedImpact * 1.15) * volK;
   return dead ? Math.max(base, 0.35) : base;
 }
@@ -1026,53 +1098,78 @@ function _refreshCarrierVisuals(doc: any, actor: any, token: any, animate = true
   if (liveTok) updateTokenWoundCoat(liveTok, { animate });
 }
 
-async function _writeBloodFlags(target: any, level: number, seed: string | null): Promise<void> {
+async function _writeBloodFlags(
+  target: any,
+  level: number,
+  seed: string | null,
+  color: string | null = null,
+  clearColor = false
+): Promise<void> {
   if (!target) return;
   if (level <= 0) {
     const hasLevel = _readFlagLevel(target) !== undefined;
     const hasSeed = _readFlagSeed(target) !== undefined;
-    if (!hasLevel && !hasSeed) return;
+    const hasColor = _readFlagColor(target) !== undefined;
+    if (!hasLevel && !hasSeed && !hasColor) return;
     if (typeof target.update === 'function') {
       const patch: Record<string, null> = {};
       if (hasLevel) patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_FLAG}`] = null;
       if (hasSeed) patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_SEED_FLAG}`] = null;
+      if (hasColor) patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_COLOR_FLAG}`] = null;
       await target.update(patch);
       return;
     }
     if (typeof target.unsetFlag === 'function') {
-      if (hasLevel) await target.unsetFlag(MODULE_ID, TOKEN_BLOOD_FLAG);
-      if (hasSeed) await target.unsetFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG);
+      const ops: Promise<any>[] = [];
+      if (hasLevel) ops.push(target.unsetFlag(MODULE_ID, TOKEN_BLOOD_FLAG));
+      if (hasSeed) ops.push(target.unsetFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG));
+      if (hasColor) ops.push(target.unsetFlag(MODULE_ID, TOKEN_BLOOD_COLOR_FLAG));
+      await Promise.all(ops);
       return;
     }
     if (target.flags?.[MODULE_ID]) {
       delete target.flags[MODULE_ID][TOKEN_BLOOD_FLAG];
       delete target.flags[MODULE_ID][TOKEN_BLOOD_SEED_FLAG];
+      delete target.flags[MODULE_ID][TOKEN_BLOOD_COLOR_FLAG];
     }
     return;
   }
 
   const writeSeed = Boolean(seed && _readFlagSeed(target) !== seed);
+  const unsetColor = Boolean(clearColor && _readFlagColor(target) !== undefined);
+  const writeColor = Boolean(!clearColor && color && _readFlagColor(target) !== color);
   if (typeof target.update === 'function') {
     const patch: Record<string, any> = { [`flags.${MODULE_ID}.${TOKEN_BLOOD_FLAG}`]: level };
     if (writeSeed) patch[`flags.${MODULE_ID}.${TOKEN_BLOOD_SEED_FLAG}`] = seed;
+    if (unsetColor) patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_COLOR_FLAG}`] = null;
+    else if (writeColor) patch[`flags.${MODULE_ID}.${TOKEN_BLOOD_COLOR_FLAG}`] = color;
     await target.update(patch);
     return;
   }
   if (typeof target.setFlag === 'function') {
-    await target.setFlag(MODULE_ID, TOKEN_BLOOD_FLAG, level);
-    if (writeSeed) await target.setFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG, seed);
+    const ops: Promise<any>[] = [target.setFlag(MODULE_ID, TOKEN_BLOOD_FLAG, level)];
+    if (writeSeed) ops.push(target.setFlag(MODULE_ID, TOKEN_BLOOD_SEED_FLAG, seed));
+    if (unsetColor && typeof target.unsetFlag === 'function') ops.push(target.unsetFlag(MODULE_ID, TOKEN_BLOOD_COLOR_FLAG));
+    else if (writeColor) ops.push(target.setFlag(MODULE_ID, TOKEN_BLOOD_COLOR_FLAG, color));
+    await Promise.all(ops);
     return;
   }
   target.flags = target.flags ?? {};
   target.flags[MODULE_ID] = {
     ...(target.flags[MODULE_ID] ?? {}),
     [TOKEN_BLOOD_FLAG]: level,
-    ...(writeSeed ? { [TOKEN_BLOOD_SEED_FLAG]: seed } : {})
+    ...(writeSeed ? { [TOKEN_BLOOD_SEED_FLAG]: seed } : {}),
+    ...(writeColor ? { [TOKEN_BLOOD_COLOR_FLAG]: color } : {})
   };
+  if (unsetColor) delete target.flags[MODULE_ID][TOKEN_BLOOD_COLOR_FLAG];
 }
 
-/** Set a token's persisted blood coat level (0..1, GM only). */
-export async function setTokenBlood(tokenOrDoc: any, amount: number): Promise<number> {
+/** Set a token's persisted blood coat level (0..1, GM only) and optional blood color (#rrggbbaa or null to reset). */
+export async function setTokenBlood(
+  tokenOrDoc: any,
+  amount: number,
+  { color = undefined }: { color?: any } = {}
+): Promise<number> {
   if (!game?.user?.isGM) return getTokenBlood(tokenOrDoc);
   const { doc, actor, carrier, token } = _resolveBloodCarrier(tokenOrDoc);
   if (!carrier) return 0;
@@ -1080,24 +1177,45 @@ export async function setTokenBlood(tokenOrDoc: any, amount: number): Promise<nu
   const clamped = _clampBlood(amount);
   const key = _carrierKey(carrier);
   const pending = key ? _pendingBlood.get(key) : null;
-  const freshPendingSeed = pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS ? pending.seed : null;
+  const freshPending = pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS ? pending : null;
   const seed = clamped > 0
-    ? (_readStoredBloodSeed(tokenOrDoc) ?? freshPendingSeed ?? String(mintSeed()))
+    ? (_readStoredBloodSeed(tokenOrDoc) ?? freshPending?.seed ?? String(mintSeed()))
+    : null;
+  const inheritedClearColor = Boolean(freshPending?.clearColor && color === undefined);
+  const resetColor = color === null || inheritedClearColor;
+  const explicitColor = resetColor ? null : _normalizeHex8(color);
+  const nextColor = clamped > 0
+    ? (resetColor ? null : (explicitColor ?? freshPending?.color ?? getTokenBloodColor(tokenOrDoc) ?? null))
     : null;
 
+  const prevLock = key ? _writeLocks.get(key) : null;
+  let seq = 0;
+  let releaseLock: (() => void) | null = null;
   if (key) {
-    _pendingBlood.set(key, { value: clamped, seed, at: Date.now() });
-    _writeSeq.set(key, (_writeSeq.get(key) ?? 0) + 1);
+    _pendingBlood.set(key, { value: clamped, seed, color: nextColor, clearColor: resetColor, at: Date.now() });
+    seq = (_writeSeq.get(key) ?? 0) + 1;
+    _writeSeq.set(key, seq);
+    const lockPromise = new Promise<void>((res) => { releaseLock = res; });
+    _writeLocks.set(key, lockPromise);
   }
-  const seq = key ? _writeSeq.get(key) : 0;
 
   try {
-    await _writeBloodFlags(carrier, clamped, seed);
+    // Serialize concurrent writes per carrier without adding an extra microtask when idle:
+    // if an older write is still in flight, wait for it and skip obsolete intermediate states.
+    if (prevLock) {
+      await prevLock;
+      if (key && _writeSeq.get(key) !== seq) return _pendingBlood.get(key)?.value ?? clamped;
+    }
+    await _writeBloodFlags(carrier, clamped, seed, nextColor, resetColor);
     if (key && _writeSeq.get(key) !== seq) return _pendingBlood.get(key)?.value ?? clamped;
     if (clamped <= 0 && doc && carrier !== doc) {
-      await _writeBloodFlags(doc, 0, null);
+      await _writeBloodFlags(doc, 0, null, null, false);
     }
   } catch { /* noop */ }
+  finally {
+    if (key && _writeSeq.get(key) === seq) _writeLocks.delete(key);
+    releaseLock?.();
+  }
 
   _refreshCarrierVisuals(doc, actor, token, true);
   return clamped;
@@ -1107,7 +1225,7 @@ export async function setTokenBlood(tokenOrDoc: any, amount: number): Promise<nu
 export async function addTokenBlood(
   tokenOrDoc: any,
   delta: number,
-  { minFloor = 0 }: { minFloor?: number } = {}
+  { minFloor = 0, color = undefined }: { minFloor?: number; color?: any } = {}
 ): Promise<number> {
   if (!game?.user?.isGM) return getTokenBlood(tokenOrDoc);
   const { carrier } = _resolveBloodCarrier(tokenOrDoc);
@@ -1115,15 +1233,37 @@ export async function addTokenBlood(
 
   const key = _carrierKey(carrier);
   const pending = key ? _pendingBlood.get(key) : null;
-  const base = (pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS)
-    ? pending.value
-    : getTokenBlood(tokenOrDoc);
+  const freshPending = pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS ? pending : null;
+  const base = freshPending ? freshPending.value : getTokenBlood(tokenOrDoc);
 
   const add = Math.max(0, Number(delta) || 0);
   const floor = Math.max(0, Math.min(1, Number(minFloor) || 0));
   const next = _clampBlood(Math.max(base + add, floor));
-  if (next <= base + 0.0005) return base;
-  return setTokenBlood(tokenOrDoc, next);
+
+  const incomingColor = _normalizeHex8(color);
+  const currentColor = freshPending
+    ? (freshPending.clearColor ? null : freshPending.color)
+    : (getTokenBloodColor(tokenOrDoc) ?? null);
+
+  let blendedColor: string | undefined;
+  if (incomingColor) {
+    if (base <= 0.001) {
+      blendedColor = incomingColor;
+    } else {
+      const existing = currentColor ?? _ownTokenHex8(tokenOrDoc);
+      if (!existing || existing === incomingColor) {
+        blendedColor = incomingColor;
+      } else {
+        const effectiveAdd = Math.max(add, next - base);
+        const mixWeight = Math.max(0.15, Math.min(0.85, effectiveAdd / Math.max(0.001, base + effectiveAdd)));
+        blendedColor = mixHex(existing, incomingColor, mixWeight);
+      }
+    }
+  }
+
+  const colorChanged = Boolean(blendedColor && blendedColor !== currentColor && add >= 0.06);
+  if (next <= base + 0.0005 && !colorChanged) return base;
+  return setTokenBlood(tokenOrDoc, Math.max(base, next), blendedColor ? { color: blendedColor } : {});
 }
 
 /** Gradually reduce persisted blood coat (0..1) on a token (GM only, coalesced with hits). */
@@ -1163,14 +1303,6 @@ function isOverlaySettingEnabled(): boolean {
   }
 }
 
-function isTokenBloodSuppressed(token: any): boolean {
-  try {
-    return token?.document?.getFlag?.(MODULE_ID, 'bloodDisabled') === true;
-  } catch {
-    return false;
-  }
-}
-
 function hasExternalTokenBlood(): boolean {
   try {
     if (!game.modules?.get?.('splatter')?.active) return false;
@@ -1184,6 +1316,11 @@ function hasExternalTokenBlood(): boolean {
 }
 
 function resolvePigmentForToken(token: any): { r: number; g: number; b: number; a: number } {
+  const storedHex = getTokenBloodColor(token);
+  if (storedHex) {
+    const parsed = parseColor(storedHex);
+    if (parsed) return parsed;
+  }
   try {
     const fn = (globalThis as any).showstopper?.blood?.tokenColor;
     if (typeof fn === 'function') {
@@ -1197,8 +1334,10 @@ function resolvePigmentForToken(token: any): { r: number; g: number; b: number; 
 function updateTokenWoundCoat(token: any, { animate = true } = {}): void {
   if (!token?.mesh || token.destroyed) return;
 
+  // `bloodDisabled` ("Does Not Bleed") only prevents the creature from bleeding itself
+  // in `events.mts`; external blood splashed onto a construct/skeleton from nearby kills
+  // or applied via API should still render on its silhouette until washed off.
   const allowed = isOverlaySettingEnabled()
-    && !isTokenBloodSuppressed(token)
     && !token.document?.hidden
     && !hasExternalTokenBlood();
 
@@ -1268,6 +1407,7 @@ export function registerBloodiedOverlay(): void {
 export function teardownBloodied(): void {
   _pendingBlood.clear();
   _writeSeq.clear();
+  _writeLocks.clear();
   for (const token of canvas?.tokens?.placeables ?? []) {
     const coat = _activeCoats.get(token);
     if (coat) {

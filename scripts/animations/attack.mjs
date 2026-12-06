@@ -20,6 +20,8 @@
  */
 import { getSocket, registerSocketHandler } from "../core/socket-manager.mjs";
 import { registerAPI } from "../core/runtime.mjs";
+import { is3DCanvasActive, shake3DCamera, save3DCameraState, restore3DCameraState, focus3DCameraOnTokens } from "../integrations/levels-3d.mjs";
+import { AARangedSyncSession, clearRangedTimingCache, disposeAllRangedSyncSessions, registerRemoteCueHandlers, waitForExtraTargetAAImpact } from "./aa-ranged-sync.mjs";
 /* -------------------------------------------------------------------------- */
 /* Configuration & Asset Tables                                               */
 /* -------------------------------------------------------------------------- */
@@ -293,7 +295,7 @@ function notifyAATicketWaiters(attackerId) {
     for (const wake of waiters)
         wake();
 }
-function waitForAATicket(attackerId, maxWaitMs = 90) {
+export function waitForAATicket(attackerId, maxWaitMs = 90) {
     if (!attackerId)
         return Promise.resolve();
     const alreadyPending = _pendingAATickets.some((t) => !t.claimed && !t.settled && t.attackerId === attackerId);
@@ -378,6 +380,57 @@ function claimAATicket(attackerId, item, delivery) {
     }
     return ticket;
 }
+function buildRangedAAOutcome(ctx, token2, attackState) {
+    if (attackState === "fumble")
+        return { abort: true };
+    const isVisualHit = (st) => st !== "miss" && st !== "fumble";
+    const hitTargets = [];
+    if (token2 && isVisualHit(attackState))
+        hitTargets.push(token2);
+    for (const extra of ctx?.extraTargets ?? []) {
+        if (extra?.target && isVisualHit(extra.attackState ?? attackState)) {
+            hitTargets.push(extra.target);
+        }
+    }
+    const primaryHit = isVisualHit(attackState);
+    return {
+        isHit: primaryHit,
+        target: token2,
+        hitTargets,
+        forceMiss: hitTargets.length === 0
+    };
+}
+function scheduleRangedAARelease(ctx, token2, attackState, baseWaitMs, drawOrAimMs) {
+    const sync = ctx?.aaRangedSync ?? null;
+    if (!ctx?.hasAA || !ctx.aaTicket || !sync)
+        return baseWaitMs;
+    const outcome = buildRangedAAOutcome(ctx, token2, attackState);
+    const fireRelease = () => {
+        ctx.aaTicketReleaseTimer = null;
+        sync.markReleased();
+        ctx.aaTicket?.release(outcome);
+    };
+    if (outcome.abort) {
+        ctx.aaTicket.release(outcome);
+        return baseWaitMs;
+    }
+    const leadToLaunch = sync.estimate.leadToLaunchMs;
+    const choreoToLaunch = baseWaitMs + drawOrAimMs;
+    if (choreoToLaunch >= leadToLaunch) {
+        const delayMs = Math.round(choreoToLaunch - leadToLaunch);
+        if (delayMs <= 8) {
+            fireRelease();
+        }
+        else {
+            ctx.aaTicketReleaseTimer = setTimeout(fireRelease, delayMs);
+        }
+        return baseWaitMs;
+    }
+    // AA needs longer than baseWait + draw/aim before projectile leaves shooter:
+    // release AA immediately so it runs concurrently with the draw/aim hold!
+    fireRelease();
+    return Math.round(Math.min(baseWaitMs, Math.max(0, leadToLaunch - drawOrAimMs)));
+}
 function syncAAReleaseWithChoreo(ctx, targetToken, isHit, baseWaitMs, choreoEventOffsetMs, aaEventOffsetMs) {
     if (!ctx?.hasAA || !ctx.aaTicket)
         return baseWaitMs;
@@ -416,9 +469,18 @@ Hooks.on("AutomatedAnimations-WorkflowStart", (clonedData, animationData) => {
         return;
     const item = clonedData.item ?? null;
     const activity = clonedData.activity ?? null;
+    // Do not stall AA for non-attack activities (saves, utility, auto-hit damage like Magic Missile)
+    // unless an attack roll was explicitly deferred to damage roll (`playonDamageCore`).
+    if (activity?.type && activity.type !== "attack") {
+        pruneExpiredDeferredHits();
+        const hasDeferred = Boolean(activity.uuid && _deferredDamageHits.some((e) => e.activityUuid === activity.uuid));
+        if (!hasDeferred)
+            return;
+    }
     const attackType = activity?.attack?.type?.value ?? activity?.actionType ?? item?.system?.actionType;
     const classification = activity?.attack?.type?.classification ?? null;
-    const delivery = classifyItemAttack(item, attackType, classification);
+    const delivery = classifyItemAttack(item, attackType, classification)
+        ?? (aaMenu === "range" ? (item?.type === "spell" ? "rsak" : "rwak") : null);
     if (!delivery)
         return;
     if (delivery === "rwak" && settings.enableRangedAnim === false)
@@ -470,23 +532,31 @@ Hooks.on("AutomatedAnimations-WorkflowStart", (clonedData, animationData) => {
             if (outcome.abort) {
                 clonedData.stopWorkflow = true;
             }
-            else if (typeof outcome.isHit === "boolean") {
-                clonedData.hit = outcome.isHit;
-                if (outcome.target) {
+            else {
+                if (typeof outcome.isHit === "boolean") {
+                    clonedData.hit = outcome.isHit;
+                }
+                if (Array.isArray(outcome.hitTargets)) {
+                    clonedData.hitTargets = outcome.hitTargets;
+                }
+                else if (typeof outcome.isHit === "boolean" && outcome.target) {
                     clonedData.hitTargets = outcome.isHit ? [outcome.target] : [];
+                }
+                if (typeof outcome.forceMiss === "boolean") {
+                    clonedData.forceMiss = outcome.forceMiss;
                 }
             }
             settleResolve();
         }
     };
     ticket._safetyTimer = setTimeout(() => ticket.release(), 10000);
-    if (!midiTriggerActive(settings)) {
-        ticket._orphanTimer = setTimeout(() => {
-            if (!ticket.claimed && (pendingTokenJobs.get(attacker.id) ?? 0) === 0) {
-                ticket.release();
-            }
-        }, 400);
-    }
+    // Always guard against orphaned tickets (e.g. direct AA macro calls or aborted workflows)
+    const orphanDelayMs = midiTriggerActive(settings) ? 550 : 400;
+    ticket._orphanTimer = setTimeout(() => {
+        if (!ticket.claimed && (pendingTokenJobs.get(attacker.id) ?? 0) === 0) {
+            ticket.release();
+        }
+    }, orphanDelayMs);
     _pendingAATickets.push(ticket);
     if (!Array.isArray(clonedData.deferrals))
         clonedData.deferrals = [];
@@ -494,6 +564,10 @@ Hooks.on("AutomatedAnimations-WorkflowStart", (clonedData, animationData) => {
     notifyAATicketWaiters(attacker.id);
 });
 function saveCameraPosition() {
+    if (is3DCanvasActive()) {
+        const cam3d = save3DCameraState();
+        return cam3d ? { mode: "3d", cam3d } : null;
+    }
     return {
         x: canvas.stage.pivot.x,
         y: canvas.stage.pivot.y,
@@ -507,6 +581,10 @@ function getTokenBounds(token) {
 async function panToFitTokens(tokens, duration = 1000) {
     if (!tokens?.length)
         return;
+    if (is3DCanvasActive()) {
+        await focus3DCameraOnTokens(tokens, { durationMs: duration });
+        return;
+    }
     const padding = canvas.grid.size * 1.35;
     const bounds = tokens.reduce((acc, token) => {
         const tb = getTokenBounds(token);
@@ -538,6 +616,12 @@ async function returnToSavedPosition(duration = 600) {
     const target = savedCameraPosition;
     const myGen = ++cameraReturnGen;
     try {
+        if (target.mode === "3d") {
+            if (is3DCanvasActive()) {
+                await restore3DCameraState(target.cam3d, duration);
+            }
+            return;
+        }
         await canvas.animatePan({
             x: target.x,
             y: target.y,
@@ -680,10 +764,28 @@ export function classifyItemAttack(item, attackType, classification = null) {
         return units === "touch" || units === "self" ? "msak" : "rsak";
     }
     const typeVal = item?.system?.type?.value;
-    if (["simpleM", "martialM", "natural"].includes(typeVal))
+    if (["simpleM", "martialM", "natural", "advancedM", "exoticM"].includes(typeVal))
         return "mwak";
-    if (["simpleR", "martialR"].includes(typeVal))
+    if (["simpleR", "martialR", "firearm", "advancedR", "exoticR", "siege"].includes(typeVal))
         return "rwak";
+    if (item?.system?.properties?.has?.("fir") || item?.system?.ammunition?.type === "firearmBullet")
+        return "rwak";
+    // Fallback for dnd5e 4.x–6.x items when caller did not pass an explicit activity
+    const activities = item?.system?.activities;
+    if (activities) {
+        const iterable = typeof activities.values === "function" ? activities.values() : activities;
+        for (const act of iterable) {
+            if (act?.type !== "attack")
+                continue;
+            const actType = act.attack?.type?.value ?? act.actionType;
+            const actCls = act.attack?.type?.classification ?? null;
+            const actSpell = actCls === "spell" || item?.type === "spell";
+            if (actType === "melee" || actType === "mwak" || actType === "msak")
+                return actSpell ? "msak" : "mwak";
+            if (actType === "ranged" || actType === "rwak" || actType === "rsak")
+                return actSpell ? "rsak" : "rwak";
+        }
+    }
     return null;
 }
 export function isMeleeItemAttack(item, attackType, classification = null) {
@@ -779,6 +881,10 @@ function registerSequencerEntries() {
     }
 }
 async function shakeLocal({ duration = 500, strength = 20 } = {}) {
+    if (is3DCanvasActive()) {
+        shake3DCamera(strength, duration);
+        return;
+    }
     const ShakeEffect = foundry.canvas?.animation?.CanvasShakeEffect;
     if (!ShakeEffect || !canvas?.stage)
         return;
@@ -798,6 +904,10 @@ async function shakeLocal({ duration = 500, strength = 20 } = {}) {
 function shakeForEveryone(duration = 500, strength = 20, ctx = null) {
     if (ctx?.aaHasScreenShake)
         return;
+    if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
+        ctx.aaRangedSync.broadcastCueAction({ kind: "shake", duration, strength });
+        return shakeLocal({ duration, strength });
+    }
     return getSocket().executeForEveryone("attackShake", { duration, strength });
 }
 function panToFitTokensForEveryone(tokens, duration = 1000) {
@@ -1516,7 +1626,12 @@ function playAttackSynthSfxLocal(payload = {}) {
     }
     catch { } }, 350);
 }
-function emitAttackSynthSfx(payload) {
+function emitAttackSynthSfx(payload, ctx = null) {
+    if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
+        ctx.aaRangedSync.broadcastCueAction({ kind: "sfx", payload });
+        playAttackSynthSfxLocal(payload);
+        return;
+    }
     const socket = getSocket();
     if (socket) {
         socket.executeForEveryone(ATTACK_SFX_SOCKET_HANDLER, payload);
@@ -1530,10 +1645,16 @@ function playSwoosh(token, isHeavy = false, ctx = null) {
         return;
     const db = isHeavy ? SOUND_PATHS.SWOOSH_HEAVY : SOUND_PATHS.SWOOSH_LIGHT;
     if (canPlaySequencerFile(db)) {
-        new Sequence({ softFail: true }).sound().file(db).volume(0.5).play();
+        if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
+            ctx.aaRangedSync.broadcastCueAction({ kind: "seqSound", file: db, volume: 0.5 });
+            new Sequence({ softFail: true }).sound().file(db).volume(0.5).locally().play();
+        }
+        else {
+            new Sequence({ softFail: true }).sound().file(db).volume(0.5).play();
+        }
     }
     else {
-        emitAttackSynthSfx({ kind: "swoosh", isHeavy, volume: 0.35 });
+        emitAttackSynthSfx({ kind: "swoosh", isHeavy, volume: 0.35 }, ctx);
     }
 }
 function playImpact(token, damageType = "bludgeoning", ctx = null) {
@@ -1543,38 +1664,44 @@ function playImpact(token, damageType = "bludgeoning", ctx = null) {
         ? SOUND_PATHS.IMPACT_SLASH
         : SOUND_PATHS.IMPACT_BLUDGEON;
     if (canPlaySequencerFile(db)) {
-        new Sequence({ softFail: true }).sound().file(db).volume(0.5).play();
+        if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
+            ctx.aaRangedSync.broadcastCueAction({ kind: "seqSound", file: db, volume: 0.5 });
+            new Sequence({ softFail: true }).sound().file(db).volume(0.5).locally().play();
+        }
+        else {
+            new Sequence({ softFail: true }).sound().file(db).volume(0.5).play();
+        }
     }
     else {
-        emitAttackSynthSfx({ kind: "impact", damageType, volume: 0.5 });
+        emitAttackSynthSfx({ kind: "impact", damageType, volume: 0.5 }, ctx);
     }
 }
-function playMissSound() {
-    emitAttackSynthSfx({ kind: "miss", volume: 0.4 });
+function playMissSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "miss", volume: 0.4 }, ctx);
 }
-function playBlockSound() {
-    emitAttackSynthSfx({ kind: "block", volume: 0.5 });
+function playBlockSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "block", volume: 0.5 }, ctx);
 }
-function playParrySound() {
-    emitAttackSynthSfx({ kind: "parry", volume: 0.52 });
+function playParrySound(ctx = null) {
+    emitAttackSynthSfx({ kind: "parry", volume: 0.52 }, ctx);
 }
-function playWallSlamSound() {
-    emitAttackSynthSfx({ kind: "wallSlam", volume: 0.55 });
+function playWallSlamSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "wallSlam", volume: 0.55 }, ctx);
 }
-function playMeleeFumbleSound() {
-    emitAttackSynthSfx({ kind: "meleeFumble", volume: 0.48 });
+function playMeleeFumbleSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "meleeFumble", volume: 0.48 }, ctx);
 }
-function playArmorClankSound() {
-    emitAttackSynthSfx({ kind: "armorClank", volume: 0.52 });
+function playArmorClankSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "armorClank", volume: 0.52 }, ctx);
 }
-function playSiphonSound() {
-    emitAttackSynthSfx({ kind: "siphon", volume: 0.44 });
+function playSiphonSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "siphon", volume: 0.44 }, ctx);
 }
-function playConcentrationDisruptSound() {
-    emitAttackSynthSfx({ kind: "concBreak", volume: 0.48 });
+function playConcentrationDisruptSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "concBreak", volume: 0.48 }, ctx);
 }
-function playGunReloadSound() {
-    emitAttackSynthSfx({ kind: "gunReload", volume: 0.42 });
+function playGunReloadSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "gunReload", volume: 0.42 }, ctx);
 }
 function playHealBuffSound(isHeal) {
     emitAttackSynthSfx({ kind: "healBuff", isHeavy: !isHeal, volume: 0.42 });
@@ -1582,10 +1709,10 @@ function playHealBuffSound(isHeal) {
 function playGunshotSound(profile = "light", isHeavy = false, ctx = null) {
     if (ctx?.aaHasPrimarySound)
         return;
-    emitAttackSynthSfx({ kind: "gunshot", isHeavy, firearmProfile: profile, volume: profile === "scatter" ? 0.68 : 0.62 });
+    emitAttackSynthSfx({ kind: "gunshot", isHeavy, firearmProfile: profile, volume: profile === "scatter" ? 0.68 : 0.62 }, ctx);
 }
-function playGunMissSound() {
-    emitAttackSynthSfx({ kind: "gunMiss", volume: 0.44 });
+function playGunMissSound(ctx = null) {
+    emitAttackSynthSfx({ kind: "gunMiss", volume: 0.44 }, ctx);
 }
 function playGunMisfireSound(ctx = null) {
     if (ctx?.aaHasPrimarySound)
@@ -1981,7 +2108,7 @@ function clipRayToWall(fromPt, toPt) {
     catch { /* ignore collision errors on uninitialized canvas */ }
     return { pt: toPt, hitWall: false };
 }
-function spawnDirectedBloodBurst(token2, pos, { isCrit = false, sprayDir = Math.atan2(pos.dY, pos.dX), originX = pos.c2.x, originY = pos.c2.y, sprayScaleMult = 1.0, stainDistScale = 1.0, stainSpreadSpan = 0.85, burstCountScale = 1.0, smearChance = isCrit ? 0.45 : 0.15 } = {}) {
+function spawnDirectedBloodBurst(token2, pos, { isCrit = false, sprayDir = Math.atan2(pos.dY, pos.dX), originX = pos.c2.x, originY = pos.c2.y, sprayScaleMult = 1.0, stainDistScale = 1.0, stainSpreadSpan = 0.85, burstCountScale = 1.0, smearChance = isCrit ? 0.45 : 0.15, damageType = null } = {}) {
     try {
         if (token2?.document?.hidden)
             return;
@@ -1989,6 +2116,8 @@ function spawnDirectedBloodBurst(token2, pos, { isCrit = false, sprayDir = Math.
             return;
         const blood = globalThis.showstopper?.blood;
         if (!blood?.isEnabled?.())
+            return;
+        if (damageType && blood.isBloodlessDamage?.(damageType))
             return;
         const rawCol = blood.tokenColor?.(token2);
         let hexRgb = "#b8141a";
@@ -2097,6 +2226,14 @@ function spawnDirectedBloodBurst(token2, pos, { isCrit = false, sprayDir = Math.
             }
             blood.groundStainDefs(defs, upTo);
             blood.addStains(defs);
+            blood.splashNearbyTokens?.(token2, {
+                impact: isCrit ? 0.65 : 0.28,
+                dead: false,
+                sprayAngle: sprayDir,
+                color: hexRgba,
+                level: lvl ?? null,
+                maxGain: isCrit ? 0.20 : 0.10
+            });
         }
     }
     catch { /* blood subsystem optional */ }
@@ -2128,7 +2265,8 @@ function playMeleeBloodBurst(token2, pos, ctx, { isCrit = false, slashSide = 1, 
             stainDistScale: 0.92,
             stainSpreadSpan: 0.55,
             burstCountScale: 0.92 * countScale,
-            smearChance: isCrit ? 0.55 : 0.22
+            smearChance: isCrit ? 0.55 : 0.22,
+            damageType: ctx?.damageType ?? null
         });
     }
     else if (ctx?.damageType === "slashing") {
@@ -2144,7 +2282,8 @@ function playMeleeBloodBurst(token2, pos, ctx, { isCrit = false, slashSide = 1, 
             stainDistScale: 0.90,
             stainSpreadSpan: 0.95,
             burstCountScale: 1.0 * countScale,
-            smearChance: isCrit ? 0.65 : 0.35
+            smearChance: isCrit ? 0.65 : 0.35,
+            damageType: ctx?.damageType ?? null
         });
     }
     else {
@@ -2160,7 +2299,8 @@ function playMeleeBloodBurst(token2, pos, ctx, { isCrit = false, slashSide = 1, 
             stainDistScale: 0.70,
             stainSpreadSpan: 1.45,
             burstCountScale: 0.72 * countScale,
-            smearChance: 0.12
+            smearChance: 0.12,
+            damageType: ctx?.damageType ?? null
         });
     }
 }
@@ -4752,57 +4892,89 @@ async function playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCritDefault =
     const extras = (ctx.extraTargets ?? []).slice(0, 6);
     if (!extras.length)
         return;
+    const sync = ctx?.aaRangedSync ?? null;
     await Promise.all(extras.map(async (entry, idx) => {
         const tgt = entry.target;
         const state = entry.attackState;
         if (!tgt || tgt.id === token1?.id)
             return;
-        await sleep((idx + 1) * 90);
         const ePos = computePosBetween(token1, tgt);
         const isHit = state === "hit" || state === "crit";
         const isCrit = state === "crit" || (isCritDefault && state === "hit");
-        const missSide = Math.random() < 0.5 ? 1 : -1;
+        let missSide = Math.random() < 0.5 ? 1 : -1;
         const toPt = state === "miss"
             ? { x: ePos.c2.x + ePos.dX * ePos.gridSize * 0.65 - ePos.perpX * ePos.r2 * 1.15 * missSide, y: ePos.c2.y + ePos.dY * ePos.gridSize * 0.65 - ePos.perpY * ePos.r2 * 1.15 * missSide }
             : ePos.c2;
-        if (isGun) {
-            playGunshotSound(ctx.firearmProfile ?? "light", ctx.isHeavy, ctx);
-            const wallHits = playFirearmShotVFX(fromPt, toPt, ePos, ctx, isCrit, { checkWall: state === "miss" });
-            if (state === "miss" && wallHits.length) {
-                setTimeout(() => playGunRicochetSound(), Math.min(...wallHits.map((w) => w.delayMs)));
-            }
-            const isPB = ePos.distance <= Math.max(60, ePos.gridSize) * 1.65;
-            await sleep(isPB ? 75 : 155);
+        let extraCueMediaMs = null;
+        if (sync && sync.releaseWallTime > 0) {
+            const fallbackFlight = Math.round(isGun
+                ? (ePos.distance <= Math.max(60, ePos.gridSize) * 1.65 ? 240 : 380)
+                : Math.min(700, Math.max(260, (ePos.distance / Math.max(60, ePos.gridSize)) * 85)));
+            const aaEv = await waitForExtraTargetAAImpact({
+                attackerId: token1.id,
+                targetId: tgt.id,
+                pos: ePos,
+                attackState: state,
+                releaseWallTime: sync.releaseWallTime,
+                isFirearm: isGun,
+                isReverse: sync.estimate.isReverse,
+                hasFakeSource: sync.hasFakeSource,
+                fallbackFlightMs: fallbackFlight
+            });
+            if (aaEv.missSide !== null)
+                missSide = aaEv.missSide;
+            extraCueMediaMs = aaEv.mediaMs;
         }
         else {
-            const flightMs = Math.round(Math.min(400, Math.max(210, (ePos.distance / Math.max(60, ePos.gridSize)) * 72)));
-            playSwoosh(token1, false, ctx);
-            launchProjectileVFX(fromPt, toPt, flightMs, ctx, isCrit);
-            await sleep(flightMs);
-        }
-        if (!isHit) {
-            if (state === "blocked" || state === "armorGlance") {
-                await playRangedDeflection(mesh, tgt, ePos, ctx, state, 0.7);
+            await sleep((idx + 1) * 90);
+            if (isGun) {
+                playGunshotSound(ctx.firearmProfile ?? "light", ctx.isHeavy, ctx);
+                const wallHits = playFirearmShotVFX(fromPt, toPt, ePos, ctx, isCrit, { checkWall: state === "miss" });
+                if (state === "miss" && wallHits.length) {
+                    setTimeout(() => playGunRicochetSound(), Math.min(...wallHits.map((w) => w.delayMs)));
+                }
+                const isPB = ePos.distance <= Math.max(60, ePos.gridSize) * 1.65;
+                await sleep(isPB ? 75 : 155);
             }
             else {
-                playMissSound();
-                await playRangedMissDodge(mesh, tgt, ePos, missSide, 0.7, isGun);
+                const flightMs = Math.round(Math.min(400, Math.max(210, (ePos.distance / Math.max(60, ePos.gridSize)) * 72)));
+                playSwoosh(token1, false, ctx);
+                launchProjectileVFX(fromPt, toPt, flightMs, ctx, isCrit);
+                await sleep(flightMs);
+            }
+        }
+        const runExtraCue = (fn) => (sync && extraCueMediaMs !== null)
+            ? sync.withCueOverride({ targetId: tgt.id, repeatIndex: 0, mediaMs: extraCueMediaMs }, fn)
+            : fn();
+        if (!isHit) {
+            if (state === "blocked" || state === "armorGlance") {
+                await runExtraCue(() => playRangedDeflection(mesh, tgt, ePos, ctx, state, 0.7));
+            }
+            else {
+                runExtraCue(() => playMissSound(ctx));
+                await runExtraCue(() => playRangedMissDodge(mesh, tgt, ePos, missSide, 0.7, isGun));
             }
             return;
         }
         if (isGun) {
             playGunImpactVFX(ePos, ctx, isCrit);
             playGunExitBloodBurst(tgt, ePos, isCrit);
+            runExtraCue(() => {
+                playImpact(tgt, "piercing", ctx);
+                triggerHitFlash(mesh, tgt, ctx.damageType, isCrit);
+            });
         }
         else {
-            playImpact(tgt, ctx.damageType, ctx);
-            triggerHitFlash(mesh, tgt, ctx.damageType, isCrit);
+            runExtraCue(() => {
+                playImpact(tgt, ctx.damageType, ctx);
+                triggerHitFlash(mesh, tgt, ctx.damageType, isCrit);
+            });
             playHitVFX(ePos, ctx);
         }
         if (hasConcentration(tgt?.actor))
             playConcentrationDisruptVFX(mesh, tgt, ePos, ctx);
         if (mesh) {
-            await knockbackExtraTarget(mesh, tgt, ePos, ctx, ANIM_DIST.KNOCKBACK * 0.78 * ePos.gridSize, isCrit);
+            await runExtraCue(() => knockbackExtraTarget(mesh, tgt, ePos, ctx, ANIM_DIST.KNOCKBACK * 0.78 * ePos.gridSize, isCrit));
         }
     }));
 }
@@ -4839,7 +5011,7 @@ function selectMeleeHitPool(ctx) {
 async function playRangedDeflection(mesh, token2, pos, ctx, attackState, recK) {
     if (attackState === "armorGlance") {
         const side = Math.random() < 0.5 ? 1 : -1;
-        playArmorClankSound();
+        playArmorClankSound(ctx);
         playArmorGlanceVFX(pos, ctx, side);
         mesh?.flash?.(token2, { color: "#ffd391", duration: 75, intensity: 0.45 });
         shakeForEveryone(165, 14, ctx);
@@ -4851,7 +5023,7 @@ async function playRangedDeflection(mesh, token2, pos, ctx, attackState, recK) {
         }
         return;
     }
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     mesh?.flash?.(token2, { color: "#ffe29a", duration: 75, intensity: 0.45 });
     shakeForEveryone(190, 16, ctx);
@@ -4897,30 +5069,41 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
     const isCrit = attackState === "crit";
     const isHitOutcome = attackState === "hit" || isCrit;
     const recK = ctx.fastRecovery ? 0.58 : 1.0;
+    const sync = ctx.aaRangedSync ?? null;
     const baseWaitMs = ctx.isFollowUp ? 45 : (animDuration / CFG.WINDUP_DIVISOR);
-    const drawMs = mesh ? (isCrit ? 290 : 160) : 0;
-    const aaReleaseOffsetMs = Math.round(220 / (ctx.aaPlaybackRate || 1)) + (ctx.aaPrimaryDelayMs || 0) + (ctx.aaSourceWaitMs || 0);
-    const waitMs = syncAAReleaseWithChoreo(ctx, token2, isHitOutcome, baseWaitMs, drawMs, aaReleaseOffsetMs);
+    const drawMs = mesh ? (isCrit ? (sync ? 220 : 290) : 160) : 0;
+    const waitMs = sync
+        ? scheduleRangedAARelease(ctx, token2, attackState, baseWaitMs, drawMs)
+        : syncAAReleaseWithChoreo(ctx, token2, isHitOutcome, baseWaitMs, drawMs, Math.round(220 / (ctx.aaPlaybackRate || 1)) + (ctx.aaPrimaryDelayMs || 0) + (ctx.aaSourceWaitMs || 0));
     await sleep(waitMs);
-    triggerDynamicItemAttack(token1, token2, ctx.item, attackState, ctx);
     const drawDist = pos.atkUnit * (isCrit ? 0.24 : 0.16);
     const kickDist = pos.atkUnit * (isCrit ? 0.20 : 0.12);
     const lean = 6 * pos.leanSign;
-    // 1. Bow draw / spell focus
+    // 1. Bow draw / spell focus (shooter holds pose until AA projectile visually launches)
+    if (!sync) {
+        triggerDynamicItemAttack(token1, token2, ctx.item, attackState, ctx);
+    }
     if (isSpell) {
         playCastAuraVFX(pos, ctx);
         mesh?.flash?.(token1, { color: getDamageTint(ctx.damageType), duration: 120, intensity: 0.42 });
     }
     if (mesh) {
         await mesh.animate(token1, { x: -pos.dX * drawDist, y: -pos.dY * drawDist, scale: isCrit ? 0.06 : 0.03, angle: -lean }, { duration: isCrit ? 220 : 160, easing: "easeOutCubic" });
-        if (isCrit)
+        if (isCrit && !sync)
             await sleep(70);
     }
+    // Wait for exact AA projectile launch frame (zero drift against preload, globalDelay, sourceFX, cast windup)
+    const launchEv = sync ? await sync.waitForLaunch() : null;
     // 2. Release projectile + shooter recoil
+    if (sync) {
+        triggerDynamicItemAttack(token1, token2, ctx.item, attackState, ctx);
+    }
     playSwoosh(token1, isCrit || ctx.isHeavy, ctx);
-    let flightMs = ctx.aaHasVisual
-        ? Math.round((isSpell ? 390 : 410) / (ctx.aaPlaybackRate || 1))
-        : Math.round(Math.min(460, Math.max(240, (pos.distance / Math.max(60, pos.gridSize)) * (isCrit ? 65 : 78))));
+    let flightMs = launchEv
+        ? launchEv.estimatedFlightMs
+        : ctx.aaHasVisual
+            ? Math.round((isSpell ? 390 : 410) / (ctx.aaPlaybackRate || 1))
+            : Math.round(Math.min(460, Math.max(240, (pos.distance / Math.max(60, pos.gridSize)) * (isCrit ? 65 : 78))));
     const fromPt = {
         x: pos.c1.x + pos.dX * pos.r1 * 0.65,
         y: pos.c1.y + pos.dY * pos.r1 * 0.65
@@ -4943,7 +5126,7 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
             propPlan = null;
         }
     }
-    const missSide = propPlan ? propPlan.dodgeSide : (Math.random() < 0.5 ? 1 : -1);
+    let missSide = launchEv?.missSide ?? (propPlan ? propPlan.dodgeSide : (Math.random() < 0.5 ? 1 : -1));
     const toPt = attackState === "miss"
         ? (propPlan
             ? propPlan.impactPos
@@ -4965,6 +5148,47 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
     const volleyTask = ctx.extraTargets?.length
         ? playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCrit, false)
         : null;
+    // Multi-repeat AA projectiles (e.g. Magic Missile / Scorching Ray): follow-up recoils & target hits
+    const hasRepeats = Boolean(sync && sync.expectedRepeats > 1);
+    if (hasRepeats && sync) {
+        sync.setRepeatCallbacks({
+            onLaunch() {
+                playSwoosh(token1, false, ctx);
+                if (isSpell) {
+                    mesh?.flash?.(token1, { color: getDamageTint(ctx.damageType), duration: 75, intensity: 0.32 });
+                }
+                if (mesh) {
+                    const rKick = kickDist * 0.55;
+                    void (async () => {
+                        await mesh.animate(token1, { x: -pos.dX * rKick, y: -pos.dY * rKick, angle: -lean * 0.45 }, { duration: 75, easing: "easeOutCubic" });
+                        await mesh.animate(token1, { x: pos.dX * rKick, y: pos.dY * rKick, angle: lean * 0.45 }, { duration: 190, easing: "easeOutCubic" });
+                    })();
+                }
+            },
+            onImpact(_idx, _eff, repMissSide) {
+                if (attackState === "miss") {
+                    playMissSound();
+                    void playRangedMissDodge(mesh, token2, pos, repMissSide ?? missSide, 0.55, false);
+                    return;
+                }
+                if (attackState === "blocked" || attackState === "armorGlance") {
+                    void playRangedDeflection(mesh, token2, pos, ctx, attackState, 0.55);
+                    return;
+                }
+                playImpact(token2, ctx.damageType, ctx);
+                triggerHitFlash(mesh, token2, ctx.damageType, isCrit);
+                shakeForEveryone(175, isCrit ? 22 : 16, ctx);
+                if (mesh) {
+                    const rKb = ANIM_DIST.KNOCKBACK * 0.62 * pos.gridSize;
+                    const rTilt = 4.5 * pos.leanSign;
+                    void (async () => {
+                        await mesh.animate(token2, { x: pos.dX * rKb, y: pos.dY * rKb, scaleX: 0.04, scaleY: -0.045, angle: rTilt }, { duration: 105, easing: "easeOutCubic" });
+                        await mesh.animate(token2, { x: -pos.dX * rKb, y: -pos.dY * rKb, scaleX: -0.04, scaleY: 0.045, angle: -rTilt }, { duration: 240, easing: "easeOutCubic" });
+                    })();
+                }
+            }
+        });
+    }
     const scheduleBoomerangReturn = () => {
         if (!ctx?.isReturningThrown)
             return null;
@@ -4983,11 +5207,28 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
                 y: pos.dY * (drawDist + kickDist),
                 scale: isCrit ? -0.01 : 0.02,
                 angle: lean * 1.6
-            }, { duration: Math.round(460 * recK), easing: "easeOutCubic" });
+            }, { duration: Math.round((hasRepeats ? 240 : 460) * recK), easing: "easeOutCubic" });
         })()
         : Promise.resolve();
     // On a miss, the defender begins dodging slightly before the projectile arrives
     if (attackState === "miss") {
+        if (sync) {
+            const dodgeEv = await sync.waitForMissDodge();
+            if (dodgeEv.missSide !== null)
+                missSide = dodgeEv.missSide;
+            playMissSound(ctx);
+            const boomTask = sync.waitForImpact().then(() => scheduleBoomerangReturn());
+            const propAligned = Boolean(propPlan && (dodgeEv.missSide === null || propPlan.dodgeSide === dodgeEv.missSide));
+            const propImpactTask = propAligned
+                ? sync.waitForImpact().then(() => {
+                    propPlan.execute();
+                    shakeForEveryone(200, 16, ctx);
+                })
+                : null;
+            await playRangedMissDodge(mesh, token2, pos, missSide, hasRepeats ? 0.6 : recK, false);
+            await Promise.all([shooterKickAndSettle, volleyTask, boomTask, propImpactTask, sync.waitForRepeats()]);
+            return;
+        }
         const preWait = Math.max(0, flightMs - 90);
         await sleep(preWait);
         playMissSound();
@@ -5003,26 +5244,31 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
         return;
     }
     // Wait for the exact moment the projectile reaches the target
-    await sleep(flightMs);
+    if (sync) {
+        await sync.waitForImpact();
+    }
+    else {
+        await sleep(flightMs);
+    }
     const boomTask = scheduleBoomerangReturn();
     if (attackState === "blocked" || attackState === "armorGlance") {
-        await playRangedDeflection(mesh, token2, pos, ctx, attackState, recK);
-        await Promise.all([shooterKickAndSettle, volleyTask, boomTask]);
+        await playRangedDeflection(mesh, token2, pos, ctx, attackState, hasRepeats ? 0.6 : recK);
+        await Promise.all([shooterKickAndSettle, volleyTask, boomTask, sync?.waitForRepeats()]);
         return;
     }
     if (isCrit) {
         if (hasConcentration(token2?.actor))
             playConcentrationDisruptVFX(mesh, token2, pos, ctx);
         await playCriticalImpact(mesh, token2, pos, ctx);
-        await sleep(60);
+        await sleep(hasRepeats ? 25 : 60);
         if (mesh) {
-            const ckb = ANIM_DIST.CRIT_KNOCKBACK * 0.85 * pos.gridSize;
+            const ckb = ANIM_DIST.CRIT_KNOCKBACK * (hasRepeats ? 0.65 : 0.85) * pos.gridSize;
             const tgtTilt = 10 * pos.leanSign;
-            await mesh.animate(token2, { x: pos.dX * ckb, y: pos.dY * ckb, scaleX: 0.08, scaleY: -0.09, angle: tgtTilt }, { duration: 190, easing: "easeOutCubic" });
-            await sleep(140 * recK);
-            await mesh.animate(token2, { x: -pos.dX * ckb, y: -pos.dY * ckb, scaleX: -0.08, scaleY: 0.09, angle: -tgtTilt }, { duration: Math.round(920 * recK), easing: "easeOutQuart" });
+            await mesh.animate(token2, { x: pos.dX * ckb, y: pos.dY * ckb, scaleX: 0.08, scaleY: -0.09, angle: tgtTilt }, { duration: hasRepeats ? 130 : 190, easing: "easeOutCubic" });
+            await sleep((hasRepeats ? 45 : 140) * recK);
+            await mesh.animate(token2, { x: -pos.dX * ckb, y: -pos.dY * ckb, scaleX: -0.08, scaleY: 0.09, angle: -tgtTilt }, { duration: Math.round((hasRepeats ? 260 : 920) * recK), easing: "easeOutQuart" });
         }
-        await Promise.all([shooterKickAndSettle, volleyTask, boomTask]);
+        await Promise.all([shooterKickAndSettle, volleyTask, boomTask, sync?.waitForRepeats()]);
         return;
     }
     // Standard projectile / spell hit
@@ -5033,13 +5279,13 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
         playConcentrationDisruptVFX(mesh, token2, pos, ctx);
     shakeForEveryone(260, 24, ctx);
     if (mesh) {
-        const kb = ANIM_DIST.KNOCKBACK * 0.9 * pos.gridSize;
+        const kb = ANIM_DIST.KNOCKBACK * (hasRepeats ? 0.68 : 0.9) * pos.gridSize;
         const tgtTilt = 6 * pos.leanSign;
-        await mesh.animate(token2, { x: pos.dX * kb, y: pos.dY * kb, scaleX: 0.05, scaleY: -0.06, angle: tgtTilt }, { duration: 160, easing: "easeOutCubic" });
-        await sleep(45 * recK);
-        await mesh.animate(token2, { x: -pos.dX * kb, y: -pos.dY * kb, scaleX: -0.05, scaleY: 0.06, angle: -tgtTilt }, { duration: Math.round(640 * recK), easing: "easeOutCubic" });
+        await mesh.animate(token2, { x: pos.dX * kb, y: pos.dY * kb, scaleX: 0.05, scaleY: -0.06, angle: tgtTilt }, { duration: hasRepeats ? 115 : 160, easing: "easeOutCubic" });
+        await sleep((hasRepeats ? 25 : 45) * recK);
+        await mesh.animate(token2, { x: -pos.dX * kb, y: -pos.dY * kb, scaleX: -0.05, scaleY: 0.06, angle: -tgtTilt }, { duration: Math.round((hasRepeats ? 240 : 640) * recK), easing: "easeOutCubic" });
     }
-    await Promise.all([shooterKickAndSettle, volleyTask, boomTask]);
+    await Promise.all([shooterKickAndSettle, volleyTask, boomTask, sync?.waitForRepeats()]);
 }
 // --- Firearm Instant-Shot Choreography ("rwak" with firearm property / baseItem) ---
 async function animateFirearmShot(token1, token2, pos, animDuration, attackState, ctx) {
@@ -5051,10 +5297,22 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
     const isFumble = attackState === "fumble";
     const isHitOutcome = attackState === "hit" || isCrit;
     const recK = ctx.fastRecovery ? 0.58 : 1.0;
+    const sync = (!isFumble && ctx.aaRangedSync) ? ctx.aaRangedSync : null;
     const baseWaitMs = ctx.isFollowUp ? 18 : (animDuration / CFG.WINDUP_DIVISOR);
     const aimMs = mesh ? (ctx.isFollowUp ? 24 : (isCrit ? 115 : 70)) : 0;
-    const aaReleaseOffsetMs = Math.round(140 / (ctx.aaPlaybackRate || 1)) + (ctx.aaPrimaryDelayMs || 0) + (ctx.aaSourceWaitMs || 0);
-    const waitMs = syncAAReleaseWithChoreo(ctx, token2, isHitOutcome, baseWaitMs, aimMs, aaReleaseOffsetMs);
+    const reloadMs = (ctx.isFollowUp && (isHeavyShot || isScatter)) ? 65 : 0;
+    let waitMs = baseWaitMs;
+    if (isFumble && ctx.hasAA && ctx.aaTicket) {
+        // Misfire: abort AA projectile so no phantom bullet flies on a natural 1
+        ctx.aaTicket.release({ abort: true });
+    }
+    else if (sync) {
+        waitMs = scheduleRangedAARelease(ctx, token2, attackState, baseWaitMs, aimMs + reloadMs);
+    }
+    else {
+        const aaReleaseOffsetMs = Math.round(140 / (ctx.aaPlaybackRate || 1)) + (ctx.aaPrimaryDelayMs || 0) + (ctx.aaSourceWaitMs || 0);
+        waitMs = syncAAReleaseWithChoreo(ctx, token2, isHitOutcome, baseWaitMs, aimMs + reloadMs, aaReleaseOffsetMs);
+    }
     await sleep(waitMs);
     const side = ctx.comboSide || 1;
     const aimShift = pos.atkUnit * (ctx.isFollowUp ? 0.03 : 0.05);
@@ -5099,6 +5357,8 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
         }
         return;
     }
+    // Wait for exact AA muzzle/bullet launch frame
+    const launchEv = sync ? await sync.waitForLaunch() : null;
     // 2. Discharge: muzzle flash + near-instant ballistic tracer + gunpowder crack
     triggerDynamicItemAttack(token1, token2, ctx.item, attackState, ctx);
     playGunshotSound(profile, isCrit || ctx.isHeavy, ctx);
@@ -5121,7 +5381,7 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
             propPlan = null;
         }
     }
-    const missSide = propPlan ? propPlan.dodgeSide : (Math.random() < 0.5 ? 1 : -1);
+    let missSide = launchEv?.missSide ?? (propPlan ? propPlan.dodgeSide : (Math.random() < 0.5 ? 1 : -1));
     const toPt = attackState === "miss"
         ? (propPlan
             ? propPlan.impactPos
@@ -5141,33 +5401,91 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
     const volleyTask = ctx.extraTargets?.length
         ? playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCrit, true)
         : null;
+    const hasRepeats = Boolean(sync && sync.expectedRepeats > 1);
+    if (hasRepeats && sync) {
+        sync.setRepeatCallbacks({
+            onLaunch() {
+                playGunshotSound(profile, false, ctx);
+                mesh?.flash?.(token1, { color: "#ffd47e", duration: 55, intensity: 0.45 });
+                if (mesh) {
+                    const rKick = kickDist * 0.55;
+                    void (async () => {
+                        await mesh.animate(token1, { x: -pos.dX * rKick, y: -pos.dY * rKick, angle: -lean * 0.9 }, { duration: 95, easing: "easeOutExpo" });
+                        await mesh.animate(token1, { x: pos.dX * rKick, y: pos.dY * rKick, angle: lean * 0.9 }, { duration: 180, easing: "easeOutCubic" });
+                    })();
+                }
+            },
+            onImpact(_idx, _eff, repMissSide) {
+                if (attackState === "miss") {
+                    playGunMissSound();
+                    void playRangedMissDodge(mesh, token2, pos, repMissSide ?? missSide, 0.55, true);
+                    return;
+                }
+                if (attackState === "blocked" || attackState === "armorGlance") {
+                    void playRangedDeflection(mesh, token2, pos, ctx, attackState, 0.55);
+                    return;
+                }
+                playGunExitBloodBurst(token2, pos, false);
+                playImpact(token2, "piercing", ctx);
+                triggerHitFlash(mesh, token2, ctx.damageType, isCrit);
+                shakeForEveryone(170, 18, ctx);
+                if (mesh) {
+                    const rKb = ANIM_DIST.KNOCKBACK * 0.65 * pos.gridSize;
+                    void (async () => {
+                        await mesh.animate(token2, { x: pos.dX * rKb, y: pos.dY * rKb, scaleX: 0.04, scaleY: -0.05, angle: 5 * pos.leanSign }, { duration: 100, easing: "easeOutExpo" });
+                        await mesh.animate(token2, { x: -pos.dX * rKb, y: -pos.dY * rKb, scaleX: -0.04, scaleY: 0.05, angle: -5 * pos.leanSign }, { duration: 220, easing: "easeOutCubic" });
+                    })();
+                }
+            }
+        });
+    }
     // 3. Sharp firearm kickback shortly after muzzle blast, then smooth recovery
     const shooterRecoilAndSettle = mesh
         ? (async () => {
-            await sleep(45);
+            await sleep(sync ? 15 : 45);
             await mesh.animate(token1, {
                 x: -pos.dX * (aimShift + kickDist) - pos.perpX * (latShift * 0.5),
                 y: -pos.dY * (aimShift + kickDist) - pos.perpY * (latShift * 0.5),
                 scale: -0.05,
                 angle: -lean * 1.65 - latAngle * 1.4
-            }, { duration: 320, easing: "easeOutExpo" });
+            }, { duration: hasRepeats ? 180 : 320, easing: "easeOutExpo" });
             await mesh.animate(token1, {
                 x: pos.dX * kickDist - pos.perpX * (latShift * 0.5),
                 y: pos.dY * kickDist - pos.perpY * (latShift * 0.5),
                 scale: isCrit ? 0.01 : 0.03,
                 angle: lean * 1.2 + latAngle * 0.4
-            }, { duration: Math.round(380 * recK), easing: "easeOutCubic" });
+            }, { duration: Math.round((hasRepeats ? 210 : 380) * recK), easing: "easeOutCubic" });
         })()
         : Promise.resolve();
     const isPointBlank = pos.distance <= Math.max(60, pos.gridSize) * 1.65;
-    const impactMs = ctx.aaHasVisual
-        ? Math.round(210 / (ctx.aaPlaybackRate || 1))
-        : (isPointBlank ? 75 : 155);
+    const impactMs = launchEv
+        ? launchEv.estimatedFlightMs
+        : ctx.aaHasVisual
+            ? Math.round(210 / (ctx.aaPlaybackRate || 1))
+            : (isPointBlank ? 75 : 155);
     // 4. Target outcome
     if (attackState === "miss") {
         if (wallHits.length) {
             const firstRicDelay = Math.min(...wallHits.map((w) => w.delayMs));
             setTimeout(() => playGunRicochetSound(), firstRicDelay);
+        }
+        if (sync) {
+            const dodgeEv = await sync.waitForMissDodge();
+            if (dodgeEv.missSide !== null)
+                missSide = dodgeEv.missSide;
+            if (!wallHits.length && !propPlan)
+                playGunMissSound(ctx);
+            const propAligned = Boolean(propPlan && (dodgeEv.missSide === null || propPlan.dodgeSide === dodgeEv.missSide));
+            const propImpactTask = propAligned
+                ? sync.waitForImpact().then(() => {
+                    propPlan.execute();
+                    playGunImpactVFX({ ...pos, c2: toPt }, ctx, false);
+                    shakeForEveryone(220, 19, ctx);
+                })
+                : null;
+            await playRangedMissDodge(mesh, token2, pos, missSide, hasRepeats ? 0.6 : recK, true);
+            await Promise.all([shooterRecoilAndSettle, volleyTask, propImpactTask, sync.waitForRepeats()]);
+            return;
         }
         const preWait = Math.max(0, impactMs - 40);
         await sleep(preWait);
@@ -5184,10 +5502,15 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
         await Promise.all([shooterRecoilAndSettle, volleyTask, propImpactTask]);
         return;
     }
-    await sleep(impactMs);
+    if (sync) {
+        await sync.waitForImpact();
+    }
+    else {
+        await sleep(impactMs);
+    }
     if (attackState === "blocked" || attackState === "armorGlance") {
-        await playRangedDeflection(mesh, token2, pos, ctx, attackState, recK);
-        await Promise.all([shooterRecoilAndSettle, volleyTask]);
+        await playRangedDeflection(mesh, token2, pos, ctx, attackState, hasRepeats ? 0.6 : recK);
+        await Promise.all([shooterRecoilAndSettle, volleyTask, sync?.waitForRepeats()]);
         return;
     }
     if (isCrit) {
@@ -5196,15 +5519,15 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
         if (hasConcentration(token2?.actor))
             playConcentrationDisruptVFX(mesh, token2, pos, ctx);
         await playCriticalImpact(mesh, token2, pos, ctx);
-        await sleep(55);
+        await sleep(hasRepeats ? 25 : 55);
         if (mesh) {
-            const ckb = ANIM_DIST.CRIT_KNOCKBACK * 0.95 * pos.gridSize;
+            const ckb = ANIM_DIST.CRIT_KNOCKBACK * (hasRepeats ? 0.7 : 0.95) * pos.gridSize;
             const tgtTilt = 11 * pos.leanSign;
-            await mesh.animate(token2, { x: pos.dX * ckb, y: pos.dY * ckb, scaleX: 0.09, scaleY: -0.10, angle: tgtTilt }, { duration: 175, easing: "easeOutExpo" });
-            await sleep(125 * recK);
-            await mesh.animate(token2, { x: -pos.dX * ckb, y: -pos.dY * ckb, scaleX: -0.09, scaleY: 0.10, angle: -tgtTilt }, { duration: Math.round(820 * recK), easing: "easeOutQuart" });
+            await mesh.animate(token2, { x: pos.dX * ckb, y: pos.dY * ckb, scaleX: 0.09, scaleY: -0.10, angle: tgtTilt }, { duration: hasRepeats ? 120 : 175, easing: "easeOutExpo" });
+            await sleep((hasRepeats ? 45 : 125) * recK);
+            await mesh.animate(token2, { x: -pos.dX * ckb, y: -pos.dY * ckb, scaleX: -0.09, scaleY: 0.10, angle: -tgtTilt }, { duration: Math.round((hasRepeats ? 240 : 820) * recK), easing: "easeOutQuart" });
         }
-        await Promise.all([shooterRecoilAndSettle, volleyTask]);
+        await Promise.all([shooterRecoilAndSettle, volleyTask, sync?.waitForRepeats()]);
         return;
     }
     // Standard ballistic hit
@@ -5216,13 +5539,13 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
     triggerHitFlash(mesh, token2, ctx.damageType, false);
     shakeForEveryone(isScatter ? 300 : 250, isScatter ? 34 : isHeavyShot ? 30 : 24, ctx);
     if (mesh) {
-        const kb = ANIM_DIST.KNOCKBACK * 0.98 * pos.gridSize;
+        const kb = ANIM_DIST.KNOCKBACK * (hasRepeats ? 0.7 : 0.98) * pos.gridSize;
         const tgtTilt = 7 * pos.leanSign;
-        await mesh.animate(token2, { x: pos.dX * kb, y: pos.dY * kb, scaleX: 0.06, scaleY: -0.07, angle: tgtTilt }, { duration: 145, easing: "easeOutExpo" });
-        await sleep(40 * recK);
-        await mesh.animate(token2, { x: -pos.dX * kb, y: -pos.dY * kb, scaleX: -0.06, scaleY: 0.07, angle: -tgtTilt }, { duration: Math.round(580 * recK), easing: "easeOutCubic" });
+        await mesh.animate(token2, { x: pos.dX * kb, y: pos.dY * kb, scaleX: 0.06, scaleY: -0.07, angle: tgtTilt }, { duration: hasRepeats ? 110 : 145, easing: "easeOutExpo" });
+        await sleep((hasRepeats ? 25 : 40) * recK);
+        await mesh.animate(token2, { x: -pos.dX * kb, y: -pos.dY * kb, scaleX: -0.06, scaleY: 0.07, angle: -tgtTilt }, { duration: Math.round((hasRepeats ? 220 : 580) * recK), easing: "easeOutCubic" });
     }
-    await Promise.all([shooterRecoilAndSettle, volleyTask]);
+    await Promise.all([shooterRecoilAndSettle, volleyTask, sync?.waitForRepeats()]);
 }
 async function animateMeleeAttack(token1, token2, pos, animDuration, attackState, ctx) {
     const mesh = ctx.mesh ?? showstopper.meshAnim;
@@ -5560,26 +5883,39 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
     const aaHasMotionTarget = hasAA && Boolean(aaData?.motion?.target?.enable);
     const aaHasScreenShake = hasAA && Boolean(aaData?.screenShake?.enable);
     const rawMesh = showstopper.meshAnim;
+    let animCtx = null;
+    let aaRangedSync = null;
     const choreoMesh = !rawMesh
         ? null
-        : (!aaHasMotionSource && !aaHasMotionTarget)
-            ? rawMesh
-            : {
-                animate(tok, props, opts = {}) {
-                    const id = tok?.id ?? tok?.document?.id;
-                    if ((aaHasMotionSource && id === token1.id) || (aaHasMotionTarget && id === token2.id)) {
-                        return sleep(opts?.duration || 0);
-                    }
-                    return rawMesh.animate(tok, props, opts);
-                },
-                flash(tok, opts) {
-                    return rawMesh.flash?.(tok, opts);
-                },
-                reset(tok, dur, opts) {
-                    return rawMesh.reset?.(tok, dur, opts);
+        : {
+            animate(tok, props, opts = {}) {
+                const id = tok?.id ?? tok?.document?.id;
+                if ((aaHasMotionSource && id === token1.id) || (aaHasMotionTarget && id === token2.id)) {
+                    return sleep(opts?.duration || 0);
                 }
-            };
-    let animCtx = null;
+                if (aaRangedSync?.isRemoteCueActive() && id && !opts?.local) {
+                    aaRangedSync.broadcastCueAction({ kind: "meshAnim", tokenId: id, props, options: opts });
+                    return rawMesh.animate(tok, props, { ...opts, local: true });
+                }
+                return rawMesh.animate(tok, props, opts);
+            },
+            flash(tok, opts = {}) {
+                const id = tok?.id ?? tok?.document?.id;
+                if (aaRangedSync?.isRemoteCueActive() && id && !opts?.local) {
+                    aaRangedSync.broadcastCueAction({ kind: "meshFlash", tokenId: id, options: opts });
+                    return rawMesh.flash?.(tok, { ...opts, local: true });
+                }
+                return rawMesh.flash?.(tok, opts);
+            },
+            reset(tok, dur, opts = {}) {
+                const id = tok?.id ?? tok?.document?.id;
+                if (aaRangedSync?.isRemoteCueActive() && id && !opts?.local) {
+                    aaRangedSync.broadcastCueAction({ kind: "meshReset", tokenId: id, duration: dur }, { afterCue: true });
+                    return rawMesh.reset?.(tok, dur, { ...opts, local: true });
+                }
+                return rawMesh.reset?.(tok, dur, opts);
+            }
+        };
     try {
         const sheet = token1.actor?.sheet;
         if (sheet?.rendered && !minimizedSheetsByToken.has(token1.id)) {
@@ -5590,13 +5926,28 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
         }
         const { itemProps, isHeavy, isFinesse, isReach, isLight, isDualWield, isThrown, isReturningThrown, isUnarmed, isFirearm, firearmProfile, damageType } = getItemAnimContext(item, delivery, token1.actor, token1);
         const animDuration = getAnimDuration(itemProps, delivery, isFirearm);
+        if (aaHasVisual && aaTicket && (delivery === "rwak" || delivery === "rsak")) {
+            aaRangedSync = new AARangedSyncSession({
+                attackerId: token1.id,
+                targetId: token2.id,
+                extraTargetIds: (extraTargets ?? []).map((e) => e?.target?.id).filter(Boolean),
+                pos,
+                attackState,
+                aaData,
+                isFirearm,
+                isSpell: delivery === "rsak"
+            });
+        }
         const aaExtraEnvelopeMs = hasAA
             ? Math.max(0, getAAGlobalDelayMs() - 100) +
                 aaPrimaryDelayMs +
                 aaSourceWaitMs +
                 (aaPlaybackRate < 1 ? Math.round(500 / aaPlaybackRate - 500) : 0)
             : 0;
-        const envelopeMs = getCinematicEnvelopeDuration(animDuration, attackState, isFollowUp) + aaExtraEnvelopeMs;
+        const baseEnvelopeMs = getCinematicEnvelopeDuration(animDuration, attackState, isFollowUp) + aaExtraEnvelopeMs;
+        const envelopeMs = aaRangedSync
+            ? Math.max(baseEnvelopeMs, aaRangedSync.estimate.expectedSpanMs + (attackState === "crit" ? 650 : 0))
+            : baseEnvelopeMs;
         animCtx = {
             item,
             delivery,
@@ -5618,6 +5969,7 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
             mesh: choreoMesh,
             aaTicket,
             aaData,
+            aaRangedSync,
             hasAA,
             aaHasVisual,
             aaPlaybackRate,
@@ -5664,7 +6016,9 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
             animCtx.aaTicketReleaseTimer = null;
         }
         if (aaTicket && !aaTicket.settled) {
-            aaTicket.release({ isHit: attackState === "hit" || attackState === "crit", target: token2 });
+            aaTicket.release((delivery === "rwak" || delivery === "rsak")
+                ? buildRangedAAOutcome(animCtx, token2, attackState)
+                : { isHit: attackState === "hit" || attackState === "crit", target: token2 });
         }
         touchComboEnd(token1.id);
         if (darkenName) {
@@ -5684,10 +6038,23 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
             console.error(CFG.LOG_PREFIX, "Camera return failed:", err);
         }
         const mesh = showstopper.meshAnim;
+        const remoteCueStillActive = Boolean(aaRangedSync?.isRemoteCueActive());
+        const resetTokenFinal = (tok) => {
+            if (!mesh || !tok)
+                return;
+            const id = tok?.id ?? tok?.document?.id;
+            if (remoteCueStillActive && id) {
+                aaRangedSync.broadcastCueAction({ kind: "meshReset", tokenId: id, duration: 220 }, { afterCue: true });
+                mesh.reset(tok, 220, { local: true }).catch(() => { });
+            }
+            else {
+                mesh.reset(tok, 220).catch(() => { });
+            }
+        };
         if (mesh) {
             if (!aaHasMotionSource) {
                 try {
-                    mesh.reset(token1, 220).catch(() => { });
+                    resetTokenFinal(token1);
                 }
                 catch (err) {
                     console.error(CFG.LOG_PREFIX, "Mesh reset failed:", err);
@@ -5695,16 +6062,20 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
             }
             if (!aaHasMotionTarget) {
                 try {
-                    mesh.reset(token2, 220).catch(() => { });
+                    resetTokenFinal(token2);
                     for (const extra of extraTargets ?? []) {
                         if (extra?.target)
-                            mesh.reset(extra.target, 220).catch(() => { });
+                            resetTokenFinal(extra.target);
                     }
                 }
                 catch (err) {
                     console.error(CFG.LOG_PREFIX, "Mesh reset failed:", err);
                 }
             }
+        }
+        if (aaRangedSync) {
+            aaRangedSync.dispose();
+            aaRangedSync = null;
         }
         const isLastQueuedAttack = (pendingTokenJobs.get(token1.id) ?? 0) <= 1;
         if (isLastQueuedAttack && minimizedSheetsByToken.has(token1.id)) {
@@ -5801,7 +6172,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         ${this._checkboxRow("enableAutoPan", settings.enableAutoPan !== false, L("autoPan.label"), L("autoPan.hint"))}
         ${this._checkboxRow("gmIgnoreCamera", settings.gmIgnoreCamera, L("gmIgnoreCamera.label"), L("gmIgnoreCamera.hint"))}
         ${propsAvailable ? this._checkboxRow("enablePropDestruction", propEnabled, L("propDestruction.label"), L("propDestruction.hint")) : ""}
-        ${propsAvailable ? this._rangeRow("propDestructionChance", propChance, { min: 5, max: 100, step: 5, suffix: "%" }, L("propDestructionChance.label"), L("propDestructionChance.hint"), `is-sub-field${propEnabled ? "" : " is-sub-disabled"}`) : ""}
+        ${propsAvailable ? this._rangeRow("propDestructionChance", propChance, { min: 5, max: 100, step: 5, suffix: "%" }, L("propDestructionChance.label"), L("propDestructionChance.hint"), propEnabled ? "" : "is-sub-disabled") : ""}
       </fieldset>
       <fieldset class="settings-fieldset">
         <legend><i class="fas fa-plug" aria-hidden="true"></i> ${L("integrations.legend")}</legend>
@@ -5919,10 +6290,15 @@ Hooks.once("init", () => {
     registerSocketHandler(UNDARKEN_SOCKET_HANDLER, (data) => {
         clearDarkenEffectLocal(data?.name ?? null);
     });
+    registerRemoteCueHandlers({
+        shake: (duration, strength) => shakeLocal({ duration, strength }),
+        sfx: (payload) => playAttackSynthSfxLocal(payload)
+    });
     registerAPI("attacks", {
         /** Programmatic attack cinematic entry point: play({ attacker, target, attackState, item, delivery }). */
         play: playAttackAnimation,
         vfx: { ...ATTACK_VFX },
+        clearAARangedCache: clearRangedTimingCache,
         setAutoFinisherAvailable,
         hasAutoFinisher,
         setCombatPropsAdapter,
@@ -5935,6 +6311,7 @@ Hooks.on("canvasTearDown", () => {
     attackQueues.clear();
     pendingTokenJobs.clear();
     comboStateByToken.clear();
+    disposeAllRangedSyncSessions();
     for (const t of [..._pendingAATickets]) {
         t.release({ abort: true });
     }

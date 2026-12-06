@@ -18,6 +18,7 @@
 import { MODULE_ID } from "../config.mjs";
 import { registerAPI } from "../core/runtime.mjs";
 import { emitAll, registerRawHandler } from "../core/socket-manager.mjs";
+import { is3DCanvasActive, getToken3D, canvas2DTo3D, project3DToScreen } from "../integrations/levels-3d.mjs";
 
 const NS_CALC = "ss:dmg-calc";
 const NS_MUTE = "ss:dmg-mute";
@@ -88,6 +89,36 @@ const _preVitals = new Map<string, { hp: number; temp: number }>();
 const _muteUntil = new Map<string, number>();
 const _burstSlots = new Map<string, { nextSlot: number; lastAt: number }>();
 const _livePopups = new Set<FloatingCombatPopup>();
+let _overlay3DRoot: any = null;
+
+function ensure3DOverlayRoot(): any {
+  if (typeof document === "undefined") return null;
+  if (_overlay3DRoot && _overlay3DRoot.isConnected) return _overlay3DRoot;
+  let el = document.getElementById("ss-damage-numbers-3d");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "ss-damage-numbers-3d";
+    el.style.cssText = "position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:calc(var(--z-index-canvas, 0) + 3);";
+    document.body.appendChild(el);
+  }
+  _overlay3DRoot = el;
+  return el;
+}
+
+function remove3DOverlayRoot(): void {
+  if (_overlay3DRoot) {
+    try { _overlay3DRoot.remove(); } catch { /* noop */ }
+    _overlay3DRoot = null;
+  }
+  if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+    try { document.getElementById("ss-damage-numbers-3d")?.remove(); } catch { /* noop */ }
+  }
+}
+
+function colorToCssHex(color: number): string {
+  const n = Math.max(0, Math.min(0xffffff, Math.round(Number(color) || 0)));
+  return `#${n.toString(16).padStart(6, "0")}`;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings & Font Selection
@@ -225,8 +256,12 @@ class FloatingCombatPopup {
   declare item: PopupItem;
   declare root: any;
   declare labelNode: any;
+  declare domEl: any;
   declare ticker: any;
   declare timerId: any;
+  declare rafId: any;
+  declare lastRafMs: number;
+  declare anchor3D: { x: number; y: number; z: number } | null;
   declare disposed: boolean;
   declare originX: number;
   declare originY: number;
@@ -237,14 +272,19 @@ class FloatingCombatPopup {
   declare spinVel: number;
   declare elapsedSec: number;
   declare _onTick: () => void;
+  declare _onRaf3D: (nowMs: number) => void;
 
   constructor(token: any, item: PopupItem, slot = 0) {
     this.token = token;
     this.item = item;
     this.root = null;
     this.labelNode = null;
+    this.domEl = null;
     this.ticker = null;
     this.timerId = null;
+    this.rafId = null;
+    this.lastRafMs = 0;
+    this.anchor3D = null;
     this.disposed = false;
     this.elapsedSec = 0;
 
@@ -265,6 +305,7 @@ class FloatingCombatPopup {
     this.spinVel = side * (1.8 + Math.random() * 2.6);
 
     this._onTick = () => this._stepFrame();
+    this._onRaf3D = (nowMs: number) => this._stepFrame3D(nowMs);
     _livePopups.add(this);
 
     const delayMs = slot === 0
@@ -282,7 +323,17 @@ class FloatingCombatPopup {
   }
 
   _mount(): void {
-    if (this.disposed || !canvas?.interface || !this.token || this.token.destroyed) {
+    if (this.disposed || !this.token || this.token.destroyed) {
+      this.dispose();
+      return;
+    }
+
+    if (is3DCanvasActive()) {
+      this._mount3D();
+      return;
+    }
+
+    if (!canvas?.interface) {
       this.dispose();
       return;
     }
@@ -306,7 +357,14 @@ class FloatingCombatPopup {
     ticker.add(this._onTick);
   }
 
-  _createLabel(): any {
+  _resolveLabelSpec(): {
+    caption: string;
+    color: number;
+    fontSize: number;
+    fontFamily: string;
+    fontWeight: string;
+    fontStyle: string;
+  } {
     const mod: ModifierKind = this.item.modifier ?? "normal";
     const color = resolvePopupColor(this.item.category, mod);
     const gridPx = Number(canvas?.dimensions?.size) || 100;
@@ -332,10 +390,15 @@ class FloatingCombatPopup {
 
     const fontWeight = mod === "vuln" ? "bold" : "normal";
     const fontStyle = mod === "resist" ? "italic" : "normal";
+    const fontFamily = this.item.fontOverride || activeFontFamily();
+    return { caption, color, fontSize, fontFamily, fontWeight, fontStyle };
+  }
 
+  _createLabel(): any {
+    const { caption, color, fontSize, fontFamily, fontWeight, fontStyle } = this._resolveLabelSpec();
     const PreciseText = foundry.canvas.containers.PreciseText;
     const style = PreciseText.getTextStyle({
-      fontFamily: this.item.fontOverride || activeFontFamily(),
+      fontFamily,
       fontSize,
       fontWeight,
       fontStyle,
@@ -343,6 +406,95 @@ class FloatingCombatPopup {
       strokeThickness: 5
     });
     return new PreciseText(caption, style);
+  }
+
+  _resolveAnchor3D(): { x: number; y: number; z: number } | null {
+    const t3d = getToken3D(this.token);
+    if (t3d?.head) {
+      return { x: t3d.head.x, y: t3d.head.y, z: t3d.head.z };
+    }
+    if (this.anchor3D) return this.anchor3D;
+    const elev = Number(this.token?.document?.elevation) || 0;
+    const dist = Number(canvas?.scene?.dimensions?.distance ?? canvas?.grid?.distance) || 5;
+    return canvas2DTo3D(this.originX, this.originY, elev + dist);
+  }
+
+  _mount3D(): void {
+    const host = ensure3DOverlayRoot();
+    if (!host) {
+      this.dispose();
+      return;
+    }
+    const spec = this._resolveLabelSpec();
+    const el = document.createElement("div");
+    el.className = "ss-damage-number-3d";
+    el.textContent = spec.caption;
+    el.style.position = "fixed";
+    el.style.left = "0px";
+    el.style.top = "0px";
+    el.style.pointerEvents = "none";
+    el.style.userSelect = "none";
+    el.style.whiteSpace = "nowrap";
+    el.style.fontFamily = spec.fontFamily;
+    el.style.fontSize = `${spec.fontSize}px`;
+    el.style.fontWeight = spec.fontWeight === "bold" ? "900" : "700";
+    el.style.fontStyle = spec.fontStyle;
+    el.style.color = colorToCssHex(spec.color);
+    el.style.textShadow = "-2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000, 0 0 6px rgba(0,0,0,0.9)";
+    el.style.willChange = "transform, opacity";
+    el.style.transformOrigin = "center center";
+    el.style.opacity = "0";
+    host.appendChild(el);
+
+    this.domEl = el;
+    this.anchor3D = this._resolveAnchor3D();
+    this.lastRafMs = performance.now();
+    this._stepFrame3D(this.lastRafMs);
+    if (!this.disposed && typeof requestAnimationFrame === "function") {
+      this.rafId = requestAnimationFrame(this._onRaf3D);
+    }
+  }
+
+  _stepFrame3D(nowMs: number): void {
+    this.rafId = null;
+    if (this.disposed || !this.domEl || !is3DCanvasActive()) {
+      this.dispose();
+      return;
+    }
+
+    const dtSec = this.lastRafMs > 0 ? Math.min(Math.max((nowMs - this.lastRafMs) / 1000, 0), 0.1) : 0;
+    this.lastRafMs = nowMs;
+    this.elapsedSec += dtSec;
+
+    const s = this.elapsedSec;
+    const u = clamp01(s / POPUP_LIFETIME_SEC);
+    if (u >= 1) {
+      this.dispose();
+      return;
+    }
+
+    const anchor = this._resolveAnchor3D();
+    if (anchor) this.anchor3D = anchor;
+    const proj = anchor ? project3DToScreen(anchor) : null;
+    if (!proj || !proj.visible) {
+      this.domEl.style.opacity = "0";
+    } else {
+      const dx = (this.vx * s + 0.5 * this.ax * s * s) * proj.scale;
+      const dy = (this.vy * s + 0.5 * this.ay * s * s) * proj.scale;
+      let rot = 0;
+      if (u >= SPIN_START_RATIO) {
+        const spinSec = (u - SPIN_START_RATIO) * POPUP_LIFETIME_SEC;
+        rot = this.spinVel * spinSec;
+      }
+      const x = proj.x + dx;
+      const y = proj.y + dy;
+      this.domEl.style.opacity = String(computePopupAlpha(u));
+      this.domEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%) scale(${proj.scale.toFixed(3)}) rotate(${rot.toFixed(3)}rad)`;
+    }
+
+    if (typeof requestAnimationFrame === "function") {
+      this.rafId = requestAnimationFrame(this._onRaf3D);
+    }
   }
 
   _stepFrame(): void {
@@ -382,6 +534,14 @@ class FloatingCombatPopup {
     if (this.timerId !== null) {
       clearTimeout(this.timerId);
       this.timerId = null;
+    }
+    if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.domEl) {
+      try { this.domEl.remove(); } catch { /* noop */ }
+      this.domEl = null;
     }
     if (this.ticker) {
       try { this.ticker.remove(this._onTick); } catch { /* ticker already torn down */ }
@@ -720,63 +880,130 @@ function processPostUpdateHp(actor: any): void {
 // Universal scrollingText Interceptor for Other Game Systems
 // ─────────────────────────────────────────────────────────────────────────────
 
+let _inScrollingTextIntercept = false;
+let _scrollingTextLibWrapped = false;
+
+function removeDuplicate3DBouncingText(tokenId: string, content: any): void {
+  if (!tokenId || typeof document === "undefined") return;
+  const expected = String(content ?? "");
+  const nodes = document.querySelectorAll(`#levels3d-ruler-text[data-tokenid="${tokenId}"]`);
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i];
+    if (node.textContent === expected) {
+      node.remove();
+      break;
+    }
+  }
+}
+
+function handleScrollingTextIntercept(
+  this: any,
+  wrapped: (...args: any[]) => any,
+  origin: any,
+  content: any,
+  options: any,
+  ...rest: any[]
+): any {
+  if (_inScrollingTextIntercept) {
+    return wrapped.call(this, origin, content, options, ...rest);
+  }
+  _inScrollingTextIntercept = true;
+  try {
+    if (!isFeatureActive()) {
+      return wrapped.call(this, origin, content, options, ...rest);
+    }
+    if (options?.[BYPASS_CAPTURE]) {
+      const cleanOpts = { ...options };
+      delete cleanOpts[BYPASS_CAPTURE];
+      return wrapped.call(this, origin, content, cleanOpts, ...rest);
+    }
+
+    const rawText = String(content ?? "").trim();
+    const normalized = rawText.replace(/\u2212/g, "-");
+    const parsed = Number(normalized);
+    // Pass non-numeric status labels ("Prone", "+Bleeding") straight through to Foundry's native renderer
+    if (!rawText || !Number.isFinite(parsed)) {
+      return wrapped.call(this, origin, content, options, ...rest);
+    }
+
+    const token = canvas?.tokens?.placeables?.find((t: any) =>
+      t?.center && origin && t.center.x === origin.x && t.center.y === origin.y
+    );
+    if (!token) {
+      return wrapped.call(this, origin, content, options, ...rest);
+    }
+    if (!token.visible || !token.renderable || token.document?.hidden) {
+      if (is3DCanvasActive() && token.id) {
+        queueMicrotask(() => removeDuplicate3DBouncingText(token.id, content));
+      }
+      return;
+    }
+
+    if (game.system?.id === "dnd5e") {
+      if (token.actor && isActorMuted(token.actor)) {
+        if (is3DCanvasActive() && token.id) {
+          queueMicrotask(() => removeDuplicate3DBouncingText(token.id, content));
+        }
+        return;
+      }
+      return wrapped.call(this, origin, content, options, ...rest);
+    }
+
+    const absVal = Math.abs(Math.round(parsed));
+    const sign = normalized.startsWith("+") ? "+" : normalized.startsWith("-") || parsed < 0 ? "-" : "";
+    const fill = parseHexColor(options?.fill) ?? (parsed > 0 ? CATEGORY_COLORS.heal : CATEGORY_COLORS.plain);
+    const scaleFactor = Math.max(0.6, Math.min(2.0, (Number(options?.fontSize) || 32) / 32));
+
+    broadcastTokenPopups(token, [{
+      category: parsed > 0 && !options?.fill ? "heal" : fill,
+      amount: absVal,
+      caption: `${sign}${absVal}`,
+      scaleFactor
+    }]);
+    if (is3DCanvasActive() && token.id) {
+      queueMicrotask(() => removeDuplicate3DBouncingText(token.id, content));
+    }
+    return;
+  } catch (err) {
+    console.error(`${MODULE_ID} | Ошибка перехвата createScrollingText:`, err);
+    return wrapped.call(this, origin, content, options, ...rest);
+  } finally {
+    _inScrollingTextIntercept = false;
+  }
+}
+
 function installScrollingTextInterceptor(): void {
+  if (_scrollingTextLibWrapped) return;
+
+  const hasLibWrapper =
+    typeof (globalThis as any).libWrapper?.register === "function" &&
+    Boolean(game?.modules?.get?.("lib-wrapper")?.active);
+  if (hasLibWrapper) {
+    try {
+      (globalThis as any).libWrapper.register(
+        MODULE_ID,
+        "foundry.canvas.groups.InterfaceCanvasGroup.prototype.createScrollingText",
+        handleScrollingTextIntercept,
+        "MIXED"
+      );
+      _scrollingTextLibWrapped = true;
+      return;
+    } catch (err) {
+      console.warn(`${MODULE_ID} | libWrapper registration failed for createScrollingText, falling back to direct wrap:`, err);
+    }
+  }
+
   const proto = foundry?.canvas?.groups?.InterfaceCanvasGroup?.prototype
     ?? canvas?.interface?.constructor?.prototype;
   if (!proto || typeof proto.createScrollingText !== "function") return;
-  if (proto.__ssCombatNumbersWrapped) return;
-  proto.__ssCombatNumbersWrapped = true;
+  if ((proto.createScrollingText as any).__ssCombatNumbersFn) return;
 
   const nativeScrollingText = proto.createScrollingText;
-  proto.createScrollingText = function (origin: any, content: any, options: any, ...rest: any[]) {
-    try {
-      if (!isFeatureActive()) {
-        return nativeScrollingText.call(this, origin, content, options, ...rest);
-      }
-      if (options?.[BYPASS_CAPTURE]) {
-        const cleanOpts = { ...options };
-        delete cleanOpts[BYPASS_CAPTURE];
-        return nativeScrollingText.call(this, origin, content, cleanOpts, ...rest);
-      }
-
-      const rawText = String(content ?? "").trim();
-      const normalized = rawText.replace(/\u2212/g, "-");
-      const parsed = Number(normalized);
-      // Pass non-numeric status labels ("Prone", "+Bleeding") straight through to Foundry's native renderer
-      if (!rawText || !Number.isFinite(parsed)) {
-        return nativeScrollingText.call(this, origin, content, options, ...rest);
-      }
-
-      const token = canvas?.tokens?.placeables?.find((t: any) =>
-        t?.center && origin && t.center.x === origin.x && t.center.y === origin.y
-      );
-      if (!token) {
-        return nativeScrollingText.call(this, origin, content, options, ...rest);
-      }
-      if (!token.visible || !token.renderable || token.document?.hidden) return;
-
-      if (game.system?.id === "dnd5e") {
-        if (token.actor && isActorMuted(token.actor)) return;
-        return nativeScrollingText.call(this, origin, content, options, ...rest);
-      }
-
-      const absVal = Math.abs(Math.round(parsed));
-      const sign = normalized.startsWith("+") ? "+" : normalized.startsWith("-") || parsed < 0 ? "-" : "";
-      const fill = parseHexColor(options?.fill) ?? (parsed > 0 ? CATEGORY_COLORS.heal : CATEGORY_COLORS.plain);
-      const scaleFactor = Math.max(0.6, Math.min(2.0, (Number(options?.fontSize) || 32) / 32));
-
-      broadcastTokenPopups(token, [{
-        category: parsed > 0 && !options?.fill ? "heal" : fill,
-        amount: absVal,
-        caption: `${sign}${absVal}`,
-        scaleFactor
-      }]);
-      return;
-    } catch (err) {
-      console.error(`${MODULE_ID} | Ошибка перехвата createScrollingText:`, err);
-      return nativeScrollingText.call(this, origin, content, options, ...rest);
-    }
+  const wrappedScrollingText: any = function (this: any, origin: any, content: any, options: any, ...rest: any[]) {
+    return handleScrollingTextIntercept.call(this, nativeScrollingText, origin, content, options, ...rest);
   };
+  wrappedScrollingText.__ssCombatNumbersFn = true;
+  proto.createScrollingText = wrappedScrollingText;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -920,11 +1147,23 @@ Hooks.once("setup", () => {
 Hooks.once("ready", () => {
   patchSystemDisplayTokenEffect();
   installScrollingTextInterceptor();
+  // Re-verify outer interceptor after all `ready` hooks (e.g. `levels-3d-preview`'s libWrapper `showBouncingText`)
+  queueMicrotask(() => installScrollingTextInterceptor());
 });
 
 Hooks.on("canvasTearDown", () => {
   for (const popup of [..._livePopups]) popup.dispose();
   _burstSlots.clear();
+  remove3DOverlayRoot();
+});
+
+Hooks.on("3DCanvasToggleMode", (active: boolean) => {
+  for (const popup of [..._livePopups]) popup.dispose();
+  if (active) {
+    installScrollingTextInterceptor();
+  } else {
+    remove3DOverlayRoot();
+  }
 });
 
 Hooks.on("dnd5e.calculateDamage", (actor: any, damages: any) => {

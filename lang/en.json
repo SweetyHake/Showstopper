@@ -38,7 +38,7 @@
           "doneBar": "Preload complete"
         },
         "config": {
-          "titleFor": "Intro: {name}",
+          "titleFor": "Intro for {name}",
           "buttonTooltip": "Configure Introduction",
           "contextMenu": "Configure Introduction",
           "labels": {
@@ -63,7 +63,7 @@
           "resetDone": "Introduction settings reset"
         },
         "effectSettings": {
-          "titleFor": "Effect Settings: {name}",
+          "titleFor": "Effect Settings for {name}",
           "commonSettings": "Sound",
           "uniqueSettings": "Effect",
           "defaultHint": "Leave fields empty to use defaults",
@@ -230,7 +230,7 @@
           "name": "Terminal",
           "description": "Terminal dossier with sequential typing, ID photo, and status",
           "defaultTitle": "Entry",
-          "bootLine1": "SYSTEM BOOT: SEQUENCE INITIALIZED",
+          "bootLine1": "SYSTEM BOOT // SEQUENCE INITIALIZED",
           "bootLine2": "DOSSIER DATABASE v2.4.1 // ACCESS GRANTED",
           "bootLine3": "MEMORY CHECK ............ 640K OK",
           "topbarLeft": "SYSCOM OS v2.4.1 // SECURE CHANNEL",
@@ -425,7 +425,7 @@
         },
         "battleStats": {
           "name": "Theater of Legends",
-          "description": "Animated session recap: hero titles, rankings, and combat stats",
+          "description": "Animated session recap with hero titles, rankings, and combat stats",
           "requiresSystem": "Requires D&D 5e",
           "alreadyPlaying": "Already playing",
           "noData": "No session data yet",
@@ -1065,7 +1065,7 @@
     },
     "ItemDisplay": {
       "ConfigTitle": "Item Display",
-      "ConfigTitleFor": "Item Display: {name}",
+      "ConfigTitleFor": "Item Display for {name}",
       "ConfigButton": "Configure Display",
       "ContextMenuSheet": "Open Sheet",
       "ContextMenuConfig": "Display Config",
@@ -1214,7 +1214,7 @@
     },
     "Portrait": {
       "SettingsTitle": "Portrait Settings",
-      "SettingsTitleFor": "Portrait: {name}",
+      "SettingsTitleFor": "Portrait for {name}",
       "SectionIdentity": "Display",
       "SectionImages": "Portraits",
       "DisplayName": "Display Name",
@@ -1334,6 +1334,46 @@
         "Hint": "Smooth camera panning and zooming"
       }
     },
+    "SmoothScroll": {
+      "Title": "Smooth UI",
+      "Label": "Configure",
+      "MenuHint": "Smooth wheel scrolling, chat and combat auto-scroll, high-refresh window dragging, folders, HUD, and tooltips",
+      "TabScroll": "Scrolling",
+      "TabUI": "Interface",
+      "SectionGeneral": "General",
+      "SectionScroll": "Scroll Physics",
+      "SectionUI": "Windows, Folders & HUD",
+      "Enable": "Smooth Wheel Scrolling",
+      "Save": "Save",
+      "Enabled": {
+        "Name": "Smooth Wheel Scrolling",
+        "Hint": "Smooth wheel scrolling across the sidebar, chat, character sheets, journals, compendiums, and windows at native display refresh rate"
+      },
+      "SmoothAutoScroll": {
+        "Name": "Smooth Chat & Combat Auto-Scroll",
+        "Hint": "Smoothly glides the chat log on new messages or jump-to-bottom and centers the combat tracker on turn change"
+      },
+      "Speed": {
+        "Name": "Damping Speed",
+        "Hint": "Higher values reach the target faster; lower values give softer inertia"
+      },
+      "StepMultiplier": {
+        "Name": "Wheel Step Multiplier",
+        "Hint": "Controls how far scrollable panels move per mouse wheel notch"
+      },
+      "SmoothWindowDrag": {
+        "Name": "Smooth Window Dragging",
+        "Hint": "Removes Foundry's 60 FPS drag throttle and adds subtle micro-inertia for 144/240 Hz displays"
+      },
+      "SmoothWindows": {
+        "Name": "Smooth Windows, HUD, Menus & Tooltips",
+        "Hint": "Soft open, close, and minimize transitions for floating windows, Token HUD, context menus, and tooltips"
+      },
+      "SmoothFolders": {
+        "Name": "Smooth Directory Folders",
+        "Hint": "Smooth expand and collapse animations for folders in the sidebar and compendiums"
+      }
+    },
     "blood": {
       "splatterConflict": "Splatter is active alongside Showstopper. Disable Splatter or Showstopper's blood system to avoid duplicate effects",
       "settings": {
@@ -1422,7 +1462,9 @@
         "toneGrimdark": "Grimdark",
         "toneFamily": "Mild",
         "damageProfiles": "Damage Type Effects",
-        "damageProfilesHint": "Fire cauterizes, necrotic blackens, cold freezes, poison and acid tint blood",
+        "damageProfilesHint": "Necrotic blackens blood, acid tints it, bludgeoning reduces splatter",
+        "noBloodTypes": "Bloodless Damage Types",
+        "noBloodTypesHint": "Comma-separated. Hits dealing only these types produce no blood stains or token blood. Leave empty to allow blood from all damage",
         "backSplash": "Back-Splatter",
         "backSplashHint": "Directed hits spray droplets back toward the attacker",
         "castOff": "Swing Arc",
@@ -1431,6 +1473,8 @@
         "wallDripsHint": "Heavy hits near walls leave vertical blood drips",
         "bloodied": "Bloodied Overlay",
         "bloodiedHint": "Accumulate persistent blood stains on tokens from damage and bleeding until washed off by rain, water, or manually",
+        "nearbySplash": "Splash Nearby Tokens",
+        "nearbySplashHint": "Heavy hits and kills splatter blood onto nearby tokens based on strike direction, distance, and walls",
         "corpseImprints": "Corpse Imprints",
         "corpseImprintsHint": "Leave a dark stained silhouette under slain NPCs",
         "sectionSimulation": "Weather & Time",
@@ -1449,7 +1493,7 @@
         "modePaint": "Brush",
         "eraseModeTitle": "Eraser mode",
         "eraseAllMats": "All substances",
-        "eraseOnlyMat": "Only: {material}",
+        "eraseOnlyMat": "Only {material}",
         "color": "Trail color",
         "size": "Brush size",
         "sizeShort": "Size",
@@ -1457,7 +1501,7 @@
         "alpha": "Opacity",
         "alphaShort": "Opacity",
         "elevation": "Elevation",
-        "elevManualTip": "Elevation ceiling: Q / E, Shift for 0.1",
+        "elevManualTip": "Elevation ceiling (Q / E, Shift for 0.1)",
         "erase": "Eraser",
         "noWash": "Do not wash in rain",
         "noWashShort": "No wash",
@@ -1466,7 +1510,7 @@
         "clearConfirm": "Remove all {count} stains from the scene? Ctrl+Z to undo",
         "clearAll": "Clear All",
         "clearMaterial": "Substance",
-        "clearMaterialFmt": "Clear: {material}",
+        "clearMaterialFmt": "Clear {material}",
         "clearMaterialTip": "Clear selected substance only",
         "clearMaterialTitle": "Clear Substance?",
         "clearMaterialConfirm": "Remove all {count} «{material}» stains from the scene? Ctrl+Z to undo",
@@ -1484,26 +1528,36 @@
           "snow": "Snow"
         },
         "snowCardTitle": "Snow Depth & Relief",
-        "snowAltShort": "Alt: −1",
+        "snowAltShort": "Alt −1",
         "snowAltHint": "Alt + LMB lowers snow by one level",
         "snowSkirt": "Apron",
         "snowSkirtTip": "Soft snow transition around tall drifts",
-        "snowSizePresetsTip": "Brush size: [ / ] or Shift + wheel",
+        "snowSizePresetsTip": "Brush size [ / ] or Shift + wheel",
+        "snowLayer": "Snow Layer",
+        "snowFeetUnit": "ft",
+        "depthBadgeFmt": "{feet} ft (L{level})",
+        "depthBadgeFrostFmt": "Frost (L{level})",
+        "elevBadgeFmt": "H {value}",
+        "sizeBadgeFmt": "S {value}",
         "snowDepth": {
           "auto": "Auto +1",
-          "lv1": "I Frost",
-          "lv2": "II Blanket",
-          "lv3": "III Drift",
-          "lv4": "IV Bank",
-          "lv5": "V Dune"
+          "lv1": "Frost",
+          "lv2": "0.5 ft",
+          "lv3": "1 ft",
+          "lv4": "2 ft",
+          "lv5": "3 ft",
+          "lv6": "4 ft",
+          "lv7": "5 ft"
         },
         "snowDepthTip": {
-          "auto": "Raises snow depth with each stroke · key 0",
-          "lv1": "Light frost without footprints · key 1",
-          "lv2": "Even snow cover that holds footprints · key 2",
-          "lv3": "Low drift that leaves a trail · key 3",
-          "lv4": "Tall snowbank with deep shadow · key 4",
-          "lv5": "Massive deep snowbank · key 5"
+          "auto": "Raises snow layer with each stroke up to 5 ft (key 0)",
+          "lv1": "Light frost, footprints only (key 1)",
+          "lv2": "0.5 ft cover, depresses to ground (key 2)",
+          "lv3": "1 ft snowdrift (key 3)",
+          "lv4": "2 ft snowdrift (key 4)",
+          "lv5": "3 ft snowdrift (key 5)",
+          "lv6": "4 ft snowdrift (key 6)",
+          "lv7": "5 ft snowdrift (key 7)"
         },
         "countTip": "Stains on the scene",
         "touchOnly": "Trail brush works with a mouse only"
@@ -1715,7 +1769,7 @@
     },
     "finisherPrompt": {
       "title": "Target Down!",
-      "subtitle": "Choose a finisher: {name}",
+      "subtitle": "Choose a finisher for {name}",
       "recommended": "Matched",
       "weaponMatched": "Weapon Fit",
       "random": "Random",
@@ -1726,7 +1780,7 @@
     "tileSlicer": {
       "toolTitle": "Slice Tiles",
       "gmOnly": "Only the GM can slice tiles",
-      "hintDrag": "Drag LMB across a tile to slice it in two (Shift — snap 15°, RMB / Esc — exit)"
+      "hintDrag": "Drag LMB across a tile to slice it in two (Shift to snap 15°, RMB or Esc to exit)"
     },
     "SoftFog": {
       "Title": "Fog & Lighting",
@@ -1750,8 +1804,179 @@
       "SectionTitle": "Door Lighting",
       "Enabled": {
         "Name": "Enhanced Animated Door Lighting",
-        "Hint": "Smoothly updates lighting and vision as animated doors open or close, and keeps open door leaves blocking light, sight, and movement in their open position"
+        "Hint": "Smoothly updates lighting and vision while animated doors open or close, keeping open door leaves blocking sight, sound, and movement"
+      },
+      "BlockOpenLeaves": {
+        "Name": "Door Leaf Light Shadows",
+        "Hint": "Swinging and open door leaves cast geometric light shadows from nearby wall sconces. When off, light streams smoothly through the widening doorway gap without casting dark shadow wedges in front of the door while leaves still block sight and movement"
       }
+    },
+    "ImmersiveVision": {
+      "Title": "Lighting, Fog & Vision",
+      "MenuName": "Lighting, Fog & Vision",
+      "MenuLabel": "Configure",
+      "MenuHint": "Soft fog of war, animated doors, photometric lighting, peripheral vision, creature profiles, and outdoor light spill",
+      "TabLights": "Lights",
+      "TabFog": "Fog",
+      "TabVision": "Vision",
+      "TabOutdoor": "Outdoor",
+      "SectionLights": "Soft Lighting and Photometric Curve",
+      "SectionClient": "Personal Client Display",
+      "SectionPeripheral": "Peripheral Vision",
+      "SectionProfiles": "Creature Vision Profiles",
+      "SectionOutdoor": "Outdoor and Cave Light Spill",
+      "LightsEnabled": {
+        "Name": "Enable Soft Photometric Lighting",
+        "Hint": "Replaces hard light circles with smooth edges and physically inspired inverse-square light falloff"
+      },
+      "LightSoftEdge": {
+        "Name": "Light Edge Softness (%)",
+        "Hint": "Minimum outer feathering applied to ambient and token light sources"
+      },
+      "LightPhotometric": {
+        "Name": "Photometric Curve (%)",
+        "Hint": "Creates a vibrant bright core with a long, smooth dim tail"
+      },
+      "VisionSoftEdge": {
+        "Name": "Vision Edge Softness (%)",
+        "Hint": "Softens the outer boundary of token sight and darkvision circles"
+      },
+      "ClientEnabled": {
+        "Name": "Enable Effects on This Client",
+        "Hint": "Allows each player to toggle immersive lighting and vision effects locally"
+      },
+      "ClientPeripheralScale": {
+        "Name": "Peripheral Intensity (%)",
+        "Hint": "Personal multiplier for peripheral blur, desaturation, and edge dimming"
+      },
+      "PeripheralEnabled": {
+        "Name": "Enable Peripheral Vision",
+        "Hint": "Gradually softens focus, color saturation, and brightness near the edge of sight"
+      },
+      "PeripheralStart": {
+        "Name": "Peripheral Start (% of Radius)",
+        "Hint": "Distance from the token where peripheral softening begins"
+      },
+      "PeripheralRange": {
+        "Name": "Focus Radius in Daylight (Cells)",
+        "Hint": "Used when a token has unlimited sight range in bright light"
+      },
+      "PeripheralBlur": {
+        "Name": "Peripheral Blur (%)",
+        "Hint": "Soft optical defocus at the edge of vision"
+      },
+      "PeripheralDesat": {
+        "Name": "Peripheral Desaturation (%)",
+        "Hint": "Reduces color saturation near the outer edge of vision"
+      },
+      "PeripheralDim": {
+        "Name": "Peripheral Dimming (%)",
+        "Hint": "Subtle darkening toward the edge of vision"
+      },
+      "ProfilesEnabled": {
+        "Name": "Enable Creature Vision Profiles",
+        "Hint": "Applies distinct low-light boost, contrast, and color tone per creature species"
+      },
+      "ProfilesAuto": {
+        "Name": "Auto-Detect Profile from Actor",
+        "Hint": "Automatically picks a matching profile from creature type and ancestry when set to Auto"
+      },
+      "TokenPreviewTool": "Token-Eye Vision Preview",
+      "TokenPreviewBtn": "Toggle Preview",
+      "PreviewNotifyOn": "Token-Eye Preview active for {name} ({profile})",
+      "PreviewNoToken": "Select or place a token on the scene to preview its vision",
+      "LightOverride": {
+        "Legend": "Showstopper Soft Light",
+        "Mode": "Light Falloff Mode",
+        "Inherit": "World Default",
+        "Custom": "Custom Override",
+        "Off": "Vanilla Foundry"
+      },
+      "TokenProfile": {
+        "Name": "Vision Profile",
+        "Hint": "Visual tone, low-light response, and peripheral focus used when viewing through this token"
+      },
+      "Profiles": {
+        "Auto": "Auto (By Species)",
+        "Default": "Standard (Human)",
+        "Elf": "Twilight (Elven)",
+        "Dwarf": "Subterranean (Dwarven)",
+        "Beast": "Predator (Beast)",
+        "Dragon": "Draconic",
+        "Undead": "Spectral (Undead)",
+        "Fey": "Mystic (Fey)",
+        "None": "Disabled"
+      },
+      "Outdoor": {
+        "Preset": "Outdoor Light Preset",
+        "PresetHint": "Projects natural outdoor light from scene borders that softly spills through cave mouths, windows, and open doors",
+        "PresetOff": "Disabled",
+        "PresetDaylight": "Daylight",
+        "PresetSunset": "Sunset / Dawn",
+        "PresetMoonlight": "Moonlight",
+        "PresetStarlight": "Starlight",
+        "PresetOvercast": "Overcast Sky",
+        "Direction": "Light Direction",
+        "DirSurround": "All Sides",
+        "DirTop": "North (Top)",
+        "DirBottom": "South (Bottom)",
+        "DirLeft": "West (Left)",
+        "DirRight": "East (Right)",
+        "DirTopLeft": "North-West",
+        "DirTopRight": "North-East",
+        "DirBottomLeft": "South-West",
+        "DirBottomRight": "South-East",
+        "SpillRadius": "Spill Depth (Cells)",
+        "SpillRadiusHint": "How far outdoor light reaches inward through open entrances",
+        "Intensity": "Intensity (%)",
+        "Softness": "Falloff Softness (%)",
+        "NoScene": "Open a scene to configure outdoor light spill"
+      }
+    },
+    "Boundless": {
+      "PoiTool": "Boundless Location Pins",
+      "PoiToolHint": "Pin Mode. Left-click map to create, drag pin to move, Right-click for menu, Esc to exit.",
+      "PoiAddHere": "Add Location Pin",
+      "PoiEditTitle": "Edit Location Pin",
+      "PoiNamePrompt": "Location Name",
+      "PoiDefaultName": "New Location",
+      "PoiSubtitle": "Subtitle",
+      "PoiSubtitlePlaceholder": "Optional",
+      "PoiCategory": "Icon and Zoom Tier",
+      "PoiKindMajor": "Region / Capital (Macro)",
+      "PoiKindMinor": "Location / District (Mid Zoom)",
+      "PoiKindDetail": "Building / Spot (Close-Up)",
+      "PoiColorScale": "Accent Color and Landing Scale",
+      "PoiUseCurrentScale": "Use current camera scale",
+      "PoiJournal": "Linked Journal",
+      "PoiJournalNone": "None",
+      "PoiJournalNoAccess": "You do not have permission to view this journal.",
+      "PoiOpenJournal": "Open Journal",
+      "PoiHidden": "Hidden (GM only)",
+      "PoiShowPlayers": "Reveal to Players",
+      "PoiHidePlayers": "Hide from Players",
+      "PoiEdit": "Edit",
+      "PoiSave": "Save",
+      "PoiCreate": "Create",
+      "PoiFly": "Fly To",
+      "PoiDelete": "Delete",
+      "PoiIcons": {
+        "City": "City / Capital",
+        "Village": "Village",
+        "Castle": "Fortress / Castle",
+        "Tavern": "Tavern",
+        "Dungeon": "Ruins / Dungeon",
+        "Camp": "Camp",
+        "Port": "Port / Harbor",
+        "Nature": "Nature / Forest",
+        "Bridge": "Bridge / Crossing",
+        "Landmark": "Landmark / Beacon",
+        "Pin": "Standard Pin"
+      },
+      "CharFallbackName": "Character",
+      "CharOtherLevel": "Other Level",
+      "FogBrushTool": "Boundless Fog Brush",
+      "FogBrushHint": "Fog Brush. Left-click to reveal, Shift + Left-click to hide, Alt + Wheel to resize, Esc to exit."
     }
   }
 }

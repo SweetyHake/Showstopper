@@ -14,10 +14,10 @@ import { registerSocketHandler } from '../core/socket-manager.mjs';
 import { BloodStore, readBloodFlag, STAIN, MATERIAL_MAX } from './stains.mjs';
 import { BloodRenderer } from './renderer.mjs';
 import { BloodAtlas } from './textures.mjs';
-import { BloodEventHooks, SYSTEM_HP_PATHS, groundStainDefs } from './events.mjs';
+import { BloodEventHooks, SYSTEM_HP_PATHS, DEFAULT_NO_BLOOD_TYPES, isBloodlessDamage, groundStainDefs } from './events.mjs';
 import { getSnowAdapter, hasSnowAdapter, onSnowAdapter, meltSnowAt, blastSnowAt, freezeSnowAt, sweepDoorSnow, burySnowTracksAt } from './snow-bridge.mjs';
 import { registerBloodZoneBehavior } from './zones.mjs';
-import { registerBloodiedOverlay, teardownBloodied, syncBloodiedAll, getTokenBlood, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
+import { registerBloodiedOverlay, teardownBloodied, syncBloodiedAll, getTokenBlood, getTokenBloodColor, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
 import { RainWashEngine } from './rain-wash.mjs';
 import { clearCorpseImprints } from './corpse.mjs';
 import { BloodBrush } from './brush.mjs';
@@ -26,6 +26,7 @@ import { wireBloodUndo, patchNativeUndo, resetBloodUndo, pushBloodOp, undoLastBl
 import { initBloodParticles, stopAllBursts, playBurst, debugStats as particleDebugStats } from './particles.mjs';
 import { surfaceAt } from './elevation.mjs';
 import { registerTokenColorField, tokenBloodColor } from './token-color.mjs';
+import { registerBlood3DSource, syncBlood3DFromStore } from '../integrations/levels-3d.mjs';
 const L = (key) => `${MODULE_ID}.blood.settings.${key}`;
 let _store = null;
 let _renderer = null;
@@ -187,6 +188,10 @@ function _registerSettings() {
         ...world, type: Boolean, default: true,
         name: L('damageProfiles'), hint: L('damageProfilesHint')
     });
+    game.settings.register(MODULE_ID, 'bloodNoBloodTypes', {
+        ...world, type: String, default: DEFAULT_NO_BLOOD_TYPES,
+        name: L('noBloodTypes'), hint: L('noBloodTypesHint')
+    });
     game.settings.register(MODULE_ID, 'bloodBackSplash', {
         ...world, type: Boolean, default: true,
         name: L('backSplash'), hint: L('backSplashHint')
@@ -203,6 +208,10 @@ function _registerSettings() {
     game.settings.register(MODULE_ID, 'bloodBloodied', {
         ...world, type: Boolean, default: true,
         name: L('bloodied'), hint: L('bloodiedHint')
+    });
+    game.settings.register(MODULE_ID, 'bloodNearbySplash', {
+        ...world, type: Boolean, default: true,
+        name: L('nearbySplash'), hint: L('nearbySplashHint')
     });
     game.settings.register(MODULE_ID, 'bloodCorpseImprints', {
         ...world, type: Boolean, default: false,
@@ -302,6 +311,7 @@ function _teardown() {
     }
     catch { /* noop */ }
     _store = null;
+    syncBlood3DFromStore({ kind: 'clear' });
     resetBloodUndo(); // stain IDs are per-scene: undo stack does not survive scene switches
 }
 function _boot() {
@@ -327,6 +337,7 @@ function _boot() {
     }
     _store.setRenderer(_renderer);
     _renderer.rebuildFrom(_store.stains);
+    syncBlood3DFromStore({ immediate: true });
     _brush = _brush ?? new BloodBrush(() => _store, () => _renderer);
     wireBloodUndo(() => ({ store: _store, renderer: _renderer }));
 }
@@ -385,6 +396,7 @@ function _onUpdateScene(scene, changes) {
         return;
     const data = readBloodFlag(canvas.scene);
     _store.reconcile(data ?? { stains: [], nextId: 1 });
+    syncBlood3DFromStore({ immediate: true });
 }
 /* ------------------------------- scene controls ------------------------------- */
 function _registerControls() {
@@ -509,15 +521,21 @@ function _buildAPI() {
         isEnabled: () => _enabled(),
         /** Manual splatter on a token (GM-side: generation + broadcast). */
         splat: (token, opts) => _events?.splat(token, opts),
+        /** Splatter nearby tokens around a bleeding source (GM-side). */
+        splashNearbyTokens: (source, opts) => (_gmGate() && _events) ? _events.splashNearbyTokens(source, opts) : [],
+        /** Whether a hit carrying `types` is configured as bloodless (`bloodNoBloodTypes`). */
+        isBloodlessDamage: (types) => isBloodlessDamage(types),
         /** Read persisted blood coat level (0..1) on a token or actor. */
         getTokenBlood: (token) => getTokenBlood(token),
-        /** Set persisted blood coat level (0..1) on a token or actor (GM only). */
-        setTokenBlood: (token, amount) => {
+        /** Read persisted blood coat color (#rrggbbaa) on a token or actor, or null if using own blood color. */
+        getTokenBloodColor: (token) => getTokenBloodColor(token),
+        /** Set persisted blood coat level (0..1) and optional color on a token or actor (GM only). */
+        setTokenBlood: (token, amount, opts) => {
             if (!game.user.isGM) {
                 _gmGate();
                 return Promise.resolve(getTokenBlood(token));
             }
-            return setTokenBlood(token, amount);
+            return setTokenBlood(token, amount, opts);
         },
         /** Accumulate persisted blood coat (0..1) on a token or actor (GM only). */
         addTokenBlood: (token, delta, opts) => {
@@ -635,11 +653,11 @@ function _buildAPI() {
             get available() { return hasSnowAdapter(); },
             stats: () => _snow?.stats() ?? null,
             clear: () => _clearSnow(),
-            meltAt: (x, y, radius = 120, intensity = 1, opts = {}) => _store ? meltSnowAt(_store, x, y, radius, intensity, opts) : 0,
-            blastAt: (x, y, radius = 120, intensity = 1, dir = null, elev = 0, opts = {}) => _store ? blastSnowAt(_store, x, y, radius, intensity, dir, elev, opts) : 0,
-            freezeAt: (x, y, radius = 100, elev = 0) => _store ? freezeSnowAt(_store, x, y, radius, elev) : null,
-            buryTracksAt: (x, y, radius = 120, surface = null, strength = 1, opts = {}) => _store ? burySnowTracksAt(_store, x, y, radius, surface, strength, opts) : 0,
-            sweepDoor: (wallDoc, changes = { ds: 1 }, opts = {}) => _store ? sweepDoorSnow(_store, wallDoc, changes, opts) : { cleared: 0, piled: 0, type: null }
+            meltAt: (x, y, radius = 120, intensity = 1, opts = {}) => (_gmGate() && _store) ? meltSnowAt(_store, x, y, radius, intensity, opts) : 0,
+            blastAt: (x, y, radius = 120, intensity = 1, dir = null, elev = 0, opts = {}) => (_gmGate() && _store) ? blastSnowAt(_store, x, y, radius, intensity, dir, elev, opts) : 0,
+            freezeAt: (x, y, radius = 100, elev = 0) => (_gmGate() && _store) ? freezeSnowAt(_store, x, y, radius, elev) : null,
+            buryTracksAt: (x, y, radius = 120, surface = null, strength = 1, opts = {}) => (_gmGate() && _store) ? burySnowTracksAt(_store, x, y, radius, surface, strength, opts) : 0,
+            sweepDoor: (wallDoc, changes = { ds: 1 }, opts = {}) => (_gmGate() && _store) ? sweepDoorSnow(_store, wallDoc, changes, opts) : { cleared: 0, piled: 0, type: null }
         },
         internal: {
             get store() { return _store; },
@@ -767,6 +785,10 @@ Hooks.once('ready', () => {
     registerTokenColorField();
     registerBloodiedOverlay();
     _warnSplatterConflict();
+    registerBlood3DSource({
+        getStore: () => _store,
+        getMaskAtlas: () => BloodAtlas.ensure()
+    });
     registerAPI('blood', _buildAPI());
 });
 // Register control buttons at module load (same as `main.mjs`), not on `ready` —
@@ -810,6 +832,7 @@ function _rebuildOnLevelChange(levelDoc) {
     if (levelDoc?.parent?.id && levelDoc.parent.id !== canvas.scene.id)
         return;
     _renderer.rebuildFrom(_store.stains);
+    syncBlood3DFromStore({ immediate: true });
 }
 Hooks.on('updateLevel', _rebuildOnLevelChange);
 Hooks.on('deleteLevel', _rebuildOnLevelChange);

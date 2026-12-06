@@ -85,10 +85,52 @@ export function hasBleedStatus(token) {
     return false;
 }
 export function statusBleedOn() { return settingGet('bloodBleedStatus', true); }
-/** Token is "bleeding": has a bleed status effect OR HP crossed the threshold. */
+// Tokens whose HP dropped below the bleeding threshold ONLY via bloodless damage
+// (e.g. fire, psychic, cold, lightning). Cleared on any bloody hit, healing above
+// threshold, token deletion, or scene teardown. Status bleeding still overrides it.
+const _bloodlessWoundIds = new Set();
+const _bloodyHitIds = new Set();
+function _tokenKey(tokenOrDoc) {
+    return tokenOrDoc?.id ?? tokenOrDoc?.document?.id ?? null;
+}
+export function isBloodlessWound(tokenOrDoc) {
+    const id = _tokenKey(tokenOrDoc);
+    return Boolean(id && _bloodlessWoundIds.has(id));
+}
+export function hasBloodyHit(tokenOrDoc) {
+    const id = _tokenKey(tokenOrDoc);
+    return Boolean(id && _bloodyHitIds.has(id));
+}
+export function markBloodlessWound(tokenOrDoc) {
+    const id = _tokenKey(tokenOrDoc);
+    if (id)
+        _bloodlessWoundIds.add(id);
+}
+export function markBloodyHit(tokenOrDoc) {
+    const id = _tokenKey(tokenOrDoc);
+    if (!id)
+        return;
+    _bloodlessWoundIds.delete(id);
+    _bloodyHitIds.add(id);
+}
+export function clearBloodlessWound(tokenOrDoc, { clearBloody = false } = {}) {
+    const id = _tokenKey(tokenOrDoc);
+    if (!id)
+        return;
+    _bloodlessWoundIds.delete(id);
+    if (clearBloody)
+        _bloodyHitIds.delete(id);
+}
+export function resetBloodlessWounds() {
+    _bloodlessWoundIds.clear();
+    _bloodyHitIds.clear();
+}
+/** Token is "bleeding": has a bleed status effect OR HP crossed the threshold via bloody damage. */
 export function isBleeding(token) {
     if (statusBleedOn() && hasBleedStatus(token))
         return true;
+    if (isBloodlessWound(token))
+        return false;
     return isWounded(token);
 }
 /** Threshold bleeding: for HP systems `hp` is remaining health (bleeding when
@@ -98,13 +140,13 @@ export function isWounded(token) {
     const actor = token?.actor ?? token?.document?.actor;
     if (!actor)
         return false;
-    const hp = getHp(actor), max = getHpMax(actor);
+    const paths = hpPaths();
+    const hp = num(prop(actor?.system, paths.cur)), max = num(prop(actor?.system, paths.max));
     if (hp === undefined || !max)
         return false;
-    const { wounds } = hpPaths();
     const threshold = settingGet('bloodThreshold', 50);
     const pct = (100 * hp) / max;
-    return wounds ? pct >= threshold : pct <= threshold;
+    return paths.wounds ? pct >= threshold : pct <= threshold;
 }
 export function resolveToken(actor) {
     try {
@@ -122,13 +164,15 @@ export function woundDepth(token) {
     if (!actor)
         return 0;
     let depth = 0;
-    const hp = getHp(actor), max = getHpMax(actor);
-    if (hp !== undefined && max) {
-        const { wounds } = hpPaths();
-        const threshold = settingGet('bloodThreshold', 50);
-        const pct = (100 * hp) / max;
-        const badShare = wounds ? pct : 100 - pct; // damage/wound percentage
-        depth = Math.max(0, Math.min(1, (badShare - threshold) / Math.max(1, 100 - threshold)));
+    if (!isBloodlessWound(token)) {
+        const paths = hpPaths();
+        const hp = num(prop(actor?.system, paths.cur)), max = num(prop(actor?.system, paths.max));
+        if (hp !== undefined && max) {
+            const threshold = settingGet('bloodThreshold', 50);
+            const pct = (100 * hp) / max;
+            const badShare = paths.wounds ? pct : 100 - pct; // damage/wound percentage
+            depth = Math.max(0, Math.min(1, (badShare - threshold) / Math.max(1, 100 - threshold)));
+        }
     }
     if (statusBleedOn() && hasBleedStatus(token))
         depth = Math.max(depth, 0.6);
@@ -154,12 +198,12 @@ export function hpShare(token) {
     const actor = token?.actor ?? token?.document?.actor;
     if (!actor)
         return null;
-    const hp = getHp(actor), max = getHpMax(actor);
+    const paths = hpPaths();
+    const hp = num(prop(actor?.system, paths.cur)), max = num(prop(actor?.system, paths.max));
     if (hp === undefined || !max)
         return null;
-    const { wounds } = hpPaths();
     const pct = (100 * hp) / max;
-    const bad = wounds ? pct : 100 - pct;
+    const bad = paths.wounds ? pct : 100 - pct;
     return Math.max(0, Math.min(1, bad / 100));
 }
 /** Dead? (HP: hp ≤ 0; wounds: wound counter reached max). Actorless tokens return false. */
@@ -167,10 +211,11 @@ export function isDeadDoc(doc) {
     const actor = doc?.actor ?? doc?.document?.actor;
     if (!actor)
         return false;
-    const hp = getHp(actor), max = getHpMax(actor);
+    const paths = hpPaths();
+    const hp = num(prop(actor?.system, paths.cur)), max = num(prop(actor?.system, paths.max));
     if (hp === undefined || !max)
         return false;
-    return hpPaths().wounds ? hp >= max : hp <= 0;
+    return paths.wounds ? hp >= max : hp <= 0;
 }
 /** Check whether a status effect matches a regex (`actor.statuses` Set and `actor.effects`). */
 function _hasStatusMatching(tokenOrDoc, re) {

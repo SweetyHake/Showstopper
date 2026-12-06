@@ -1376,11 +1376,11 @@ if (hasPlus) {
     check(snowLevelAt(store, 600, 500, 0) === SNOW_LEVEL.MEDIUM,
       'snow-level-2: 8 капель в клетке = уровень 2 (Небольшой снег)');
     hooks._trail.footprints({ id: 'lv2-walker', x: 500, y: 450, width: 1, height: 1, elevation: 0 }, { x: 700, y: 450 });
-    check(store.stains.some(s => s.t === STAIN.FOOTPRINT && s.m === 2),
-      'snow-level-2: на небольшом снегу (уровень 2) остаются следы ног (FOOTPRINT)');
+    check(store.stains.some(s => s.t === STAIN.SMEAR && s.m === 2),
+      'snow-level-2: начиная со 2-го уровня высоты (lv=2) остаются физические продавливания (SMEAR)');
 
     // Even with heavy regular snowfall in a cell (16 lv=2 droplets without any lv=3 drift),
-    // it remains level 2 (medium snow) and leaves ONLY footprints (no SMEAR trench)
+    // it remains level 2 (medium snow) and leaves physical depressions (SMEAR)
     for (let i = 0; i < 8; i++) {
       store.add([store.createStain({
         t: STAIN.DROPLETS, x: 565 + i * 10, y: 505, s: 58, a: 0.85, c: SNOW_COLOR, m: 2, lv: SNOW_LEVEL.MEDIUM
@@ -1389,8 +1389,8 @@ if (hasPlus) {
     check(snowLevelAt(store, 600, 500, 0) === SNOW_LEVEL.MEDIUM,
       'snow-level-2: плотный обычный снегопад (16 капель lv=2) не считается сугробом');
     hooks._trail.footprints({ id: 'lv2-dense-walker', x: 500, y: 450, width: 1, height: 1, elevation: 0 }, { x: 700, y: 450 });
-    check(store.stains.filter(s => s.t === STAIN.SMEAR).length === 0 && store.stains.some(s => s.t === STAIN.FOOTPRINT),
-      'snow-level-2: по плотному обычному снегу без сугробов остаются только следы ног (FOOTPRINT), а не борозда');
+    check(store.stains.filter(s => s.t === STAIN.SMEAR).length >= 2,
+      'snow-level-2: по снегу 2-го уровня остаются физические продавливания (SMEAR)');
 
     // Level 3 (waist-deep drift — 14+ lv=3 droplets in cell): volumetric rendering + wide body trench (not footprints!)
     store.clear({ broadcast: false });
@@ -1413,13 +1413,13 @@ if (hasPlus) {
     rDrift.addStains([store.stains[0]], { defer: false });
     rDrift.flush();
     const driftDraws = rDrift.chunks.get('0|0,0')?.canvas._log.length ?? 0;
-    check(driftDraws === 3, `snow-level-3: сугроб (lv=3) рисуется объёмно в 3 слоя (тень + масса + гребень, draws=${driftDraws})`);
+    check(driftDraws === 4, `snow-level-3: сугроб (lv=3) рисуется объёмно в 4 слоя (тень + склон + плато + гребень, draws=${driftDraws})`);
 
     hooks._trail.footprints({ id: 'lv3-walker', x: 500, y: 450, width: 1, height: 1, elevation: 0 }, { x: 700, y: 450 });
     const bodyTrailStains = store.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR);
     const trenchOnly = bodyTrailStains.filter(s => s.lv !== SNOW_LEVEL.DRIFT);
     const footStainsInDrift = store.stains.filter(s => s.t === STAIN.FOOTPRINT);
-    check(bodyTrailStains.length >= 2 && footStainsInDrift.length === 0 && trenchOnly.length === bodyTrailStains.length && trenchOnly.every(s => s.s >= 135),
+    check(bodyTrailStains.length >= 2 && footStainsInDrift.length === 0 && trenchOnly.length === bodyTrailStains.length && trenchOnly.every(s => s.s >= 125),
       `snow-level-3: в глубоком сугробе остаётся широкий полноценный трейл от тела персонажа без создания новых сугробов вокруг (SMEAR=${bodyTrailStains.length}, s>=${trenchOnly[0]?.s})`);
     // Walking over the same trampled trench again does NOT stack duplicate stamps on top
     const beforeRepeat = store.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR).length;
@@ -1608,10 +1608,10 @@ if (hasPlus) {
   };
   bleedDoc.object = { id: 'bt1', center: { x: 550, y: 500 }, document: bleedDoc, actor: bleedActor };
   hooks._trail.bleedingTrail(bleedDoc, { x: 750, y: 450 });
-  const tintedSnow = store.stains.find(s => s.i === snowPatch.i);
+  const snowAfterBleed = store.stains.find(s => s.i === snowPatch.i);
   const bloodOnSnow = store.stains.filter(s => !s.m);
-  check(bloodOnSnow.length >= 1 && tintedSnow && tintedSnow.c !== SNOW_COLOR,
-    `blood-on-snow: кровь впиталась в снег и окрасила сугроб (${tintedSnow?.c})`);
+  check(bloodOnSnow.length >= 1 && snowAfterBleed && snowAfterBleed.c === SNOW_COLOR,
+    `blood-on-snow: кровь легла на снег без розового окрашивания сугроба (${snowAfterBleed?.c})`);
 
   // 8) Door snow sweeping — ALL 5 door animation types (swing, slide, ascend, descend, swirl) + double
   for (const animType of ['swing', 'slide', 'ascend', 'descend', 'swirl']) {
@@ -2297,10 +2297,9 @@ if (hasPlus) {
         tSnow._cellDeck = [];
         tSnow._state = { t: 9000, frac: 0, q: 40, thawFrac: 0, thawQ: 0, lastElapsed: 1800 };
         tSnow._drain();
-        const freshSnow = tStore.stains.slice(prefill.length);
-        const rightHalfDrops = freshSnow.filter(s => s.x >= 500).length;
-        check(freshSnow.length === 40 && rightHalfDrops >= 26,
-          `snow-power-of-two: свежий снег приоритетно заполняет расчищенную половину карты (${rightHalfDrops}/${freshSnow.length} в пустой половине)`);
+        const rightHalfDrops = tStore.stains.filter(s => s.x >= 500).length;
+        check(tStore.stains.length === prefill.length + 40 && rightHalfDrops >= 26,
+          `snow-power-of-two: свежий снег приоритетно заполняет расчищенную половину карты (${rightHalfDrops}/40 в пустой половине)`);
       } finally {
         tSnow.dispose();
         canvas.scene = savedSc;
@@ -2332,7 +2331,7 @@ if (hasPlus) {
       dRend.flush();
       const draws5 = dRend.chunks.get('0|0,0')?.canvas._log.length ?? 0;
 
-      check(draws2 === 2 && draws3 === 3 && draws4 === 4 && draws5 === 5 && dRend._stainSpanRadius(st5) > dRend._stainSpanRadius(st4) && dRend._stainSpanRadius(st4) > dRend._stainSpanRadius(st3) && dRend._stainSpanRadius(st3) > dRend._stainSpanRadius(st2),
+      check(draws2 === 2 && draws3 === 4 && draws4 === 5 && draws5 === 5 && dRend._stainSpanRadius(st5) > dRend._stainSpanRadius(st4) && dRend._stainSpanRadius(st4) > dRend._stainSpanRadius(st3) && dRend._stainSpanRadius(st3) > dRend._stainSpanRadius(st2),
         `snow-drift-levels: уровни высоты снега lv=2/3/4/5 визуально выше и объёмнее друг друга (слоёв рендера: ${draws2}/${draws3}/${draws4}/${draws5})`);
 
       const tintedLog = [];
@@ -2349,7 +2348,7 @@ if (hasPlus) {
         dRend.flush();
         const uniqueVariants5 = new Set(tintedLog.map(x => x.v));
         check(uniqueVariants5.size === 1 && tintedLog.length === 5,
-          `snow-drift-aligned-droplets: все 5 слоёв сугроба STAIN.DROPLETS (lv=5) используют один вариант атласа без отрыва теневых капель (uniqueVariants=${uniqueVariants5.size})`);
+          `snow-drift-aligned-droplets: все 5 слоёв высокого сугроба STAIN.DROPLETS (lv=5) используют один вариант атласа (uniqueVariants=${uniqueVariants5.size}, layers=${tintedLog.length})`);
 
         // Multi-tier elevation-pass rendering:
         //  1) Within a single tier (e.g. two overlapping lv=3 drifts), ALL ao (#3e4856) passes draw first,
@@ -2361,7 +2360,7 @@ if (hasPlus) {
         dRend.rebuildFrom([st3, st3b]);
         dRend.flush();
         const pairColors = tintedLog.map(x => x.c).join('|');
-        const expectedPairColors = '#3e4856|#3e4856|#7c8a9c|#7c8a9c|#d8e0ec|#d8e0ec';
+        const expectedPairColors = '#4a5666|#4a5666|#76869a|#76869a|#d8e0ec|#d8e0ec|#ffffff|#ffffff';
 
         const stFlat = dStore.createStain({ t: STAIN.DROPLETS, x: 150, y: 200, s: 110, a: 0.55, c: SC2, m: 2, lv: SL2.LIGHT });
         dRend.clear();
@@ -2381,7 +2380,7 @@ if (hasPlus) {
         check(
           pairColors === expectedPairColors &&
           fullSeq.startsWith(incDirtySeq) &&
-          tintedLog.length === 13,
+          tintedLog.length === 15,
           `snow-drift-seamless-incremental: глобальные проходы яруса (${pairColors}) и локальный dirtyRect при допечке пороши под сугроб дают 100% бесшовный топографический порядок (${tintedLog.length} слоёв)`
         );
 
@@ -2402,7 +2401,7 @@ if (hasPlus) {
         const deepWallCol = tintedLog[0]?.c;
         dRend._drawSnowCarvePass(wallTestCtx, deepTrenches[0], 'bed');
         const deepBedCol = tintedLog[1]?.c;
-        check(deepTrenches.length >= 6 && deepWallCol === '#7c8ea8' && deepBedCol === '#b4c2d4',
+        check(deepTrenches.length >= 6 && deepWallCol === '#5e7496' && deepBedCol === '#9eb0c8',
           `snow-deep-trench: проход по сугробу оставляет плотную органичную траншею без отдельных вмятин (stamps=${deepTrenches.length}, wall=${deepWallCol}, bed=${deepBedCol})`);
       } finally {
         BloodAtlas.tinted = origTinted;
@@ -2550,22 +2549,27 @@ if (hasPlus) {
         `snow-world-pattern: мировой тайл кристаллического зерна снега 512x512 инициализируется для бесшовного 1:1 наложения`
       );
 
-      // On the first two unified snow brush levels (lv=1..2), walking leaves boot prints (FOOTPRINT) without carving a trench (SMEAR)
+      // On level 1 (light frost), walking leaves individual boot prints (FOOTPRINT) without carving a trench (SMEAR);
+      // starting from level 2 (MEDIUM+), walking carves physical snow depressions (SMEAR)!
       bStore.clear({ broadcast: false, persist: false });
       settingsStore.set('bloodBrushSize', 260);
       bBrush._stroke = { lx: 500, ly: 500, travel: 0, defs: [], lastE: 0, moved: false };
       bBrush._stamp(500, 500, 0);
       bStore.add(bBrush._stroke.defs, { broadcast: false, persist: false });
-      bBrush._stroke = { lx: 500, ly: 500, travel: 0, defs: [], lastE: 0, moved: false };
-      bBrush._stamp(500, 500, 0);
-      bStore.add(bBrush._stroke.defs, { broadcast: false, persist: false });
-      const dropletMaxLv = Math.max(...bStore.stains.map(d => d.lv || 1));
+      const frostMaxLv = Math.max(...bStore.stains.map(d => d.lv || 1));
       const dropletHooks = new Hooks2(() => bStore);
       dropletHooks._trail.footprints({ id: 'droplet-walker', x: 380, y: 450, width: 1, height: 1, elevation: 0 }, { x: 620, y: 450 });
       const dropletPrints = bStore.stains.filter(s => s.m === 2 && s.t === STAIN.FOOTPRINT);
       const dropletTrenches = bStore.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR);
-      check(dropletMaxLv === SL2.MEDIUM && dropletPrints.length >= 2 && dropletTrenches.length === 0,
-        `snow-brush-droplet-footprints: на уровнях lv=1..2 единой кисти снега остаются следы ног (${dropletPrints.length}) без траншеи (${dropletTrenches.length})`);
+      // Now add level 2 snow on top and walk again -> physical depressions (SMEAR) appear!
+      bBrush._stroke = { lx: 500, ly: 500, travel: 0, defs: [], lastE: 0, moved: false };
+      bBrush._stamp(500, 500, 0);
+      bStore.add(bBrush._stroke.defs, { broadcast: false, persist: false });
+      const lv2Max = Math.max(...bStore.stains.map(d => d.lv || 1));
+      dropletHooks._trail.footprints({ id: 'droplet-walker-lv2', x: 380, y: 500, width: 1, height: 1, elevation: 0 }, { x: 620, y: 500 });
+      const lv2Trenches = bStore.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR);
+      check(frostMaxLv === SL2.LIGHT && dropletPrints.length >= 2 && dropletTrenches.length === 0 && lv2Max === SL2.MEDIUM && lv2Trenches.length >= 2,
+        `snow-brush-droplet-footprints: на lv=1 только следы ног (${dropletPrints.length}) без траншеи (${dropletTrenches.length}), с lv=2 физические продавливания (${lv2Trenches.length})`);
       settingsStore.set('bloodBrushSize', 110);
 
       // Snow SPLAT (m=2) does not draw tiny liquid-blood satellite droplets (nDrops=0)
@@ -2573,22 +2577,23 @@ if (hasPlus) {
       dRend.rebuildFrom([splatSt3]);
       dRend.flush();
       const splatDraws3 = dRend.chunks.get('0|0,0')?.canvas._log.length ?? 0;
-      check(splatDraws3 === 3, `snow-splat-no-beads: снежный SPLAT (lv=3) рисует ровно 3 слоя купола без мелких жидких брызг (${splatDraws3})`);
+      check(splatDraws3 === 4, `snow-splat-no-beads: снежный SPLAT (lv=3) рисует ровно 4 слоя купола без мелких жидких брызг (${splatDraws3})`);
 
-      // Exiting a drift (lv=3) into medium snow (lv=2): blends for 1 boundary step, then places footprints (FOOTPRINT)
+      // Exiting deep/medium snow (lv >= 2) into light frost (lv = 1): blends for 1 boundary step, then places footprints (FOOTPRINT)
       const transStore = new BloodStore(game.scenes.get('scene1'));
       const transHooks = new Hooks2(() => transStore);
       transStore.add([
-        transStore.createStain({ t: STAIN.SPLAT, x: 100, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.DRIFT, e: 0 }),
-        transStore.createStain({ t: STAIN.SPLAT, x: 220, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.MEDIUM, e: 0 }),
-        transStore.createStain({ t: STAIN.SPLAT, x: 320, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.MEDIUM, e: 0 }),
-        transStore.createStain({ t: STAIN.SPLAT, x: 420, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.MEDIUM, e: 0 })
+        transStore.createStain({ t: STAIN.SPLAT, x: 140, y: 500, s: 140, a: 0.85, c: SC2, m: 2, lv: SL2.MEDIUM, e: 0 }),
+        transStore.createStain({ t: STAIN.DROPLETS, x: 260, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.LIGHT, e: 0 }),
+        transStore.createStain({ t: STAIN.DROPLETS, x: 360, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.LIGHT, e: 0 }),
+        transStore.createStain({ t: STAIN.DROPLETS, x: 460, y: 500, s: 120, a: 0.85, c: SC2, m: 2, lv: SL2.LIGHT, e: 0 })
       ], { broadcast: false, persist: false });
-      transHooks._trail.footprints({ id: 'trans-walker', x: 80, y: 500, width: 1, height: 1, elevation: 0 }, { x: 440, y: 500 });
-      const transPrints = transStore.stains.filter(s => s.m === 2 && s.t === STAIN.FOOTPRINT && s.x >= 260);
-      const transLateTrenches = transStore.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR && s.x >= 290);
-      check(transPrints.length >= 2 && transLateTrenches.length === 0,
-        `snow-level-transition: при выходе из сугроба (lv=3) в средний снег (lv=2) траншея сменяется следами ботинок (prints=${transPrints.length}, lateTrenches=${transLateTrenches.length})`);
+      transHooks._trail.footprints({ id: 'trans-walker', x: 80, y: 450, width: 1, height: 1, elevation: 0 }, { x: 460, y: 450 });
+      const transEarlyTrenches = transStore.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR && s.x <= 240);
+      const transPrints = transStore.stains.filter(s => s.m === 2 && s.t === STAIN.FOOTPRINT && s.x >= 280);
+      const transLateTrenches = transStore.stains.filter(s => s.m === 2 && s.t === STAIN.SMEAR && s.x >= 320);
+      check(transEarlyTrenches.length >= 1 && transPrints.length >= 2 && transLateTrenches.length === 0,
+        `snow-level-transition: при выходе из снега lv>=2 в иней lv=1 продавливания (${transEarlyTrenches.length}) сменяются следами ног (prints=${transPrints.length}, lateTrenches=${transLateTrenches.length})`);
       dRend.destroy();
     }
 
@@ -5347,6 +5352,1692 @@ if (hasPlus) {
       settingsStore.set('bloodAging', prevAgingSetting);
     }
   }
+
+  // 34. 7-layer snow (L1 frost, L2 0.5 ft, L3..L7 = 1..5 ft) + stainSnowColorAt + Boundless integration helpers
+  {
+    const sb = await import(`${root}/scripts/blood/snow-bridge.mjs`);
+    const bnd = await import(`${root}/scripts/integrations/boundless.mjs`);
+    const store7 = new BloodStore(game.scenes.get('scene1'));
+    const st7 = store7.createStain({ t: STAIN.SPLAT, x: 500, y: 500, s: 140, a: 0.9, c: '#e8ecf2e0', m: 2, lv: 7 });
+    const stOut = store7.createStain({ t: STAIN.SPLAT, x: 900, y: 500, s: 140, a: 0.9, c: '#e8ecf2e0', m: 2, lv: 5 });
+    const stBad = store7.createStain({ t: STAIN.SPLAT, x: 100, y: 100, s: 100, a: 0.9, c: '#e8ecf2e0', m: 2, lv: 42 });
+    check(
+      sb.MAX_SNOW_LEVEL === 7 &&
+      st7.lv === 7 &&
+      stOut.lv === 5 &&
+      stBad.lv === undefined &&
+      sb.snowLevelToFeet(2) === 0.5 &&
+      sb.snowLevelToFeet(3) === 1 &&
+      sb.snowLevelToFeet(7) === 5,
+      `snow-7-layers: 7 слоёв до 5 футов валидны (lv7=${st7.lv}, lv5=${stOut.lv}, bad=${stBad.lv}, ft7=${sb.snowLevelToFeet(7)})`
+    );
+
+    store7.add([st7, stOut], { broadcast: false, persist: false });
+    const tintedN = sb.stainSnowColorAt(store7, 500, 500, 150, '#5c8c3ce0', 0.8);
+    const st7After = store7.stains.find(s => s.i === st7.i);
+    const stOutAfter = store7.stains.find(s => s.i === stOut.i);
+    check(
+      tintedN === 1 && st7After?.c !== '#e8ecf2e0' && stOutAfter?.c === '#e8ecf2e0',
+      `snow-stain-color: stainSnowColorAt окрасил снег в радиусе (${st7After?.c}), не тронув внешний (${stOutAfter?.c})`
+    );
+
+    // 34b. 2.5D crown hit-testing for tall lv=7 drifts (step/melt/blast/stain/teleport) + blast clump stain guard + L2 slump preservation
+    {
+      const { TrailEngine } = await import(`${root}/scripts/blood/trail.mjs`);
+      const stCrown = new BloodStore(game.scenes.get('scene1'));
+      stCrown.add([stCrown.createStain({ t: STAIN.SPLAT, x: 500, y: 500, s: 120, a: 0.95, c: '#e8ecf2e0', m: 2, lv: 7 })], { broadcast: false, persist: false });
+      const lvCrown = sb.snowLevelAt(stCrown, 490, 415, 0);
+      const lvBare = sb.snowLevelAt(stCrown, 500, 610, 0);
+
+      const stMelt = new BloodStore(game.scenes.get('scene1'));
+      stMelt.add([stMelt.createStain({ t: STAIN.SPLAT, x: 500, y: 500, s: 120, a: 0.95, c: '#e8ecf2e0', m: 2, lv: 7 })], { broadcast: false, persist: false });
+      const meltedC = sb.meltSnowAt(stMelt, 490, 415, 45, 1.0, { surface: 0, spawnSteam: false });
+
+      const stTp = new BloodStore(game.scenes.get('scene1'));
+      const trTp = new TrailEngine(() => stTp);
+      stTp.add([stTp.createStain({ t: STAIN.SPLAT, x: 500, y: 500, s: 120, a: 0.95, c: '#e8ecf2e0', m: 2, lv: 7 })], { broadcast: false, persist: false });
+      trTp.snowTeleportDents({ id: 'tp-crown', x: 100, y: 100, width: 1, height: 1, elevation: 0 }, { x: 440, y: 365 }, { teleport: true });
+      const tpDents = stTp.stains.filter(s => s.t === STAIN.SMEAR).length;
+
+      check(
+        lvCrown === 7 && lvBare === 0 && meltedC === 1 && tpDents >= 1,
+        `snow-2.5d-crown: северная крона L7 ловится на lv/melt/teleport (lv=${lvCrown}, bare=${lvBare}, melt=${meltedC}, tp=${tpDents})`
+      );
+
+      // Staining L2 snow with slump=1 keeps it at L2 (3D heightfield), while L4 slumps to L3; blast clumps & legacy white SMEAR never become carve trenches
+      const stGuard = new BloodStore(game.scenes.get('scene1'));
+      const rGuard = new BloodRenderer({ scale: 0.5 });
+      const sL2 = stGuard.createStain({ t: STAIN.SPLAT, x: 400, y: 400, s: 140, a: 0.9, c: '#e8ecf2e0', m: 2, lv: 2 });
+      const sL4 = stGuard.createStain({ t: STAIN.SPLAT, x: 420, y: 400, s: 140, a: 0.9, c: '#e8ecf2e0', m: 2, lv: 4 });
+      const sLegacy = stGuard.createStain({ t: STAIN.SMEAR, x: 410, y: 410, s: 90, a: 0.7, c: '#e8ecf2e0', m: 2 });
+      const sCarve = stGuard.createStain({ t: STAIN.SMEAR, x: 405, y: 405, s: 100, a: 0.85, c: '#9aa4b4d0', m: 2 });
+      stGuard.add([sL2, sL4, sLegacy, sCarve], { broadcast: false, persist: false });
+      sb.stainSnowColorAt(stGuard, 405, 405, 160, '#342c3ae0', 0.7, { surface: 0, slump: 1 });
+      const l2After = stGuard.stains.find(s => s.i === sL2.i);
+      const l4After = stGuard.stains.find(s => s.i === sL4.i);
+      const legAfter = stGuard.stains.find(s => s.i === sLegacy.i);
+      const carveAfter = stGuard.stains.find(s => s.i === sCarve.i);
+      check(
+        l2After?.lv === 2 && l2After.c !== '#e8ecf2e0' &&
+        l4After?.lv === 3 &&
+        legAfter && !rGuard._isSnowCarveStain(legAfter) &&
+        carveAfter?.c === '#9aa4b4d0',
+        `snow-stain-guards: L2 сохранён (${l2After?.lv}), L4 просел (${l4After?.lv}), legacy-SMEAR не стал carve (t=${legAfter?.t}), траншея не перекрасилась (${carveAfter?.c})`
+      );
+
+      // Multi-level v14 isolation for snowLevelAt
+      const prevLvl = canvas.level;
+      try {
+        const stLvl = new BloodStore(game.scenes.get('scene1'));
+        stLvl.add([
+          stLvl.createStain({ t: STAIN.SPLAT, x: 300, y: 300, s: 130, a: 0.92, c: '#e8ecf2e0', m: 2, lv: 6, lvl: 'lvlA' }),
+          stLvl.createStain({ t: STAIN.SPLAT, x: 300, y: 300, s: 130, a: 0.92, c: '#e8ecf2e0', m: 2, lv: 2, lvl: 'lvlB' })
+        ], { broadcast: false, persist: false });
+        canvas.level = { id: 'lvlA', elevation: { bottom: 0, top: 10 } };
+        const lvA = sb.snowLevelAt(stLvl, 300, 300, 0);
+        canvas.level = { id: 'lvlB', elevation: { bottom: 0, top: 10 } };
+        const lvB = sb.snowLevelAt(stLvl, 300, 300, 0);
+        check(
+          lvA === 6 && lvB === 2,
+          `snow-multilevel: snowLevelAt изолирован по уровням v14 (lvlA=${lvA}, lvlB=${lvB})`
+        );
+      } finally {
+        canvas.level = prevLvl;
+      }
+
+      // Door snow pile + trample / melt rim / absorbBloodIntoSnow / blastSnowAt carve guards
+      const stDoorG = new BloodStore(game.scenes.get('scene1'));
+      const dSnow = stDoorG.createStain({ t: STAIN.SPLAT, x: 340, y: 340, s: 120, a: 0.9, c: '#e8ecf2e0', m: 2, lv: 4 });
+      stDoorG.add([dSnow], { broadcast: false, persist: false });
+      const swG = sb.sweepDoorSnow(stDoorG, { id: 'wDoorG', door: 1, ds: 1, c: [300, 300, 400, 300], animation: { type: 'swing', direction: 1, strength: 1 } }, { ds: 1 }, { prevDs: 0 });
+      const doorPileG = stDoorG.stains.find(s => s.i !== dSnow.i && s.m === 2);
+      const tMapG = new Map([[doorPileG.i, { stain: doorPileG, hits: 1, tintColor: '#a51414e0' }]]);
+      sb.trampleSnowStains(stDoorG, tMapG);
+      const pileAfterTrample = stDoorG.stains.find(s => s.i === doorPileG.i);
+
+      const stMeltG = new BloodStore(game.scenes.get('scene1'));
+      const legacyPile = stMeltG.createStain({ t: STAIN.SMEAR, x: 378, y: 360, s: 80, a: 0.68, c: '#e8ecf2e0', m: 2 });
+      stMeltG.add([legacyPile], { broadcast: false, persist: false });
+      sb.meltSnowAt(stMeltG, 300, 360, 60, 0.85, { spawnSteam: false });
+      const pileAfterMelt = stMeltG.stains.find(s => s.i === legacyPile.i);
+
+      const stCarveOnly = new BloodStore(game.scenes.get('scene1'));
+      stCarveOnly.add([stCarveOnly.createStain({ t: STAIN.SMEAR, x: 300, y: 300, s: 100, a: 0.85, c: '#9aa4b4d0', m: 2 })], { broadcast: false, persist: false });
+      const absCarve = sb.absorbBloodIntoSnow(stCarveOnly, 300, 300, 60, 0, '#a51414e0', new Map());
+      const blastCarve = sb.blastSnowAt(stCarveOnly, 300, 300, 70, 0.8, null, 0, { proneImprint: true, spawnBurst: false });
+
+      check(
+        swG.piled === 1 && doorPileG?.lv === 3 &&
+        pileAfterTrample && !rGuard._isSnowCarveStain(pileAfterTrample) &&
+        pileAfterMelt && !rGuard._isSnowCarveStain(pileAfterMelt) &&
+        absCarve === null && blastCarve === 0 && stCarveOnly.stains.length === 1,
+        `snow-door-carve-guards: валик lv=${doorPileG?.lv}, не carve после trample/melt, absorb/blast игнорируют голую траншею`
+      );
+    }
+
+    const prevBoundless = globalThis.Boundless;
+    try {
+      globalThis.Boundless = {
+        active: true,
+        activeLevel: 'L0',
+        doorStates: new Map(),
+        levelLayers: new Map([['L0', {
+          simSectorPx: 500,
+          simGrid: 10,
+          level: { id: 'L0' },
+          spec: {
+            sectors: { '1_1': { w: [[520, 500, 520, 700, 1, 1]], d: [] } }
+          }
+        }]])
+      };
+      const wallNear = bnd.queryBoundlessWallsNear(550, 600, 80, 'L0');
+      const bubble = bnd.getBoundlessSnowBubble({ x0: 0, y0: 0, w: 60000, h: 60000 }, 100);
+      const warmTorch = bnd.isWarmHeatLight('#ff9838', 'torch');
+      const coldGlow = bnd.isWarmHeatLight('#4488ff', 'pulse');
+      check(
+        wallNear != null && Math.abs(wallNear.dist - 30) < 0.01 &&
+        bubble.w <= 4400 && bubble.h <= 4400 &&
+        warmTorch === true && coldGlow === false,
+        `snow-boundless-integration: стена dist=${wallNear?.dist}, bubble=${bubble.w}x${bubble.h}, warm=${warmTorch}, cold=${coldGlow}`
+      );
+    } finally {
+      globalThis.Boundless = prevBoundless;
+    }
+
+    // 35. Blood-on-snow visual & gameplay contracts:
+    //     a) absorbBloodIntoSnow + trampleSnowStains tintOnly preserves snowdrift size/alpha/level and hits 2.5D L7 crown
+    //     b) bloody soles persist across multiple steps into L1 frost and L4 drifts without shrinking/pink-washing the drift
+    //     c) bleeding token moving through snow carves snow tracks via snowOnly footprints while leaving bare ground untouched
+    //     d) BloodAtlas.bloodSilhouetteData returns cached non-empty 128x128 silhouette and clears on reset()
+    {
+      const { TrailEngine } = await import(`${root}/scripts/blood/trail.mjs`);
+      const { BloodEventHooks } = await import(`${root}/scripts/blood/events.mjs`);
+
+      // 35a. absorbBloodIntoSnow preserves capillary wicking multipliers & hits 2.5D L7 crown without pink-washing base snow
+      const stAbs = new BloodStore(game.scenes.get('scene1'));
+      const drift7 = stAbs.createStain({ t: STAIN.POOL, x: 500, y: 500, s: 180, a: 0.94, c: '#e8ecf2e0', m: 2, lv: 7 });
+      stAbs.add([drift7], { broadcast: false, persist: false });
+      const tMap = new Map();
+      const absRes = sb.absorbBloodIntoSnow(stAbs, 490, 415, 60, 0, '#9e0c14ff', tMap);
+      sb.trampleSnowStains(stAbs, tMap);
+      const after7 = stAbs.stains.find(s => s.i === drift7.i);
+      check(
+        absRes != null &&
+        absRes.sizeK > 1 &&
+        tMap.size === 0 &&
+        after7?.lv === 7 && after7?.s === 180 && after7?.a === 0.94 &&
+        after7?.c === '#e8ecf2e0',
+        `snow-blood-absorb-no-pinkwash: L7 крона впитала кровь (${absRes?.color}, sizeK=${absRes?.sizeK}), базовый снег остался белым (lv=${after7?.lv}, s=${after7?.s}, a=${after7?.a}, c=${after7?.c})`
+      );
+
+      // 35b. Bloody soles walking into L1 frost & L4 snowdrift
+      const stSoles = new BloodStore(game.scenes.get('scene1'));
+      const trSoles = new TrailEngine(() => stSoles);
+      const pool = stSoles.createStain({ t: STAIN.POOL, x: 150, y: 300, s: 120, a: 0.95, c: '#9e0c14ff' });
+      const l1 = stSoles.createStain({ t: STAIN.POOL, x: 350, y: 300, s: 180, a: 0.92, c: '#e8ecf2e0', m: 2, lv: 1 });
+      const l4 = stSoles.createStain({ t: STAIN.POOL, x: 580, y: 300, s: 200, a: 0.92, c: '#e8ecf2e0', m: 2, lv: 4 });
+      stSoles.add([pool, l1, l4], { broadcast: false, persist: false });
+      // Step 1: pick up blood on bare ground
+      trSoles.footprints({ id: 'tok-sole-snow', x: 50, y: 250, width: 1, height: 1, elevation: 0 }, { x: 160, y: 250 }, {});
+      // Step 2: walk from blood across L1 frost into L4 snowdrift
+      trSoles.footprints({ id: 'tok-sole-snow', x: 160, y: 250, width: 1, height: 1, elevation: 0 }, { x: 600, y: 250 }, {});
+      const bloodySnowCarves = stSoles.stains.filter(s =>
+        s.m === 2 && (s.t === STAIN.FOOTPRINT || s.t === STAIN.SMEAR) &&
+        s.c && s.c !== '#9aa4b4d0' && s.c !== '#7d92aeb8' && s.c !== '#e8ecf2e0'
+      );
+      const l4AfterWalk = stSoles.stains.find(s => s.i === l4.i);
+      check(
+        bloodySnowCarves.length >= 3 &&
+        l4AfterWalk?.lv === 4 && l4AfterWalk?.s === 200 && l4AfterWalk?.c === '#e8ecf2e0',
+        `snow-bloody-soles-trail: кровавые подошвы оставили ${bloodySnowCarves.length} затухающих кровавых следов/траншей в снегу без порчи L4 (lv=${l4AfterWalk?.lv}, s=${l4AfterWalk?.s})`
+      );
+
+      // 35c. Bleeding token moving through snow carves tracks via snowOnly without adding footprints on bare ground
+      const stBleed = new BloodStore(game.scenes.get('scene1'));
+      const hkBleed = new BloodEventHooks(() => stBleed);
+      const bSnow = stBleed.createStain({ t: STAIN.POOL, x: 400, y: 400, s: 240, a: 0.94, c: '#e8ecf2e0', m: 2, lv: 4 });
+      stBleed.add([bSnow], { broadcast: false, persist: false });
+      const bleedActor35 = { id: 'ba35', type: 'npc', system: { attributes: { hp: { value: 5, max: 50 } } } };
+      const bleedDoc = {
+        id: 'tok-bleed-snow',
+        x: 250, y: 350, width: 1, height: 1, elevation: 0,
+        scene: game.scenes.get('scene1'),
+        actor: bleedActor35
+      };
+      bleedDoc.object = { id: 'tok-bleed-snow', center: { x: 300, y: 400 }, actor: bleedActor35, document: bleedDoc };
+      hkBleed._onPreUpdateToken(bleedDoc, { x: 460, y: 350 }, {});
+      const snowCarvesFromBleed = stBleed.stains.filter(s => s.m === 2 && (s.t === STAIN.SMEAR || s.t === STAIN.FOOTPRINT));
+      const bloodDropsFromBleed = stBleed.stains.filter(s => (Number(s.m) || 0) === 0);
+
+      // Move bleeding token far away on bare ground: snowOnly footprints must emit 0 footprints there
+      const bareBefore = stBleed.stains.filter(s => s.t === STAIN.FOOTPRINT).length;
+      hkBleed._trail.footprints({ id: 'tok-bleed-bare', x: 1800, y: 1800, width: 1, height: 1, elevation: 0 }, { x: 2100, y: 1800 }, {}, { snowOnly: true });
+      const bareAfter = stBleed.stains.filter(s => s.t === STAIN.FOOTPRINT).length;
+      check(
+        snowCarvesFromBleed.length >= 2 && bloodDropsFromBleed.length >= 1 && bareAfter === bareBefore,
+        `snow-bleeding-token-carve: кровоточащий токен в L4 оставил траншею (${snowCarvesFromBleed.length}) и кровь (${bloodDropsFromBleed.length}), а snowOnly на голой земле=0`
+      );
+
+      // 35d. BloodAtlas.bloodSilhouetteData cache + reset
+      const sil1 = BloodAtlas.bloodSilhouetteData('splat', 0);
+      const sil2 = BloodAtlas.bloodSilhouetteData('splat', 0);
+      BloodAtlas.reset();
+      const sil3 = BloodAtlas.bloodSilhouetteData('splat', 0);
+      check(
+        sil1.size === 128 && sil1.data instanceof Uint8Array && sil1.data.length === 128 * 128 &&
+        sil1 === sil2 && sil3 !== sil1,
+        `blood-silhouette-atlas-cache: силуэт 128x128 (len=${sil1.data.length}) кэшируется и очищается при reset()`
+      );
+
+      // 35e. Repeated combat blood hits on a leveled L5 snowdrift must NOT pink-wash the drift or mutate/replace it
+      const stMulti = new BloodStore(game.scenes.get('scene1'));
+      const drift5 = stMulti.createStain({ t: STAIN.POOL, x: 600, y: 600, s: 185, a: 0.94, c: '#e8ecf2e0', m: 2, lv: 5 });
+      stMulti.add([drift5], { broadcast: false, persist: false });
+      let replaceCalls = 0;
+      for (let h = 0; h < 10; h++) {
+        const tm = new Map();
+        const res = sb.absorbBloodIntoSnow(stMulti, 595 + h * 3, 600, 55, 0, '#9e0c14ff', tm);
+        if (tm.size > 0) {
+          replaceCalls += tm.size;
+          sb.trampleSnowStains(stMulti, tm);
+        }
+        if (h === 0) check(res != null, 'snow-blood-multihit: 1-й удар впитывается');
+      }
+      const after10 = stMulti.stains.find(s => s.i === drift5.i);
+      const c10 = parseColor(after10?.c);
+      check(
+        replaceCalls === 0 &&
+        after10?.lv === 5 && after10?.s === 185 && after10?.a === 0.94 &&
+        after10?.c === '#e8ecf2e0' &&
+        c10 && Math.abs(c10.r - c10.b) <= 16 && c10.r >= 210,
+        `snow-blood-multihit-no-pinkwash: 10 ударов по L5 дали replace=${replaceCalls} (0 сбросов hfCache) и сохранили чистый белый цвет (${after10?.c}, rgb=${c10?.r},${c10?.g},${c10?.b})`
+      );
+    }
+
+    // 36. M3 Snow Interactions, Spells, Chronology, Sweeps & Brush L10n
+    {
+      const { SNOW_LEVEL, SnowAccumulator, SNOW_BEHAVIOR_TYPE, SNOW_COLOR } = await import(`${root}/plus/scripts/blood/snow.mjs`);
+      const { BloodEventHooks } = await import(`${root}/scripts/blood/events.mjs`);
+      const { BloodBrush } = await import(`${root}/scripts/blood/brush.mjs`);
+      const { undoLastBloodOp } = await import(`${root}/scripts/blood/undo.mjs`);
+
+      // 36a. DRIFT_TOWERING & snowLevelFromNear up to L7
+      const scoreDrops6 = Array.from({ length: 36 }, () => ({ m: 2, t: STAIN.DROPLETS, x: 300, y: 300, s: 70, a: 0.85, c: SNOW_COLOR }));
+      const scoreDrops7 = Array.from({ length: 44 }, () => ({ m: 2, t: STAIN.DROPLETS, x: 300, y: 300, s: 70, a: 0.85, c: SNOW_COLOR }));
+      const lvScore6 = sb.snowLevelFromNear(scoreDrops6, 300, 300, 100, 0);
+      const lvScore7 = sb.snowLevelFromNear(scoreDrops7, 300, 300, 100, 0);
+      check(
+        sb.SNOW_LEVEL.DRIFT_TOWERING === 6 &&
+        SNOW_LEVEL.DRIFT_TOWERING === 6 &&
+        sb.SNOW_LEVEL_FEET[6] === 4 &&
+        lvScore6 === 6 &&
+        lvScore7 === 7,
+        `snow-m3-levels: DRIFT_TOWERING=${SNOW_LEVEL.DRIFT_TOWERING}, feet[6]=${sb.SNOW_LEVEL_FEET[6]}, byScore L6=${lvScore6}, L7=${lvScore7}`
+      );
+
+      // 36b. freezeSnowAt over L5 snow (glaze + blood freeze) + bare ground (L1) + unbounded roof (elev=null)
+      const stFreeze = new BloodStore(game.scenes.get('scene1'));
+      const snowL5 = stFreeze.createStain({ t: STAIN.SPLAT, x: 400, y: 400, s: 160, a: 0.92, c: SNOW_COLOR, m: 2, lv: 5 });
+      const wetBlood = stFreeze.createStain({ t: STAIN.POOL, x: 410, y: 405, s: 80, a: 0.9, c: '#a51414d8', f: 300, g: 1, T: 1200 });
+      stFreeze.add([snowL5, wetBlood], { broadcast: false, persist: false });
+      const frostOver5 = sb.freezeSnowAt(stFreeze, 400, 400, 90, 0);
+      const glazedSnow5 = stFreeze.stains.find(s => s.i === snowL5.i);
+      const frozenBlood = stFreeze.stains.find(s => s.i === wetBlood.i);
+      const frostBare = sb.freezeSnowAt(stFreeze, 1200, 1200, 70, 0);
+      const roofSnow = stFreeze.createStain({ t: STAIN.SPLAT, x: 800, y: 800, s: 140, a: 0.9, c: SNOW_COLOR, m: 2, lv: 4, e: 10 });
+      stFreeze.add([roofSnow], { broadcast: false, persist: false });
+      const frostRoof = sb.freezeSnowAt(stFreeze, 800, 800, 80, null);
+      check(
+        frostOver5?.lv === 5 &&
+        frostOver5?.i > wetBlood.i &&
+        glazedSnow5?.lv === 5 && glazedSnow5?.c !== SNOW_COLOR &&
+        frozenBlood && frozenBlood.c !== '#a51414d8' && frozenBlood.T === undefined && frozenBlood.f === undefined && frozenBlood.g === undefined &&
+        frostBare?.lv === 1 &&
+        frostRoof?.lv === 4 && frostRoof?.e === 10,
+        `snow-m3-freeze: L5 glaze lv=${frostOver5?.lv}, frozenBlood=${frozenBlood?.c}, bare=${frostBare?.lv}, roof(null)=lv${frostRoof?.lv}@e${frostRoof?.e}`
+      );
+
+      // 36c. blastSnowAt clumps lv >= 2, unbounded AoE blast/cold on roof, and falling status crater (>= 10 ft)
+      const stBlast = new BloodStore(game.scenes.get('scene1'));
+      const driftBlast = stBlast.createStain({ t: STAIN.SPLAT, x: 500, y: 500, s: 150, a: 0.92, c: SNOW_COLOR, m: 2, lv: 5 });
+      const roofBlast = stBlast.createStain({ t: STAIN.SPLAT, x: 950, y: 950, s: 150, a: 0.92, c: SNOW_COLOR, m: 2, lv: 4, e: 10 });
+      stBlast.add([driftBlast, roofBlast], { broadcast: false, persist: false });
+      sb.blastSnowAt(stBlast, 500, 500, 80, 1.0, null, 0, { spawnBurst: false });
+      const clumps = stBlast.stains.filter(s => s.m === 2 && (s.t === STAIN.SPLASH || s.t === STAIN.DROPLETS));
+      const hkBlast = new BloodEventHooks(() => stBlast);
+      const aoeRoofRes = hkBlast._applyAoESnowEffect(stBlast, [{ x: 950, y: 950, r: 90 }], 'force', null, null);
+      const fallRoofSnow = stBlast.createStain({ t: STAIN.SPLAT, x: 1450, y: 1450, s: 150, a: 0.92, c: SNOW_COLOR, m: 2, lv: 3, e: 0 });
+      stBlast.add([fallRoofSnow], { broadcast: false, persist: false });
+      const fallDoc = {
+        id: 'fall-tok',
+        x: 1400, y: 1400, width: 1, height: 1, elevation: 25,
+        scene: game.scenes.get('scene1'),
+        actor: { statuses: new Set(['falling']) }
+      };
+      hkBlast._onPreUpdateToken(fallDoc, { elevation: 0 }, { fall: true });
+      const fallCrater = stBlast.stains.find(s => s.m === 2 && s.t === STAIN.SMEAR && Math.hypot(s.x - 1450, s.y - 1450) < 40);
+      check(
+        clumps.length >= 2 && clumps.every(c => (c.lv ?? 1) >= SNOW_LEVEL.MEDIUM) &&
+        aoeRoofRes >= 1 &&
+        Boolean(fallCrater),
+        `snow-m3-blast-fall: clumps=${clumps.length}(minLv=${Math.min(...clumps.map(c => c.lv ?? 1))}), roofAoE=${aoeRoofRes}, fallCrater=${Boolean(fallCrater)}`
+      );
+
+      // 36d. Single-target lightning single applyBatch + multi-circle lightning rim preservation
+      const stLight = new BloodStore(game.scenes.get('scene1'));
+      const lRim = stLight.createStain({ t: STAIN.SPLAT, x: 514, y: 400, s: 120, a: 0.85, c: SNOW_COLOR, m: 2, lv: 5 });
+      stLight.add([lRim], { broadcast: false, persist: false });
+      const hkLight = new BloodEventHooks(() => stLight);
+      emitLog.length = 0;
+      const lightTok = { id: 'lt-1', center: { x: 400, y: 400 }, document: { id: 'lt-1', width: 1, height: 1, elevation: 0 } };
+      hkLight._interactSnowOnDamage(lightTok, 'lightning', 0.6);
+      const lightPackets = emitLog.filter(p => p && p.ns === 'blood:apply').length;
+      const rimAfterSingle = stLight.stains.find(s => s.i === lRim.i);
+
+      const stLine = new BloodStore(game.scenes.get('scene1'));
+      const lineRim = stLine.createStain({ t: STAIN.SPLAT, x: 684, y: 600, s: 120, a: 0.8, c: SNOW_COLOR, m: 2, lv: 4 });
+      stLine.add([lineRim], { broadcast: false, persist: false });
+      hkLight._applyAoESnowEffect(stLine, [
+        { x: 500, y: 600, r: 80 },
+        { x: 600, y: 600, r: 80 }
+      ], 'lightning', 0, null);
+      const lineRimAfter = stLine.stains.find(s => s.i === lineRim.i);
+      check(
+        lightPackets === 1 &&
+        rimAfterSingle && rimAfterSingle.c !== SNOW_COLOR &&
+        lineRimAfter && lineRimAfter.lv < 4 && lineRimAfter.c !== SNOW_COLOR,
+        `snow-m3-lightning: singlePackets=${lightPackets}, singleRim=${rimAfterSingle?.c}, multiRimLv=${lineRimAfter?.lv}(${lineRimAfter?.c})`
+      );
+
+      // 36e. Promoted snow chronology in SnowAccumulator._drain (DROPLETS, SPLAT, POOL + straddling elev) AND BloodBrush + CTRL+Z undo
+      const stChrono = new BloodStore(game.scenes.get('scene1'));
+      const oldSnow = stChrono.createStain({ t: STAIN.DROPLETS, x: 50, y: 50, s: 95, a: 0.82, c: SNOW_COLOR, m: 2, lv: 1 });
+      const oldSplatSnow = stChrono.createStain({ t: STAIN.SPLAT, x: 48, y: 52, s: 110, a: 0.88, c: SNOW_COLOR, m: 2, lv: 2 });
+      const oldPoolSnow = stChrono.createStain({ t: STAIN.POOL, x: 52, y: 48, s: 120, a: 0.90, c: SNOW_COLOR, m: 2, lv: 2 });
+      const newerBlood = stChrono.createStain({ t: STAIN.POOL, x: 50, y: 50, s: 90, a: 0.92, c: '#a51414d8' });
+      stChrono.add([oldSnow, oldSplatSnow, oldPoolSnow, newerBlood], { broadcast: false, persist: false });
+      const accChrono = new SnowAccumulator(() => stChrono);
+      const prevWeatherChrono = canvas.scene.weather;
+      const prevTimeChrono = game.time.worldTime;
+      try {
+        canvas.scene.weather = 'snow';
+        accChrono._state = { t: 0, frac: 0, q: 16, thawFrac: 0, thawQ: 0, lastElapsed: 3600 };
+        accChrono._cellDeck = [0, 0];
+        accChrono._cellDeckKey = '0,0,2000,2000,20,20';
+        accChrono._drain();
+        accChrono._cellDeck = [0];
+        accChrono._drain();
+      } finally {
+        canvas.scene.weather = prevWeatherChrono;
+        game.time.worldTime = prevTimeChrono;
+        accChrono.dispose();
+      }
+      const oldSnowInStore = stChrono.stains.find(s => s.i === oldSnow.i);
+      const oldSplatInStore = stChrono.stains.find(s => s.i === oldSplatSnow.i);
+      const oldPoolInStore = stChrono.stains.find(s => s.i === oldPoolSnow.i);
+      const promotedInDrain = stChrono.stains.filter(s => s.m === 2 && (s.lv ?? 1) >= 3 && Math.hypot(s.x - 50, s.y - 50) < 10);
+      check(
+        !oldSnowInStore && !oldSplatInStore && !oldPoolInStore &&
+        promotedInDrain.length >= 3 && promotedInDrain.every(s => s.i > newerBlood.i),
+        `snow-m3-drain-chrono: oldSnow/Splat/Pool retired, promoted(${promotedInDrain.map(s => `${s.i}:lv${s.lv}`).join(',')}) > blood(${newerBlood.i})`
+      );
+
+      // Straddling roof-edge cell: ground L1 drop (e=0) must NOT be promoted to roof cellMaxLv (e=20)
+      const stStraddle = new BloodStore(game.scenes.get('scene1'));
+      const groundDrop = stStraddle.createStain({ t: STAIN.DROPLETS, x: 25, y: 50, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, e: 0 });
+      const roofDrops = Array.from({ length: 10 }, (_, k) =>
+        stStraddle.createStain({ t: STAIN.DROPLETS, x: 75 + (k % 2) * 5, y: 40 + k * 2, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 4, e: 20, tid: 'straddleRoof' })
+      );
+      stStraddle.add([groundDrop, ...roofDrops], { broadcast: false, persist: false });
+      const prevTilesStraddle = canvas.tiles.placeables;
+      const accStraddle = new SnowAccumulator(() => stStraddle);
+      try {
+        canvas.tiles.placeables = [{
+          document: { id: 'straddleRoof', x: 50, y: 0, width: 100, height: 100, elevation: 20, alpha: 1, texture: { alphaThreshold: 0 } },
+          bounds: { contains: (px, py) => px >= 50 && px <= 150 && py >= 0 && py <= 100 }
+        }];
+        canvas.scene.weather = 'blizzard';
+        accStraddle._state = { t: 0, frac: 0, q: 16, thawFrac: 0, thawQ: 0, lastElapsed: 3600 };
+        accStraddle._cellDeck = [0];
+        accStraddle._cellDeckKey = '0,0,2000,2000,20,20';
+        accStraddle._drain();
+      } finally {
+        canvas.tiles.placeables = prevTilesStraddle;
+        canvas.scene.weather = prevWeatherChrono;
+        game.time.worldTime = prevTimeChrono;
+        accStraddle.dispose();
+      }
+      const groundSnowAfter = stStraddle.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 0) < 0.5);
+      check(
+        groundSnowAfter.length >= 1 && groundSnowAfter.every(s => (s.lv ?? 1) === 1),
+        `snow-m3-drain-straddle: ground snow stayed at lv=1 (got ${JSON.stringify(groundSnowAfter.map(s => ({ lv: s.lv, e: s.e })))})`
+      );
+
+      // Straddling cell cross-elevation order regression (dIdx=0 on non-center elev, dIdx=1 on cellCheckSurfE):
+      // center surface with 1 existing + 1 new drop (total 2 < 3) must stay at lv=1 in both roof-center and ground-center orientations
+      const runStraddleCrossElev = (roofRect, existingOpts) => {
+        const stCross = new BloodStore(game.scenes.get('scene1'));
+        stCross.add([stCross.createStain({
+          t: STAIN.DROPLETS, x: 50, y: 50, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, ...existingOpts
+        })], { broadcast: false, persist: false });
+        const prevTilesCross = canvas.tiles.placeables;
+        const prevRandCross = Math.random;
+        const accCross = new SnowAccumulator(() => stCross);
+        try {
+          Math.random = () => 0.5;
+          canvas.tiles.placeables = [{
+            document: { id: 'crossRoof', ...roofRect, elevation: 20, alpha: 1, texture: { alphaThreshold: 0 } },
+            bounds: {
+              contains: (px, py) =>
+                px >= roofRect.x && px <= roofRect.x + roofRect.width &&
+                py >= roofRect.y && py <= roofRect.y + roofRect.height
+            }
+          }];
+          canvas.scene.weather = 'snow';
+          accCross._state = { t: 0, frac: 0, q: 2, thawFrac: 0, thawQ: 0, lastElapsed: 3600 };
+          accCross._cellDeck = [0];
+          accCross._cellDeckKey = '0,0,2000,2000,20,20';
+          accCross._drain();
+        } finally {
+          Math.random = prevRandCross;
+          canvas.tiles.placeables = prevTilesCross;
+          canvas.scene.weather = prevWeatherChrono;
+          game.time.worldTime = prevTimeChrono;
+          accCross.dispose();
+        }
+        const roofSt = stCross.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 20) < 0.5);
+        const groundSt = stCross.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 0) < 0.5);
+        return { roofSt, groundSt };
+      };
+      const crossRoofCenter = runStraddleCrossElev({ x: 0, y: 25, width: 100, height: 75 }, { e: 20, tid: 'crossRoof' });
+      const crossGroundCenter = runStraddleCrossElev({ x: 0, y: 0, width: 100, height: 35 }, { e: 0 });
+      check(
+        crossRoofCenter.groundSt.length === 1 &&
+        crossRoofCenter.roofSt.length === 2 &&
+        crossRoofCenter.roofSt.every(s => (s.lv ?? 1) === 1) &&
+        crossRoofCenter.groundSt.every(s => (s.lv ?? 1) === 1) &&
+        crossGroundCenter.roofSt.length === 1 &&
+        crossGroundCenter.groundSt.length === 2 &&
+        crossGroundCenter.groundSt.every(s => (s.lv ?? 1) === 1) &&
+        crossGroundCenter.roofSt.every(s => (s.lv ?? 1) === 1),
+        `snow-m3-drain-straddle-cross-elev: roofCenter(r=${crossRoofCenter.roofSt.map(s => s.lv)}, g=${crossRoofCenter.groundSt.map(s => s.lv)}), groundCenter(g=${crossGroundCenter.groundSt.map(s => s.lv)}, r=${crossGroundCenter.roofSt.map(s => s.lv)})`
+      );
+
+      // P1F: multi-visit same-batch _drain() on straddling 100x100 cell must not inflate cellCheckSurfE via cross-elev drops
+      {
+        const stRevisitF = new BloodStore(game.scenes.get('scene1'));
+        stRevisitF.add([stRevisitF.createStain({
+          t: STAIN.DROPLETS, x: 50, y: 50, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, e: 20, tid: 'roofA'
+        })], { broadcast: false, persist: false });
+        const prevTilesF = canvas.tiles.placeables;
+        const prevRandF = Math.random;
+        const prevWF = canvas.scene.width;
+        const prevHF = canvas.scene.height;
+        const accF = new SnowAccumulator(() => stRevisitF);
+        try {
+          let randCalls = 0;
+          Math.random = () => (++randCalls >= 16 ? 0.99 : 0.5);
+          canvas.scene.width = 100;
+          canvas.scene.height = 100;
+          canvas.tiles.placeables = [
+            {
+              document: { id: 'roofA', x: 40, y: 40, width: 20, height: 20, elevation: 20, alpha: 1, texture: { alphaThreshold: 0 } },
+              bounds: { contains: (px, py) => px >= 40 && px <= 60 && py >= 40 && py <= 60 }
+            },
+            {
+              document: { id: 'roofB', x: 10, y: 68, width: 55, height: 15, elevation: 20, alpha: 1, texture: { alphaThreshold: 0 } },
+              bounds: { contains: (px, py) => px >= 10 && px <= 65 && py >= 68 && py <= 83 }
+            }
+          ];
+          canvas.scene.weather = 'snow';
+          accF._state = { t: 0, frac: 0, q: 4, thawFrac: 0, thawQ: 0, lastElapsed: 86400 };
+          accF._drain();
+        } finally {
+          Math.random = prevRandF;
+          canvas.scene.width = prevWF;
+          canvas.scene.height = prevHF;
+          canvas.tiles.placeables = prevTilesF;
+          canvas.scene.weather = prevWeatherChrono;
+          game.time.worldTime = prevTimeChrono;
+          accF.dispose();
+        }
+        const roofF = stRevisitF.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 20) < 0.5);
+        const groundF = stRevisitF.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 0) < 0.5);
+        check(
+          roofF.length === 2 && roofF.every(s => (s.lv ?? 1) === 1) &&
+          groundF.length === 3 && groundF.every(s => (s.lv ?? 1) === 2),
+          `revisit-same-cell-no-cross-elev-inflation: roofCount=${roofF.length} roofLvs=${JSON.stringify(roofF.map(s => s.lv))}, groundCount=${groundF.length} groundLvs=${JSON.stringify(groundF.map(s => s.lv))}`
+        );
+      }
+
+      // P1G: multi-visit same-batch _drain() must not double-count retired/promoted nearCell stains
+      {
+        const stRevisitG = new BloodStore(game.scenes.get('scene1'));
+        stRevisitG.add([
+          stRevisitG.createStain({ t: STAIN.DROPLETS, x: 20, y: 20, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, e: 0 }),
+          stRevisitG.createStain({ t: STAIN.DROPLETS, x: 30, y: 30, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, e: 0 })
+        ], { broadcast: false, persist: false });
+        const prevTilesG = canvas.tiles.placeables;
+        const prevRandG = Math.random;
+        const prevWG = canvas.scene.width;
+        const prevHG = canvas.scene.height;
+        const accG = new SnowAccumulator(() => stRevisitG);
+        try {
+          Math.random = () => 0.99;
+          canvas.scene.width = 100;
+          canvas.scene.height = 100;
+          canvas.tiles.placeables = [{
+            document: { id: 'roofCenterG', x: 45, y: 45, width: 10, height: 10, elevation: 20, alpha: 1, texture: { alphaThreshold: 0 } },
+            bounds: { contains: (px, py) => px >= 45 && px <= 55 && py >= 45 && py <= 55 }
+          }];
+          canvas.scene.weather = 'snow';
+          accG._state = { t: 0, frac: 0, q: 2, thawFrac: 0, thawQ: 0, lastElapsed: 86400 };
+          accG._drain();
+        } finally {
+          Math.random = prevRandG;
+          canvas.scene.width = prevWG;
+          canvas.scene.height = prevHG;
+          canvas.tiles.placeables = prevTilesG;
+          canvas.scene.weather = prevWeatherChrono;
+          game.time.worldTime = prevTimeChrono;
+          accG.dispose();
+        }
+        const groundG = stRevisitG.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 0) < 0.5);
+        check(
+          groundG.length === 4 && groundG.every(s => (s.lv ?? 1) === 2),
+          `revisit-noncenter-no-double-count-promoted: groundCount=${groundG.length}, groundLvs=${JSON.stringify(groundG.map(s => s.lv))}`
+        );
+
+        // Center-surface revisit after Visit 1 promotion must preserve promoted count/lv (no undercount)
+        const stRevisitCenter = new BloodStore(game.scenes.get('scene1'));
+        stRevisitCenter.add([
+          stRevisitCenter.createStain({ t: STAIN.DROPLETS, x: 20, y: 20, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, e: 0 }),
+          stRevisitCenter.createStain({ t: STAIN.DROPLETS, x: 30, y: 30, s: 80, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1, e: 0 })
+        ], { broadcast: false, persist: false });
+        const accC = new SnowAccumulator(() => stRevisitCenter);
+        try {
+          Math.random = () => 0.5;
+          canvas.scene.width = 100;
+          canvas.scene.height = 100;
+          canvas.tiles.placeables = [];
+          canvas.scene.weather = 'snow';
+          accC._state = { t: 0, frac: 0, q: 2, thawFrac: 0, thawQ: 0, lastElapsed: 86400 };
+          accC._drain();
+        } finally {
+          Math.random = prevRandG;
+          canvas.scene.width = prevWG;
+          canvas.scene.height = prevHG;
+          canvas.tiles.placeables = prevTilesG;
+          canvas.scene.weather = prevWeatherChrono;
+          game.time.worldTime = prevTimeChrono;
+          accC.dispose();
+        }
+        const groundC = stRevisitCenter.stains.filter(s => s.m === 2 && Math.abs((s.e ?? 0) - 0) < 0.5);
+        check(
+          groundC.length === 4 && groundC.every(s => (s.lv ?? 1) === 2),
+          `revisit-center-promoted-no-undercount: groundCount=${groundC.length}, groundLvs=${JSON.stringify(groundC.map(s => s.lv))}`
+        );
+      }
+
+      // BloodBrush promotion + CTRL+Z undo
+      const { wireBloodUndo, resetBloodUndo } = await import(`${root}/scripts/blood/undo.mjs`);
+      const stBrushChr = new BloodStore(game.scenes.get('scene1'));
+      const rBrushChr = new BloodRenderer({ scale: 0.5 });
+      wireBloodUndo(() => ({ store: stBrushChr, renderer: rBrushChr }));
+      resetBloodUndo();
+      const bOldSnow = stBrushChr.createStain({ t: STAIN.DROPLETS, x: 300, y: 300, s: 110, a: 0.85, c: SNOW_COLOR, m: 2, lv: 1 });
+      const bNewBlood = stBrushChr.createStain({ t: STAIN.POOL, x: 300, y: 300, s: 90, a: 0.92, c: '#a51414d8' });
+      stBrushChr.add([bOldSnow, bNewBlood], { broadcast: false, persist: false });
+      const brChr = new BloodBrush(() => stBrushChr, () => rBrushChr);
+      brChr._setParams({ material: 2, size: 120, density: 1, snowDepth: 0, snowSkirt: false });
+      brChr._stroke = { lx: 300, ly: 300, travel: 0, defs: [], lastE: null, moved: false };
+      brChr._stamp(300, 300, null);
+      brChr._endStroke();
+      const bOldAfter = stBrushChr.stains.find(s => s.i === bOldSnow.i);
+      const bPromoted = stBrushChr.stains.filter(s => s.m === 2 && (s.lv ?? 1) >= 2);
+      const promotedOverBlood = bPromoted.length >= 1 && bPromoted.every(s => s.i > bNewBlood.i);
+      undoLastBloodOp();
+      const bRestored = stBrushChr.stains.find(s => s.i === bOldSnow.i);
+      const bPromotedAfterUndo = stBrushChr.stains.filter(s => s.m === 2 && (s.lv ?? 1) >= 2);
+      check(
+        !bOldAfter && promotedOverBlood &&
+        bRestored?.lv === 1 && bPromotedAfterUndo.length === 0,
+        `snow-m3-brush-chrono-undo: oldSnow(${bOldSnow.i})->promoted>${bNewBlood.i}, CTRL+Z restored lv=${bRestored?.lv}`
+      );
+
+      // 36f. _thawSweep priority & _clearingSweep behavior (empty fast-exit, mock bounds fallback, footprints preserved)
+      const stSweep = new BloodStore(game.scenes.get('scene1'));
+      const accSweep = new SnowAccumulator(() => stSweep);
+      const emptyThaw = accSweep._thawSweep(stSweep, { thawQ: 10, thawFrac: 0 });
+      const sThick = stSweep.createStain({ t: STAIN.SPLAT, x: 100, y: 100, s: 100, a: 0.9, c: SNOW_COLOR, m: 2, lv: 3 });
+      const sThin = stSweep.createStain({ t: STAIN.DROPLETS, x: 120, y: 100, s: 60, a: 0.3, c: SNOW_COLOR, m: 2, lv: 1 });
+      const sFp = stSweep.createStain({ t: STAIN.FOOTPRINT, x: 130, y: 100, s: 45, a: 0.7, c: '#9aa4b4d0', m: 2 });
+      stSweep.add([sThick, sThin, sFp], { broadcast: false, persist: false });
+      const thawSt = { thawQ: 2, thawFrac: 0 };
+      const thawCnt = accSweep._thawSweep(stSweep, thawSt);
+      const hasFpAfterThaw = stSweep.stains.some(s => s.i === sFp.i);
+      const hasThinAfterThaw = stSweep.stains.some(s => s.i === sThin.i);
+      const hasThickAfterThaw = stSweep.stains.some(s => s.i === sThick.i);
+
+      const prevRegionsSweep = canvas.scene.regions;
+      try {
+        canvas.scene.regions = [{
+          behaviors: [{ disabled: false, type: SNOW_BEHAVIOR_TYPE, system: { mode: 'clearing' } }],
+          polygonTree: { testPoint: (p) => p.x >= 50 && p.x <= 250 && p.y >= 50 && p.y <= 250 }
+        }];
+        accSweep._regionsCache = null;
+        const sFp2 = stSweep.createStain({ t: STAIN.FOOTPRINT, x: 130, y: 100, s: 45, a: 0.7, c: '#9aa4b4d0', m: 2 });
+        stSweep.add([sFp2], { broadcast: false, persist: false });
+        const clearedCnt = accSweep._clearingSweep(stSweep);
+        const fpPreserved = stSweep.stains.some(s => s.i === sFp2.i);
+        const thickCleared = !stSweep.stains.some(s => s.i === sThick.i);
+        check(
+          emptyThaw === 0 && thawCnt === 2 &&
+          !hasFpAfterThaw && !hasThinAfterThaw && hasThickAfterThaw &&
+          clearedCnt === 1 && fpPreserved && thickCleared,
+          `snow-m3-sweeps: thaw(empty=${emptyThaw}, cnt=${thawCnt}, thickLeft=${hasThickAfterThaw}), clearing(cnt=${clearedCnt}, fpKept=${fpPreserved})`
+        );
+      } finally {
+        canvas.scene.regions = prevRegionsSweep;
+        accSweep.dispose();
+      }
+
+      // 36g. BloodBrush L10n badge formatting (depthBadgeFmt, depthBadgeFrostFmt, elevBadgeFmt, sizeBadgeFmt)
+      const prevI18nEntries = [
+        ['showstopper.blood.hud.depthBadgeFmt', strings.get('showstopper.blood.hud.depthBadgeFmt')],
+        ['showstopper.blood.hud.depthBadgeFrostFmt', strings.get('showstopper.blood.hud.depthBadgeFrostFmt')],
+        ['showstopper.blood.hud.elevBadgeFmt', strings.get('showstopper.blood.hud.elevBadgeFmt')],
+        ['showstopper.blood.hud.sizeBadgeFmt', strings.get('showstopper.blood.hud.sizeBadgeFmt')],
+        ['showstopper.blood.hud.snowDepth.auto', strings.get('showstopper.blood.hud.snowDepth.auto')]
+      ];
+      try {
+        strings.set('showstopper.blood.hud.depthBadgeFmt', '{feet} фт (L{level})');
+        strings.set('showstopper.blood.hud.depthBadgeFrostFmt', 'Иней (L{level})');
+        strings.set('showstopper.blood.hud.elevBadgeFmt', 'В {value}');
+        strings.set('showstopper.blood.hud.sizeBadgeFmt', 'Р {value}');
+        strings.set('showstopper.blood.hud.snowDepth.auto', '+1');
+        const stL10n = new BloodStore(game.scenes.get('scene1'));
+        const brL10n = new BloodBrush(() => stL10n, () => new BloodRenderer({ scale: 0.5 }));
+        const badgeText = [];
+        brL10n._elevTag = {
+          textContent: '',
+          classList: { add: () => badgeText.push(brL10n._elevTag.textContent), remove: () => {} }
+        };
+        brL10n._flashElevTag(5);
+        brL10n._flashSizeTag(160);
+        const frostLbl = brL10n._formatDepthBadge(1);
+        const deepLbl = brL10n._formatDepthBadge(6);
+        strings.delete('showstopper.blood.hud.depthBadgeFmt');
+        strings.delete('showstopper.blood.hud.depthBadgeFrostFmt');
+        const neutralFrost = brL10n._formatDepthBadge(1);
+        const neutralDeep = brL10n._formatDepthBadge(6);
+        check(
+          badgeText[0] === 'В 5' &&
+          badgeText[1] === 'Р 160' &&
+          frostLbl === 'Иней (L1)' &&
+          deepLbl === '4 фт (L6)' &&
+          neutralFrost === 'L1' &&
+          neutralDeep === '4 (L6)',
+          `snow-m3-brush-l10n: elev="${badgeText[0]}", size="${badgeText[1]}", L1="${frostLbl}", L6="${deepLbl}", neutral=("${neutralFrost}", "${neutralDeep}")`
+        );
+      } finally {
+        for (const [k, v] of prevI18nEntries) {
+          if (v === undefined) strings.delete(k);
+          else strings.set(k, v);
+        }
+      }
+
+      // 36h. Multi-stamp burySnowTracksAt + CTRL+Z restores original alpha (not half-buried intermediate)
+      {
+        const { wireBloodUndo, resetBloodUndo } = await import(`${root}/scripts/blood/undo.mjs`);
+        const stBuryUndo = new BloodStore(game.scenes.get('scene1'));
+        const rBuryUndo = new BloodRenderer({ scale: 0.5 });
+        wireBloodUndo(() => ({ store: stBuryUndo, renderer: rBuryUndo }));
+        resetBloodUndo();
+        const origTrench = stBuryUndo.createStain({ t: STAIN.SMEAR, x: 400, y: 400, s: 80, a: 0.65, c: '#9aa4b4d0', m: 2, lv: 2 });
+        stBuryUndo.add([origTrench], { broadcast: false, persist: false });
+        const brBury = new BloodBrush(() => stBuryUndo, () => rBuryUndo);
+        brBury._setParams({ material: 2, size: 120, density: 1, snowDepth: 2, snowSkirt: false });
+        brBury._stroke = { lx: 400, ly: 400, travel: 0, defs: [], lastE: null, moved: true };
+        brBury._stamp(400, 400, null);
+        const midTrench = stBuryUndo.stains.find(s => s.i === origTrench.i);
+        brBury._stamp(400, 400, null);
+        const afterSecondStamp = stBuryUndo.stains.find(s => s.i === origTrench.i);
+        brBury._endStroke();
+        undoLastBloodOp();
+        const afterUndoTrench = stBuryUndo.stains.find(s => s.i === origTrench.i);
+        check(
+          midTrench && midTrench.a < 0.65 &&
+          !afterSecondStamp &&
+          afterUndoTrench && Math.abs(afterUndoTrench.a - 0.65) < 1e-6,
+          `snow-m3-brush-bury-undo: midA=${midTrench?.a}, removed=${!afterSecondStamp}, restoredA=${afterUndoTrench?.a}`
+        );
+      }
+
+      // 36i. Wingbeat downdraft on takeoff/landing from elevated snowy roof (e=20, levelBase=0)
+      {
+        const stWing = new BloodStore(game.scenes.get('scene1'));
+        const roofSnowWing = stWing.createStain({ t: STAIN.SPLAT, x: 750, y: 750, s: 140, a: 0.92, c: SNOW_COLOR, m: 2, lv: 4, e: 20, tid: 'wingRoof' });
+        stWing.add([roofSnowWing], { broadcast: false, persist: false });
+        const prevTilesWing = canvas.tiles.placeables;
+        try {
+          canvas.tiles.placeables = [{
+            document: { id: 'wingRoof', x: 600, y: 600, width: 300, height: 300, elevation: 20, alpha: 1, texture: { alphaThreshold: 0 } },
+            bounds: { contains: (px, py) => px >= 600 && px <= 900 && py >= 600 && py <= 900 }
+          }];
+          const hkWing = new BloodEventHooks(() => stWing);
+          const flyDoc = { id: 'fly-roof', x: 700, y: 700, width: 1, height: 1, elevation: 20, movementAction: 'fly', scene: game.scenes.get('scene1') };
+          hkWing._onPreUpdateToken(flyDoc, { elevation: 26 }, { action: 'fly' });
+          const wingClumps = stWing.stains.filter(s => s.m === 2 && (s.t === STAIN.SPLASH || s.t === STAIN.DROPLETS) && Math.abs((s.e ?? 0) - 20) < 0.5);
+          check(
+            wingClumps.length >= 1,
+            `snow-m3-wingbeat-elevated-roof: wingClumps=${wingClumps.length} at e=20`
+          );
+        } finally {
+          canvas.tiles.placeables = prevTilesWing;
+        }
+      }
+    }
+  }
+}
+
+// 37. Boundless integration upgrades & legacy immersion negative guard (Free + Plus)
+{
+  const bnd = await import(`${root}/scripts/integrations/boundless.mjs`);
+  const prevBoundless = globalThis.Boundless;
+  const prevTokensPlaceables = canvas.tokens.placeables;
+  const prevScreen = canvas.app.screen;
+  const prevPivot = { ...canvas.stage.pivot };
+  try {
+    canvas.app.screen = { width: 1920, height: 1080 };
+    canvas.stage.pivot = { x: 600, y: 600 };
+      const ovSpecRotated = { cx: 1000, cy: 1000, w: 200, h: 100, rot: 45, roof: true, walls: [], elevation: 20 };
+      const chunkLoaded = new Map([['0_0', {
+        data: {
+          overlays: { ov_rot: ovSpecRotated },
+          sectors: {
+            '1_1': {
+              o: ['ov_rot'],
+              w: [[500, 500, 500, 700, 20, 20, 20, 20, 0, { animation: { type: 'slide' } }]],
+              d: [[600, 600, 700, 600, 1, 0, { animation: { type: 'swirl', double: true } }]],
+              l: [[550, 550, 20, 10, '#ff8833', 0.8, 'torch', 12, { hidden: false }]]
+            }
+          }
+        }
+      }]]);
+      globalThis.Boundless = {
+        active: true,
+        doorStates: new Map(),
+        chunkStreamer: {
+          states: new Map([['L0', {
+            layer: { simSectorPx: 500, simGrid: 10, level: { id: 'L0' }, spec: { simSectorPx: 500, simGrid: 10 } },
+            loaded: chunkLoaded
+          }]])
+        },
+        resolveVirtualWall: (lid, kind, sk, idx, raw) => {
+          if (kind === 'w' && idx === 0) {
+            return { c: [raw[0], raw[1], raw[2], raw[3]], door: 1, ds: 0, animation: raw[9]?.animation };
+          }
+          if (kind === 'd' && idx === 0) {
+            return { c: [raw[0], raw[1], raw[2], raw[3]], door: raw[4], ds: raw[5], animation: raw[6]?.animation };
+          }
+          return null;
+        }
+      };
+      canvas.tokens.placeables = [{
+        center: { x: 1000, y: 1000 },
+        controlled: false,
+        document: { hidden: false, hasPlayerOwner: true },
+        get actor() { throw new Error('must not touch actor.hasPlayerOwner when document.hasPlayerOwner is defined'); }
+      }];
+      const underRotCover = bnd.isBoundlessPointUnderCover(1000, 1000, 0, 'L0');
+      const surfRotRoof = bnd.boundlessSurfaceAt(1000, 1000, Number.POSITIVE_INFINITY, 'L0');
+      const warmLights = bnd.queryBoundlessWarmLights('L0');
+      const doorDocD = bnd.resolveBoundlessDoorWallDoc('L0::1_1_0');
+      const doorDocW = bnd.resolveBoundlessDoorWallDoc('L0::1_1_w0');
+      const wallHit = bnd.queryBoundlessWallsNear(525, 600, 80, 'L0');
+      const bubble = bnd.getBoundlessSnowBubble({ x0: 0, y0: 0, w: 60000, h: 60000 }, 100);
+      check(
+        bnd.isBoundlessActive() === true &&
+        underRotCover === true &&
+        surfRotRoof?.e === 20 &&
+        warmLights.length === 1 && warmLights[0].elev === 12 &&
+        doorDocD?.animation?.type === 'swirl' &&
+        doorDocW?.door === 1 && doorDocW?.animation?.type === 'slide' &&
+        wallHit != null && Math.abs(wallHit.dist - 25) < 0.01 &&
+        bubble.isBubble === true,
+        `boundless-m3: active=true, rotCover=${underRotCover}, roofE=${surfRotRoof?.e}, lightElev=${warmLights[0]?.elev}, door=${doorDocD?.animation?.type}, wDoor=${doorDocW?.animation?.type}, wallDist=${wallHit?.dist}`
+      );
+
+      // 37b. layer.chunkStreamer.activeSectors fallback, dynamicLights level-filter+dedup, and open-field 0 overlay scan
+      let overlayGetterCalls = 0;
+      const openFieldOv = {
+        x: 5000, y: 5000, w: 300, h: 300, elevation: 20,
+        get roof() { overlayGetterCalls++; return true; }
+      };
+      globalThis.Boundless = {
+        active: true,
+        doorStates: new Map([['L0::1_1_0', 0]]),
+        dynamicLights: new Map([
+          ['lvlB::0_0_0', { active: true, x: 500, y: 500, data: { level: 'lvlB', x: 500, y: 500, bright: 150, color: '#ff8822', animation: { type: 'torch' }, elevation: 26 } }],
+          ['L0::1_1_0', { active: true, x: 550, y: 550, data: { level: 'L0', x: 550, y: 550, bright: 150, color: '#ff8822', animation: { type: 'torch' }, elevation: 12 } }]
+        ]),
+        levelLayers: new Map([['L0', {
+          simSectorPx: 500, simGrid: 10, level: { id: 'L0' },
+          spec: { overlays: [openFieldOv] },
+          chunkStreamer: {
+            activeSectors: new Map([
+              ['1_1', {
+                o: [],
+                w: [[520, 500, 520, 700, 1, 1]],
+                d: [[600, 600, 700, 600, 1, 0, { animation: { type: 'swing' } }]],
+                l: [[550, 550, 20, 10, '#ff8833', 0.8, 'torch', 12, { hidden: false }]]
+              }]
+            ])
+          }
+        }]])
+      };
+      const activeSecWall = bnd.queryBoundlessWallsNear(550, 600, 80, 'L0');
+      const activeSecDoor = bnd.resolveBoundlessDoorWallDoc('L0::1_1_0');
+      const dedupWarm = bnd.queryBoundlessWarmLights('L0');
+      const prevLevelNullTest = canvas.level;
+      let nullLevelWarm = [];
+      let nullLevelNoLidWarm = [];
+      try {
+        canvas.level = null;
+        nullLevelWarm = bnd.queryBoundlessWarmLights(null);
+        const layerL0 = globalThis.Boundless.levelLayers.get('L0');
+        const prevLayerLevel = layerL0.level;
+        layerL0.level = null;
+        nullLevelNoLidWarm = bnd.queryBoundlessWarmLights(null);
+        layerL0.level = prevLayerLevel;
+      } finally {
+        canvas.level = prevLevelNullTest;
+      }
+
+      globalThis.Boundless = {
+        active: true,
+        levelLayers: new Map([['L0', {
+          simSectorPx: 500, simGrid: 20, level: { id: 'L0' },
+          spec: {
+            sectors: { '2_2': { w: [], d: [], l: [], o: [] } },
+            overlays: { ovFar: openFieldOv }
+          }
+        }]])
+      };
+      const openSurf = bnd.boundlessSurfaceAt(1200, 1200, Number.POSITIVE_INFINITY, 'L0');
+      const openCover = bnd.isBoundlessPointUnderCover(1200, 1200, 0, 'L0');
+      check(
+        activeSecWall != null && Math.abs(activeSecWall.dist - 30) < 0.01 &&
+        activeSecDoor?.animation?.type === 'swing' &&
+        dedupWarm.length === 1 && dedupWarm[0].elev === 12 && dedupWarm[0].lvl === 'L0' &&
+        nullLevelWarm.length === 1 && nullLevelWarm[0].elev === 12 && nullLevelWarm[0].lvl === 'L0' &&
+        nullLevelNoLidWarm.length === 1 && nullLevelNoLidWarm[0].elev === 12 && nullLevelNoLidWarm[0].lvl === 'L0' &&
+        openSurf === null && openCover === false && overlayGetterCalls === 0,
+        `boundless-m3-fixes: activeSecWall=${activeSecWall?.dist}, activeSecDoor=${Boolean(activeSecDoor)}, warmCount=${dedupWarm.length}, nullLevelWarm=${nullLevelWarm.length}/${nullLevelNoLidWarm.length}, overlayScans=${overlayGetterCalls}`
+      );
+    } finally {
+      globalThis.Boundless = prevBoundless;
+      canvas.tokens.placeables = prevTokensPlaceables;
+      canvas.app.screen = prevScreen;
+      canvas.stage.pivot = prevPivot;
+    }
+
+    // Negative guard: legacy immersion marker must not appear in production modules
+    const { readFileSync } = await import('node:fs');
+    const prodFiles = [
+      'scripts/blood/events.mts',
+      'scripts/blood/trail.mts',
+      'scripts/blood/brush.mts',
+      'scripts/blood/hud.mts',
+      'scripts/blood/snow-bridge.mts',
+      'scripts/integrations/boundless.mts',
+      ...(hasPlus ? ['plus/scripts/blood/snow.mjs'] : [])
+    ];
+    const bannedImmersionTag = ['snow', 'immersion'].join('-');
+    const immersionHits = prodFiles.filter(rel => readFileSync(path.join(rootDir, rel), 'utf8').includes(bannedImmersionTag));
+    check(
+      immersionHits.length === 0,
+      `legacy-immersion-absent: 0 совпадений в продакшн-файлах (hits=${immersionHits.length})`
+    );
+
+    // Brush cursor ring tracks camera zoom via canvasPan and pointermove (shows real world size)
+    {
+      const { BloodBrush: ZoomBrush } = await import(`${root}/scripts/blood/brush.mjs`);
+      const prevHooksOn = Hooks.on;
+      const prevHooksOff = Hooks.off;
+      const prevScaleX = canvas.stage.scale.x;
+      const prevSize = settingsStore.get('bloodBrushSize');
+      const prevWinAdd = window.addEventListener;
+      const prevWinRem = window.removeEventListener;
+      const prevDocAdd = document.addEventListener;
+      const prevDocRem = document.removeEventListener;
+      const prevViewAdd = canvas.app.view.addEventListener;
+      const prevViewRem = canvas.app.view.removeEventListener;
+      const panHooks = new Set();
+      Hooks.on = (ev, fn) => { if (ev === 'canvasPan') panHooks.add(fn); };
+      Hooks.off = (ev, fn) => { if (ev === 'canvasPan') panHooks.delete(fn); };
+      window.addEventListener = () => {};
+      window.removeEventListener = () => {};
+      document.addEventListener = () => {};
+      document.removeEventListener = () => {};
+      canvas.app.view.addEventListener = () => {};
+      canvas.app.view.removeEventListener = () => {};
+      try {
+        settingsStore.set('bloodBrushSize', 120);
+        canvas.stage.scale.x = 1;
+        const zb = new ZoomBrush(() => null, () => null);
+        zb.active = true;
+        zb._ring = { style: {}, classList: { toggle: () => {} }, remove: () => {} };
+        zb._installListeners();
+        zb._updateRingSize();
+        const at1x = zb._ring.style.width;
+        check(panHooks.size === 1 && at1x === '120px', `brush-ring-zoom: старт 1x → ${at1x}`);
+
+        canvas.stage.scale.x = 0.5;
+        for (const fn of panHooks) fn();
+        check(zb._ring.style.width === '60px' && zb._ring.style.height === '60px',
+          `brush-ring-zoom: отдаление 0.5x через canvasPan → ${zb._ring.style.width}`);
+
+        canvas.stage.scale.x = 2;
+        for (const fn of panHooks) fn();
+        check(zb._ring.style.width === '240px' && zb._ring.style.height === '240px',
+          `brush-ring-zoom: приближение 2x через canvasPan → ${zb._ring.style.width}`);
+
+        // Direct scale mutation without canvasPan still syncs on pointer move
+        canvas.stage.scale.x = 1.5;
+        zb._moveRing({ clientX: 300, clientY: 200 });
+        check(zb._ring.style.width === '180px' && zb._ring.style.left === '300px' && zb._ring.style.top === '200px',
+          `brush-ring-zoom: sync при движении курсора 1.5x → ${zb._ring.style.width} @ (${zb._ring.style.left}, ${zb._ring.style.top})`);
+
+        zb._removeListeners();
+        zb._destroyRing();
+        check(panHooks.size === 0, 'brush-ring-zoom: canvasPan отписывается при выходе');
+      } finally {
+        Hooks.on = prevHooksOn;
+        Hooks.off = prevHooksOff;
+        canvas.stage.scale.x = prevScaleX;
+        settingsStore.set('bloodBrushSize', prevSize);
+        window.addEventListener = prevWinAdd;
+        window.removeEventListener = prevWinRem;
+        document.addEventListener = prevDocAdd;
+        document.removeEventListener = prevDocRem;
+        canvas.app.view.addEventListener = prevViewAdd;
+        canvas.app.view.removeEventListener = prevViewRem;
+      }
+    }
+
+    // Zero-lag erase optimizations: delta-only brush erase, O(M) batch _sorted compaction,
+    // no-op flush skip on already-removed IDs, and localized dirtyRect / canvas reuse on tile overlays
+    {
+      const { BloodBrush: EraseBrush } = await import(`${root}/scripts/blood/brush.mjs`);
+      const eStore = new BloodStore(game.scenes.get('scene1'));
+      const eRend = new BloodRenderer({ scale: 0.5 });
+      eStore.setRenderer(eRend);
+
+      // (a) Delta-only brush erase: re-sweeping the same spot must make 0 removeStains calls
+      const sA = eStore.createStain({ x: 100, y: 100, s: 60 });
+      const sB = eStore.createStain({ x: 110, y: 100, s: 60 });
+      const sC = eStore.createStain({ x: 260, y: 100, s: 60 });
+      eStore.add([sA, sB, sC], { broadcast: false, persist: false });
+      eRend.flush();
+      const rmCalls = [];
+      const origRm = eRend.removeStains.bind(eRend);
+      eRend.removeStains = (ids, opts) => {
+        rmCalls.push([...ids]);
+        return origRm(ids, opts);
+      };
+      const eb = new EraseBrush(() => eStore, () => eRend);
+      eb.active = true;
+      eb.mode = 'erase';
+      settingsStore.set('bloodBrushSize', 120);
+      eb._erase(105, 100, { force: true });
+      eb._erase(105, 100, { force: true }); // same spot: already in _eraseIds -> 0 calls
+      eb._erase(260, 100, { force: true }); // new spot: only sC, NOT [sA, sB, sC]
+      check(
+        rmCalls.length === 2 && rmCalls[0].length === 2 && rmCalls[1].length === 1 && rmCalls[1][0] === sC.i,
+        `erase-perf: кисть шлёт только дельту freshIds (${JSON.stringify(rmCalls)})`
+      );
+      eRend.removeStains = origRm;
+      eRend.flush();
+      // Flushing erase removals to store must not re-schedule renderer flush for already-removed IDs
+      eRend._flushScheduled = false;
+      eb._flushEraseRemovals();
+      check(
+        eStore.count === 0 && eRend._flushScheduled === false,
+        'erase-perf: _flushEraseRemovals не планирует повторный flush для уже стёртых ID'
+      );
+
+      // (b) Mass removeStains (1500 of 3000 in one chunk): batch _sorted compaction + zero _replacedHold churn
+      const bulk = [];
+      for (let i = 0; i < 3000; i++) {
+        bulk.push(eStore.createStain({ x: 100 + (i % 40) * 18, y: 100 + Math.floor(i / 40) * 10, s: 40 }));
+      }
+      eStore.add(bulk, { broadcast: false, persist: false });
+      eRend.flush();
+      const killHalf = bulk.filter((_, idx) => idx % 2 === 0).map(s => s.i);
+      const tBulk0 = performance.now();
+      eStore.remove(killHalf, { broadcast: false, persist: false });
+      const bulkMs = performance.now() - tBulk0;
+      const sortedAfter = eRend._sorted.get('0|0,0') ?? [];
+      let strictlySorted = sortedAfter.length === 1500;
+      for (let i = 1; i < sortedAfter.length && strictlySorted; i++) {
+        if (sortedAfter[i].i <= sortedAfter[i - 1].i) strictlySorted = false;
+      }
+      check(
+        strictlySorted && eRend._replacedHold.size === 0 && bulkMs < 200,
+        `erase-perf: массовое удаление 1500/3000 — batch _sorted OK (${sortedAfter.length}), hold=0, ${bulkMs.toFixed(1)} ms`
+      );
+      eRend.destroy();
+
+      // (c) Tile overlay erase: localized dirtyRect redraw reuses canvas/sprite & clips _maskOverlay
+      const savedTiles = canvas.tiles.placeables;
+      const ovStore = new BloodStore(game.scenes.get('scene1'));
+      const ovRend = new BloodRenderer({ scale: 0.5 });
+      ovStore.setRenderer(ovRend);
+      const ovMesh = new FakeObservable();
+      ovMesh.width = 1200; ovMesh.height = 1200;
+      ovMesh.anchor = { x: 0.5, y: 0.5 };
+      ovMesh.scale = { x: 1, y: 1 };
+      ovMesh.texture = { uuid: 'erase-ov-tex', width: 1200, height: 1200, orig: { width: 1200, height: 1200 }, frame: { x: 0, y: 0 }, baseTexture: { resource: { source: new FakeCanvas(1200, 1200) } } };
+      const ovTile = {
+        visible: true,
+        document: { id: 'eraseOvTile', hidden: false, x: 600, y: 600, width: 1200, height: 1200, elevation: 10, alpha: 1 },
+        mesh: ovMesh,
+        bounds: { contains: (x, y) => x >= 0 && x <= 1200 && y >= 0 && y <= 1200 }
+      };
+      const maskClips = [];
+      const origOvMask = ovRend._maskOverlay.bind(ovRend);
+      ovRend._maskOverlay = (rec, mesh, clip) => {
+        maskClips.push(clip);
+        return origOvMask(rec, mesh, clip);
+      };
+      try {
+        canvas.tiles.placeables = [ovTile];
+        const o1 = ovStore.createStain({ x: 120, y: 120, s: 60, e: 10, tid: 'eraseOvTile' });
+        const o2 = ovStore.createStain({ x: 1080, y: 1080, s: 60, e: 10, tid: 'eraseOvTile' });
+        ovStore.add([o1, o2], { broadcast: false, persist: false });
+        ovRend.flush();
+        const recBefore = ovRend._overlays.get('eraseOvTile');
+        const cvBefore = recBefore?.canvas;
+        const sprBefore = recBefore?.sprite;
+        ovStore.remove([o1.i], { broadcast: false, persist: false });
+        ovRend.flush();
+        const recAfter = ovRend._overlays.get('eraseOvTile');
+        check(
+          recAfter === recBefore && recAfter.canvas === cvBefore && recAfter.sprite === sprBefore &&
+          maskClips.length === 2 && maskClips[0] == null && maskClips[1] != null && maskClips[1].w < cvBefore.width,
+          `erase-perf: оверлей тайла стирается через localized dirtyRect без пересоздания canvas/sprite (clip=${JSON.stringify(maskClips[1])})`
+        );
+      } finally {
+        canvas.tiles.placeables = savedTiles;
+        ovRend.destroy();
+      }
+    }
+
+    // Frustum culling at macro zoom-out on Boundless: blood & snow chunks stay visible at zoom < 0.11
+    // and small chunk sets (<= 4) recover renderable state when panned back into view
+    {
+      const cRend = new BloodRenderer({ scale: 0.5 });
+      const prevBoundless = globalThis.Boundless;
+      const prevScaleX = canvas.stage.scale.x;
+      const prevScaleY = canvas.stage.scale.y;
+      try {
+        for (let i = 0; i < 6; i++) {
+          cRend.chunks.set(`0|${i},0`, { sprite: { position: { x: i * 1024, y: 0 }, renderable: true } });
+        }
+        canvas.stage.scale.x = 0.05;
+        canvas.stage.scale.y = 0.05;
+        globalThis.Boundless = {
+          active: true,
+          levelLayers: new Map([['L0', {}]]),
+          getViewportWorldRect: () => ({ x0: 0, y0: 0, x1: 3500, y1: 3500 })
+        };
+        cRend._cullChunks();
+        const inView = [0, 1, 2, 3].every(i => cRend.chunks.get(`0|${i},0`).sprite.renderable === true);
+        const outView = [4, 5].every(i => cRend.chunks.get(`0|${i},0`).sprite.renderable === false);
+        check(
+          inView && outView,
+          `chunk-cull-macro-zoom: на Boundless при zoom=0.05 чанки в кадре видны (in=${inView}, out=${outView})`
+        );
+
+        // Shrink to <= 4 chunks and pan back to chunk 4..5: renderable must restore to true
+        for (let i = 0; i < 4; i++) cRend.chunks.delete(`0|${i},0`);
+        globalThis.Boundless.getViewportWorldRect = () => ({ x0: 4000, y0: 0, x1: 7000, y1: 2000 });
+        cRend._cullChunks();
+        const recovered = [4, 5].every(i => cRend.chunks.get(`0|${i},0`).sprite.renderable === true);
+        check(
+          recovered,
+          `chunk-cull-small-set: при <= 4 чанках возврат в кадр восстанавливает renderable=true (${recovered})`
+        );
+      } finally {
+        globalThis.Boundless = prevBoundless;
+        canvas.stage.scale.x = prevScaleX;
+        canvas.stage.scale.y = prevScaleY;
+        cRend.destroy();
+      }
+    }
+
+    // DoF macro fade is normalized by gridSize (screen px per cell), not raw stage scale
+    {
+      const { computeElevationPerspective } = await import(`${root}/scripts/animations/token-movement.mjs`);
+      const dof200Mid = computeElevationPerspective(0, 60, { gridSize: 200, gridDistance: 5, tokenSize: 200, hoverBlend: 0, cameraScale: 0.15 });
+      const dof200Far = computeElevationPerspective(0, 60, { gridSize: 200, gridDistance: 5, tokenSize: 200, hoverBlend: 0, cameraScale: 0.05 });
+      const dof100Far = computeElevationPerspective(0, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 0, cameraScale: 0.10 });
+      check(
+        dof200Mid.dofBlurPx > 0.5 && dof200Far.dofBlurPx === 0 && dof100Far.dofBlurPx === 0,
+        `dof-macro-ppi: 200PPI@0.15=${dof200Mid.dofBlurPx.toFixed(2)}, 200PPI@0.05=${dof200Far.dofBlurPx.toFixed(2)}, 100PPI@0.10=${dof100Far.dofBlurPx.toFixed(2)}`
+      );
+    }
+
+    // Bloodless damage types: fire/cold/lightning/poison/psychic/radiant/force/thunder suppress
+    // hit splats, death pools, token blood coat, and blood trails/drips while mixed bloody hits
+    // (e.g. flaming sword slashing+fire) still bleed.
+    {
+      const {
+        BloodEventHooks,
+        DEFAULT_NO_BLOOD_TYPES,
+        isBloodlessDamage,
+        parseNoBloodTypes
+      } = await import(`${root}/scripts/blood/events.mjs`);
+      const { isBleeding, woundDepth, resetBloodlessWounds } = await import(`${root}/scripts/blood/vitals.mjs`);
+      const { getTokenBlood, clearTokenBlood, computeHitBloodGain } = await import(`${root}/scripts/blood/bloodied.mjs`);
+
+      const defaultNoBlood = ['fire', 'cold', 'lightning', 'poison', 'psychic', 'radiant', 'force', 'thunder'];
+      const defaultBloody = ['slashing', 'piercing', 'bludgeoning', 'acid', 'necrotic'];
+      const pf2eBloodless = ['mental', 'electricity', 'sonic', 'vitality', 'positive', 'frost', 'heat'];
+
+      check(
+        defaultNoBlood.every(t => isBloodlessDamage(t)) &&
+        defaultBloody.every(t => !isBloodlessDamage(t)) &&
+        pf2eBloodless.every(t => isBloodlessDamage(t)) &&
+        !isBloodlessDamage('void'),
+        'bloodless-types: дефолтный список (8 D&D + PF2e алиасы) и 5 кровных типов классифицируются корректно'
+      );
+
+      check(
+        !isBloodlessDamage(['slashing', 'fire']) &&
+        !isBloodlessDamage(['piercing', 'poison']) &&
+        !isBloodlessDamage(['fire', 'acid']) &&
+        isBloodlessDamage(['fire', 'radiant']) &&
+        !isBloodlessDamage([]) &&
+        !isBloodlessDamage(null) &&
+        computeHitBloodGain(0.8, true, 0) === 0,
+        'bloodless-mixed: смешанный урон с физикой/кислотой/некротикой кровит, чисто стихийный блокируется, unknown кровит'
+      );
+
+      check(
+        parseNoBloodTypes('fire, necrotic').has('necrotic') &&
+        !isBloodlessDamage('fire', parseNoBloodTypes('')),
+        'bloodless-custom: парсер кастомного списка и пустого списка работает корректно'
+      );
+
+      const scene = canvas.scene ?? game.scenes.get('scene1');
+      const prevNoBlood = settingsStore.get('bloodNoBloodTypes');
+      const prevBloodied = settingsStore.get('bloodBloodied');
+      const prevTokens = canvas.tokens.placeables;
+      const storeBl = new BloodStore(scene);
+      const hooksBl = new BloodEventHooks(() => storeBl);
+      try {
+        settingsStore.set('bloodNoBloodTypes', DEFAULT_NO_BLOOD_TYPES);
+        settingsStore.set('bloodBloodied', true);
+        resetBloodlessWounds();
+
+        const bag = {};
+        const actor = {
+          id: 'act-bl-1',
+          uuid: 'Actor.act-bl-1',
+          documentName: 'Actor',
+          system: { attributes: { hp: { value: 100, max: 100 }, death: { failure: 0 } } },
+          flags: bag,
+          getFlag(s, k) { return bag[s]?.[k]; },
+          async setFlag(s, k, v) { bag[s] = { ...(bag[s] ?? {}), [k]: v }; },
+          async unsetFlag(s, k) { if (bag[s]) delete bag[s][k]; },
+          getActiveTokens() { return [token]; }
+        };
+        const doc = {
+          id: 'tok-bl-1',
+          uuid: 'Scene.s1.Token.tok-bl-1',
+          documentName: 'Token',
+          scene,
+          parent: scene,
+          actor,
+          actorLink: true,
+          x: 200,
+          y: 200,
+          width: 1,
+          height: 1,
+          elevation: 0,
+          hidden: false,
+          flags: bag,
+          getFlag(s, k) { return bag[s]?.[k]; }
+        };
+        const token = {
+          id: 'tok-bl-1',
+          w: 100,
+          h: 100,
+          center: { x: 250, y: 250 },
+          visible: true,
+          actor,
+          document: doc
+        };
+        doc.object = token;
+        canvas.tokens.placeables = [token];
+
+        // 1) Pure fire hit crossing below threshold: no blood coat, no hit timer/stains, no bleeding trail/depth
+        hooksBl._onPreUpdateActor(actor);
+        hooksBl._recordDamageTypes(token.id, ['fire']);
+        actor.system.attributes.hp.value = 20;
+        hooksBl._onUpdateActor(actor, { system: { attributes: { hp: { value: 20 } } } });
+        check(
+          hooksBl._hitTimers.size === 0 &&
+          storeBl.stains.length === 0 &&
+          getTokenBlood(token) === 0 &&
+          !isBleeding(token) &&
+          woundDepth(token) === 0,
+          `bloodless-fire-hit: огонь 100->20 не даёт брызг/крови на токене/следа (timers=${hooksBl._hitTimers.size}, stains=${storeBl.stains.length}, coat=${getTokenBlood(token)}, bleed=${isBleeding(token)})`
+        );
+
+        // 2) Direct _spawnHit with psychic produces zero stains
+        hooksBl._spawnHit(token, 0.9, true, null, 'psychic');
+        check(
+          storeBl.stains.length === 0,
+          `bloodless-spawn-psychic: _spawnHit с psychic не создаёт пятен (stains=${storeBl.stains.length})`
+        );
+
+        // 3) Killing blow with cold + death save failure while bloodless: no death pool
+        hooksBl._onPreUpdateActor(actor);
+        hooksBl._recordDamageTypes(token.id, ['cold']);
+        actor.system.attributes.hp.value = 0;
+        hooksBl._onUpdateActor(actor, { system: { attributes: { hp: { value: 0 } } } });
+        hooksBl._onPreUpdateActor(actor);
+        actor.system.attributes.death.failure = 1;
+        hooksBl._onUpdateActor(actor, { system: { attributes: { death: { failure: 1 } } } });
+        check(
+          hooksBl._hitTimers.size === 0 && storeBl.stains.length === 0 && getTokenBlood(token) === 0,
+          `bloodless-death-cold: смерть от холода и провал спасброска от смерти не создают лужу крови (stains=${storeBl.stains.length}, coat=${getTokenBlood(token)})`
+        );
+
+        // 4) Flaming sword (slashing + fire) DOES produce blood coat, stains, and enables bleeding
+        actor.system.attributes.hp.value = 100;
+        actor.system.attributes.death.failure = 0;
+        hooksBl._onPreUpdateActor(actor);
+        hooksBl._onUpdateActor(actor, { system: { attributes: { hp: { value: 100 } } } }); // full heal resets
+        hooksBl._onPreUpdateActor(actor);
+        hooksBl._recordDamageTypes(token.id, ['fire', 'slashing']);
+        actor.system.attributes.hp.value = 30;
+        hooksBl._onUpdateActor(actor, { system: { attributes: { hp: { value: 30 } } } });
+        const hadTimer = hooksBl._hitTimers.size > 0;
+        hooksBl._spawnHit(token, 0.7, false, null, ['fire', 'slashing']);
+        check(
+          hadTimer && storeBl.stains.length > 0 && getTokenBlood(token) > 0 && isBleeding(token),
+          `bloodless-flaming-sword: slashing+fire пускает кровь и пачкает токен (timer=${hadTimer}, stains=${storeBl.stains.length}, coat=${getTokenBlood(token).toFixed(2)}, bleed=${isBleeding(token)})`
+        );
+
+        // 5) Manual splat ignores stale bloodless damage type on token
+        storeBl.clear();
+        hooksBl._recordDamageTypes(token.id, ['fire']);
+        hooksBl.splat(token, { impact: 0.6 });
+        check(
+          storeBl.stains.length > 0,
+          `bloodless-manual-splat: ручной splat работает даже сразу после огненного урона (stains=${storeBl.stains.length})`
+        );
+
+        // 6) Clearing bloodNoBloodTypes restores blood for fire
+        storeBl.clear();
+        await clearTokenBlood(token);
+        settingsStore.set('bloodNoBloodTypes', '');
+        hooksBl._spawnHit(token, 0.6, false, null, 'fire');
+        check(
+          storeBl.stains.length > 0,
+          `bloodless-empty-setting: пустая настройка bloodNoBloodTypes разрешает кровь от огня (stains=${storeBl.stains.length})`
+        );
+      } finally {
+        hooksBl.dispose();
+        canvas.tokens.placeables = prevTokens;
+        if (prevNoBlood === undefined) settingsStore.delete('bloodNoBloodTypes');
+        else settingsStore.set('bloodNoBloodTypes', prevNoBlood);
+        if (prevBloodied === undefined) settingsStore.delete('bloodBloodied');
+        else settingsStore.set('bloodBloodied', prevBloodied);
+      }
+    }
+
+    // --- Collateral blood splash onto nearby tokens ---
+    {
+      const { BloodEventHooks, DEFAULT_NO_BLOOD_TYPES } = await import(`${root}/scripts/blood/events.mjs`);
+      const { getTokenBlood, getTokenBloodColor, clearTokenBlood, TOKEN_BLOOD_COLOR_FLAG, TOKEN_BLOOD_SEED_FLAG } = await import(`${root}/scripts/blood/bloodied.mjs`);
+      const { parseColor } = await import(`${root}/scripts/blood/colors.mjs`);
+
+      const scene = canvas.scene ?? game.scenes.get('scene1');
+      const prevTokens = canvas.tokens.placeables;
+      const prevWallsObj = canvas.walls;
+      const prevRegions = scene.regions;
+      const prevNearby = settingsStore.get('bloodNearbySplash');
+      const prevBloodied = settingsStore.get('bloodBloodied');
+      const prevBackSplash = settingsStore.get('bloodBackSplash');
+      const prevWallsBlock = settingsStore.get('bloodWallsBlock');
+      const prevNoBlood = settingsStore.get('bloodNoBloodTypes');
+      const prevViolence = settingsStore.get('bloodViolence');
+
+      const makeTok = (id, cx, cy, { linked = false, elev = 0, level = 'lvl1', hidden = false, bloodColor = null, bloodDisabled = false } = {}) => {
+        const actorBag = {};
+        const docBag = {};
+        if (bloodColor) docBag.showstopper = { ...(docBag.showstopper ?? {}), bloodColor };
+        if (bloodDisabled) docBag.showstopper = { ...(docBag.showstopper ?? {}), bloodDisabled: true };
+        const actor = {
+          id: `act-${id}`,
+          uuid: `Actor.act-${id}`,
+          documentName: 'Actor',
+          system: { attributes: { hp: { value: 40, max: 40 } } },
+          flags: actorBag,
+          getFlag(s, k) { return actorBag[s]?.[k]; },
+          async setFlag(s, k, v) { actorBag[s] = { ...(actorBag[s] ?? {}), [k]: v }; },
+          async unsetFlag(s, k) { if (actorBag[s]) delete actorBag[s][k]; },
+          getActiveTokens() { return [tok]; }
+        };
+        const doc = {
+          id,
+          uuid: `Scene.s1.Token.${id}`,
+          documentName: 'Token',
+          scene,
+          parent: scene,
+          actor,
+          actorLink: linked,
+          x: cx - 50,
+          y: cy - 50,
+          width: 1,
+          height: 1,
+          elevation: elev,
+          level,
+          hidden,
+          flags: docBag,
+          getFlag(s, k) { return docBag[s]?.[k]; },
+          async setFlag(s, k, v) { docBag[s] = { ...(docBag[s] ?? {}), [k]: v }; },
+          async unsetFlag(s, k) { if (docBag[s]) delete docBag[s][k]; }
+        };
+        const tok = {
+          id,
+          w: 100,
+          h: 100,
+          center: { x: cx, y: cy },
+          visible: !hidden,
+          actor,
+          document: doc
+        };
+        doc.object = tok;
+        return tok;
+      };
+
+      const storeCol = new BloodStore(scene);
+      const hooksCol = new BloodEventHooks(() => storeCol);
+      try {
+        settingsStore.set('bloodNearbySplash', true);
+        settingsStore.set('bloodBloodied', true);
+        settingsStore.set('bloodBackSplash', true);
+        settingsStore.set('bloodWallsBlock', true);
+        settingsStore.set('bloodNoBloodTypes', DEFAULT_NO_BLOOD_TYPES);
+        settingsStore.set('bloodViolence', 3);
+        canvas.walls = { placeables: [] };
+        scene.regions = [];
+
+        // Victim at (500, 500), attacker at (400, 500) -> spray flies toward +X (600, 500)
+        const victim = makeTok('col-victim', 500, 500, { bloodColor: '#a81016d9' });
+        const attacker = makeTok('col-attacker', 400, 500, { linked: true });
+        const behind = makeTok('col-behind', 600, 500);
+        const side = makeTok('col-side', 500, 620);
+        const farAway = makeTok('col-far', 1000, 500);
+        const flying = makeTok('col-fly', 560, 500, { elev: 20 });
+        const otherLvl = makeTok('col-lvl2', 560, 500, { level: 'lvl2' });
+        const hiddenTok = makeTok('col-hidden', 560, 500, { hidden: true });
+        const golem = makeTok('col-golem', 500, 400, { bloodDisabled: true });
+
+        canvas.tokens.placeables = [victim, attacker, behind, side, farAway, flying, otherLvl, hiddenTok, golem];
+
+        // 1) Killing blow splashes nearby tokens with directionality, back-splash, golem staining, and isolation
+        hooksCol._spawnHit(victim, 0.7, true, attacker.center, ['slashing']);
+        const bBehind = getTokenBlood(behind);
+        const bAttacker = getTokenBlood(attacker);
+        const bSide = getTokenBlood(side);
+        const bGolem = getTokenBlood(golem);
+        const bFar = getTokenBlood(farAway);
+        const bFly = getTokenBlood(flying);
+        const bLvl2 = getTokenBlood(otherLvl);
+        const bHidden = getTokenBlood(hiddenTok);
+        check(
+          bBehind > 0.15 &&
+          bBehind <= 0.26 &&
+          bAttacker > 0.10 &&
+          bAttacker <= 0.22 &&
+          bSide > 0 &&
+          bBehind > bSide &&
+          bGolem > 0 &&
+          bGolem <= 0.20 &&
+          getTokenBloodColor(golem) === '#a81016d9' &&
+          bFar === 0 &&
+          bFly === 0 &&
+          bLvl2 === 0 &&
+          bHidden === 0,
+          `collateral-kill: за спиной(${bBehind.toFixed(2)}) > сбоку(${bSide.toFixed(2)}), атакующий(${bAttacker.toFixed(2)}), голем(${bGolem.toFixed(2)}), умеренно и без перелива; дальний/полёт/этаж/скрытый чисты`
+        );
+
+        // 2) Foreign blood color (green fey) + color mixing with subsequent red kill + wash reset
+        const feyVictim = makeTok('col-fey', 500, 500, { bloodColor: '#88db38d6' });
+        const warrior = makeTok('col-warrior', 600, 500, { linked: true });
+        canvas.tokens.placeables = [feyVictim, warrior];
+        hooksCol._spawnHit(feyVictim, 0.6, true, null, ['slashing']);
+        const afterFeyLevel = getTokenBlood(warrior);
+        const afterFeyColor = getTokenBloodColor(warrior);
+        const feyRgb = parseColor(afterFeyColor);
+
+        const humanVictim = makeTok('col-human', 500, 500, { bloodColor: '#a81016d9' });
+        canvas.tokens.placeables = [humanVictim, warrior];
+        hooksCol._spawnHit(humanVictim, 0.6, true, null, ['slashing']);
+        const afterMixLevel = getTokenBlood(warrior);
+        const afterMixColor = getTokenBloodColor(warrior);
+        const mixRgb = parseColor(afterMixColor);
+
+        await clearTokenBlood(warrior);
+        const afterWashLevel = getTokenBlood(warrior);
+        const afterWashColor = getTokenBloodColor(warrior);
+        const afterWashSeed = warrior.actor.getFlag('showstopper', TOKEN_BLOOD_SEED_FLAG);
+        const afterWashColorFlag = warrior.actor.getFlag('showstopper', TOKEN_BLOOD_COLOR_FLAG);
+        check(
+          afterFeyLevel > 0 &&
+          afterFeyColor === '#88db38d6' &&
+          feyRgb.g > feyRgb.r &&
+          afterMixLevel > afterFeyLevel &&
+          afterMixColor !== afterFeyColor &&
+          mixRgb.r > feyRgb.r &&
+          mixRgb.g < feyRgb.g &&
+          afterWashLevel === 0 &&
+          afterWashColor === null &&
+          afterWashSeed === undefined &&
+          afterWashColorFlag === undefined,
+          `collateral-color: зелёный(${afterFeyColor}) -> смешанный(${afterMixColor}), смывка чистит всё (level=${afterWashLevel}, color=${afterWashColor})`
+        );
+
+        // 3) Walls & doors block splash; open doors and non-blocking walls let spray pass
+        const wVictim = makeTok('col-w-v', 500, 500, { bloodColor: '#a81016d9' });
+        const behindWall = makeTok('col-w-wall', 600, 500);
+        const behindClosedDoor = makeTok('col-w-cdoor', 400, 500);
+        const behindOpenDoor = makeTok('col-w-odoor', 500, 600);
+        const behindCurtain = makeTok('col-w-curtain', 500, 400);
+        canvas.tokens.placeables = [wVictim, behindWall, behindClosedDoor, behindOpenDoor, behindCurtain];
+        canvas.walls.placeables = [
+          { document: { c: [550, 450, 550, 550], move: 20, door: 0, ds: 0 } },
+          { document: { c: [450, 450, 450, 550], move: 20, door: 1, ds: 0 } },
+          { document: { c: [450, 550, 550, 550], move: 20, door: 1, ds: 1 } },
+          { document: { c: [450, 450, 550, 450], move: 0, door: 0, ds: 0 } }
+        ];
+        hooksCol._spawnHit(wVictim, 0.8, true, null, ['slashing']);
+        check(
+          getTokenBlood(behindWall) === 0 &&
+          getTokenBlood(behindClosedDoor) === 0 &&
+          getTokenBlood(behindOpenDoor) > 0 &&
+          getTokenBlood(behindCurtain) > 0,
+          `collateral-walls: стена(${getTokenBlood(behindWall)}) и закрытая дверь(${getTokenBlood(behindClosedDoor)}) блокируют, открытая дверь(${getTokenBlood(behindOpenDoor).toFixed(2)}) и нематериальная стена(${getTokenBlood(behindCurtain).toFixed(2)}) пропускают`
+        );
+        canvas.walls.placeables = [];
+
+        // 4) Bloodless damage (fire) does NOT splash nearby tokens
+        const fireVictim = makeTok('col-fire-v', 500, 500);
+        const fireBystander = makeTok('col-fire-b', 580, 500);
+        canvas.tokens.placeables = [fireVictim, fireBystander];
+        hooksCol._spawnHit(fireVictim, 1.0, true, null, ['fire']);
+        check(
+          getTokenBlood(fireBystander) === 0,
+          `collateral-bloodless: убийство огнём не пачкает стоящего рядом (${getTokenBlood(fireBystander)})`
+        );
+
+        // 5) High-water dedupe + restraint cap across repeated nearby kills
+        const ddVictim = makeTok('col-dd-v', 500, 500);
+        const ddBystander = makeTok('col-dd-b', 600, 500);
+        canvas.tokens.placeables = [ddVictim, ddBystander];
+        hooksCol.splashNearbyTokens(ddVictim, { impact: 0.15, dead: false, sprayAngle: 0 }); // light scratch: ignored
+        const afterScratch = getTokenBlood(ddBystander);
+        hooksCol.splashNearbyTokens(ddVictim, { impact: 0.4, dead: false, sprayAngle: 0, maxGain: 0.10 });
+        const afterAnim = getTokenBlood(ddBystander);
+        hooksCol.splashNearbyTokens(ddVictim, { impact: 0.8, dead: true, sprayAngle: 0 });
+        const afterKill = getTokenBlood(ddBystander);
+        hooksCol.splashNearbyTokens(ddVictim, { impact: 0.8, dead: true, sprayAngle: 0 });
+        const afterDup = getTokenBlood(ddBystander);
+        // Six sequential kills around the same bystander must never drench them past collateralCap (~0.42 at violence=3)
+        for (let k = 0; k < 6; k++) {
+          const kv = makeTok(`col-cap-v-${k}`, 500, 500);
+          canvas.tokens.placeables = [kv, ddBystander];
+          hooksCol.splashNearbyTokens(kv, { impact: 1.0, dead: true, sprayAngle: 0, dedupe: false });
+        }
+        const afterMassacre = getTokenBlood(ddBystander);
+        check(
+          afterScratch === 0 &&
+          afterAnim > 0 &&
+          afterAnim <= 0.11 &&
+          afterKill > afterAnim &&
+          afterKill <= 0.26 &&
+          afterDup === afterKill &&
+          afterMassacre <= 0.43 &&
+          afterMassacre > afterKill,
+          `collateral-dedupe-and-cap: царапина(${afterScratch}), анимация(${afterAnim.toFixed(2)}) -> убийство(${afterKill.toFixed(2)}), повтор(${afterDup.toFixed(2)}), 6 убийств упёрлись в потолок(${afterMassacre.toFixed(2)})`
+        );
+
+        // 6) Setting bloodNearbySplash=false disables collateral splatter
+        settingsStore.set('bloodNearbySplash', false);
+        const offVictim = makeTok('col-off-v', 500, 500);
+        const offBystander = makeTok('col-off-b', 580, 500);
+        canvas.tokens.placeables = [offVictim, offBystander];
+        hooksCol._spawnHit(offVictim, 0.9, true, null, ['slashing']);
+        check(
+          getTokenBlood(offBystander) === 0,
+          `collateral-toggle: bloodNearbySplash=false отключает брызги на соседей (${getTokenBlood(offBystander)})`
+        );
+
+        // 7) Victim with bloodDisabled=true does NOT splash bystanders via splat OR direct splashNearbyTokens
+        settingsStore.set('bloodNearbySplash', true);
+        const skelVictim = makeTok('col-skel-v', 500, 500, { bloodDisabled: true });
+        const skelBystander = makeTok('col-skel-b', 580, 500);
+        canvas.tokens.placeables = [skelVictim, skelBystander];
+        hooksCol.splat(skelVictim, { impact: 0.9, dead: true });
+        const directRes = hooksCol.splashNearbyTokens(skelVictim, { impact: 1.0, dead: true });
+        check(
+          getTokenBlood(skelBystander) === 0 && directRes.length === 0,
+          `collateral-disabled-victim: жертва с bloodDisabled не забрызгивает соседей ни через splat, ни напрямую (${getTokenBlood(skelBystander)}, res=${directRes.length})`
+        );
+
+        // 8) Construct/skeleton (bloodDisabled=true) wearing splashed foreign blood IS washed clean by rain
+        {
+          const { RainWashEngine } = await import(`${root}/scripts/blood/rain-wash.mjs`);
+          const { getTokenBlood: gtb } = await import(`${root}/scripts/blood/bloodied.mjs`);
+          const bloodVictim = makeTok('col-rw-v', 500, 500, { bloodColor: '#a81016d9' });
+          const stainedGolem = makeTok('col-rw-golem', 580, 500, { bloodDisabled: true });
+          canvas.tokens.placeables = [bloodVictim, stainedGolem];
+          hooksCol._spawnHit(bloodVictim, 0.9, true, null, ['slashing']);
+          const beforeRain = gtb(stainedGolem);
+          const rw = new RainWashEngine(() => storeCol);
+          await rw.step({ dtWorldSec: 3600, weather: { rain: true, storm: false, regionalRain: false } });
+          const afterRain = gtb(stainedGolem);
+          rw.dispose();
+          check(
+            beforeRain > 0 && afterRain === 0 && getTokenBloodColor(stainedGolem) === null,
+            `collateral-rain-wash-golem: чужая кровь на големе с bloodDisabled смывается дождём (${beforeRain.toFixed(2)} -> ${afterRain}, color=${getTokenBloodColor(stainedGolem)})`
+          );
+        }
+
+        // 9) One-way wall blocks spray from blocked side and passes from open side; Level object matches string doc.level
+        {
+          const owSrc = makeTok('col-ow-src', 500, 500, { level: 'lvl1', bloodColor: '#a81016d9' });
+          const owEast = makeTok('col-ow-east', 600, 500, { level: 'lvl1' });
+          const owWest = makeTok('col-ow-west', 400, 500, { level: 'lvl1' });
+          const owOtherLvl = makeTok('col-ow-lvl2', 500, 600, { level: 'lvl2' });
+          canvas.tokens.placeables = [owSrc, owEast, owWest, owOtherLvl];
+          // Wall going down (550,450)->(550,550): origin (500,500) has orient=(450-500)*(550-500)-(550-500)*(550-500)=-5000 < 0 (RIGHT side)
+          // dir=2 (RIGHT) blocks origin on RIGHT side (blocks spray to east); dir=1 (LEFT) allows origin on RIGHT side!
+          canvas.walls.placeables = [
+            { document: { c: [550, 450, 550, 550], move: 20, door: 0, ds: 0, dir: 2, level: 'lvl1' } },
+            // Wall going down (450,450)->(450,550): origin (500,500) has orient=(450-500)*(450-500)-(450-500)*(550-500)=+5000 > 0 (LEFT side)
+            // dir=2 (RIGHT) lets origin on LEFT side spray west!
+            { document: { c: [450, 450, 450, 550], move: 20, door: 0, ds: 0, dir: 2, level: 'lvl1' } }
+          ];
+          hooksCol.splashNearbyTokens(owSrc, { impact: 0.9, dead: true, level: { id: 'lvl1' }, dedupe: false });
+          check(
+            getTokenBlood(owEast) === 0 && getTokenBlood(owWest) > 0 && getTokenBlood(owOtherLvl) === 0,
+            `collateral-one-way-and-level-obj: односторонняя стена блокирует с закрытой стороны(${getTokenBlood(owEast)}) и пропускает с открытой(${getTokenBlood(owWest).toFixed(2)}), объект Level изолирует lvl2(${getTokenBlood(owOtherLvl)})`
+          );
+          canvas.walls.placeables = [];
+
+          // Native Foundry v14 polygonBackends.move.testCollision path
+          const prevBackends = CONFIG.Canvas?.polygonBackends;
+          const nativeSrc = makeTok('col-nat-src', 500, 500, { level: 'lvl1' });
+          const nativeBlocked = makeTok('col-nat-blk', 600, 500, { level: 'lvl1' });
+          const nativeOpen = makeTok('col-nat-open', 400, 500, { level: 'lvl1' });
+          canvas.tokens.placeables = [nativeSrc, nativeBlocked, nativeOpen];
+          let nativeCalls = 0;
+          CONFIG.Canvas = CONFIG.Canvas ?? {};
+          CONFIG.Canvas.polygonBackends = {
+            ...(prevBackends ?? {}),
+            move: {
+              testCollision(a, b, opts) {
+                nativeCalls++;
+                return opts?.type === 'move' && opts?.mode === 'any' && b.x > a.x;
+              }
+            }
+          };
+          try {
+            hooksCol.splashNearbyTokens(nativeSrc, { impact: 0.9, dead: true, dedupe: false });
+            check(
+              nativeCalls >= 2 && getTokenBlood(nativeBlocked) === 0 && getTokenBlood(nativeOpen) > 0,
+              `collateral-native-collision: polygonBackends.move.testCollision вызван(${nativeCalls}), заблокированный чист(${getTokenBlood(nativeBlocked)}), открытый забрызган(${getTokenBlood(nativeOpen).toFixed(2)})`
+            );
+          } finally {
+            CONFIG.Canvas.polygonBackends = prevBackends;
+          }
+        }
+
+        // 10) Concurrent async writes serialize cleanly + setTokenBlood(tok, lvl, { color: null }) resets coat color
+        {
+          const { setTokenBlood, addTokenBlood } = await import(`${root}/scripts/blood/bloodied.mjs`);
+          const raceTok = makeTok('col-race', 500, 500);
+          let callIdx = 0;
+          raceTok.document.update = async (patch) => {
+            const delay = callIdx++ === 0 ? 35 : 5;
+            await new Promise((r) => setTimeout(r, delay));
+            raceTok.document.flags.showstopper = raceTok.document.flags.showstopper ?? {};
+            for (const [k, v] of Object.entries(patch)) {
+              const mDel = k.match(/^flags\.showstopper\.-=(.+)$/);
+              if (mDel) { delete raceTok.document.flags.showstopper[mDel[1]]; continue; }
+              const mSet = k.match(/^flags\.showstopper\.(.+)$/);
+              if (mSet) raceTok.document.flags.showstopper[mSet[1]] = v;
+            }
+          };
+          const p1 = addTokenBlood(raceTok, 0.35, { color: '#88db38d6' });
+          const p2 = addTokenBlood(raceTok, 0.35, { color: '#a81016d9' });
+          await Promise.all([p1, p2]);
+          const mixedLvl = getTokenBlood(raceTok);
+          const mixedCol = getTokenBloodColor(raceTok);
+
+          // Explicit color: null clears tokenBloodColor while keeping coat level
+          await setTokenBlood(raceTok, 0.5, { color: null });
+          const afterResetLvl = getTokenBlood(raceTok);
+          const afterResetCol = getTokenBloodColor(raceTok);
+
+          // Clear immediately after an in-flight add must not leave stale blood behind
+          callIdx = 0;
+          const pAdd = addTokenBlood(raceTok, 0.4, { color: '#88db38d6' });
+          const pClr = clearTokenBlood(raceTok);
+          await Promise.all([pAdd, pClr]);
+          const afterRaceClearLvl = getTokenBlood(raceTok);
+          const afterRaceClearCol = getTokenBloodColor(raceTok);
+
+          check(
+            mixedLvl >= 0.69 &&
+            mixedCol !== '#88db38d6' &&
+            mixedCol !== '#a81016d9' &&
+            mixedCol !== null &&
+            afterResetLvl === 0.5 &&
+            afterResetCol === null &&
+            afterRaceClearLvl === 0 &&
+            afterRaceClearCol === null,
+            `collateral-concurrent-and-reset: параллельные записи слились(${mixedLvl.toFixed(2)}, ${mixedCol}), color:null сбросил цвет(${afterResetLvl}, ${afterResetCol}), clear после in-flight add очистил(${afterRaceClearLvl}, ${afterRaceClearCol})`
+          );
+        }
+      } finally {
+        hooksCol.dispose();
+        canvas.tokens.placeables = prevTokens;
+        canvas.walls = prevWallsObj;
+        scene.regions = prevRegions;
+        if (prevNearby === undefined) settingsStore.delete('bloodNearbySplash');
+        else settingsStore.set('bloodNearbySplash', prevNearby);
+        if (prevBloodied === undefined) settingsStore.delete('bloodBloodied');
+        else settingsStore.set('bloodBloodied', prevBloodied);
+        if (prevBackSplash === undefined) settingsStore.delete('bloodBackSplash');
+        else settingsStore.set('bloodBackSplash', prevBackSplash);
+        if (prevWallsBlock === undefined) settingsStore.delete('bloodWallsBlock');
+        else settingsStore.set('bloodWallsBlock', prevWallsBlock);
+        if (prevNoBlood === undefined) settingsStore.delete('bloodNoBloodTypes');
+        else settingsStore.set('bloodNoBloodTypes', prevNoBlood);
+        if (prevViolence === undefined) settingsStore.delete('bloodViolence');
+        else settingsStore.set('bloodViolence', prevViolence);
+      }
+    }
 }
 
 setTimeout(() => {

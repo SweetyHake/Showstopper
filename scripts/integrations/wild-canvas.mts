@@ -62,10 +62,35 @@ const _soundCooldown = new Map<string, number>();
 
 /* ---------------------------- module & settings ---------------------------- */
 
+let _wcActiveCache: { val: boolean; at: number } | null = null;
+let _wcHooksBound = false;
+
+function _bindWildCanvasHooks() {
+  if (_wcHooksBound) return;
+  const H = (globalThis as any).Hooks;
+  if (typeof H?.on !== 'function') return;
+  _wcHooksBound = true;
+  const prefix = `${WILD_CANVAS_ID}.`;
+  H.on('updateSetting', (setting: any) => {
+    if (!setting?.key || String(setting.key).startsWith(prefix)) _wcActiveCache = null;
+  });
+  H.on('closeSettingsConfig', () => { _wcActiveCache = null; });
+}
+
 /** Whether the Wild Canvas (`burn-living-map`) module is installed, active, and enabled. */
 export function isWildCanvasActive(): boolean {
   try {
     const g = (globalThis as any).game;
+    const canCache = typeof (globalThis as any).window !== 'undefined' && g?.ready === true;
+    if (canCache) {
+      _bindWildCanvasHooks();
+      const now = performance.now();
+      if (_wcActiveCache && now - _wcActiveCache.at < 1000) return _wcActiveCache.val;
+      const mod = g?.modules?.get?.(WILD_CANVAS_ID);
+      const val = Boolean(mod?.active) && g?.settings?.get?.(WILD_CANVAS_ID, 'enabled') !== false;
+      _wcActiveCache = { val, at: now };
+      return val;
+    }
     const mod = g?.modules?.get?.(WILD_CANVAS_ID);
     if (!mod?.active) return false;
     return g?.settings?.get?.(WILD_CANVAS_ID, 'enabled') !== false;
@@ -142,9 +167,10 @@ export function getWildCanvasSurfaceAt(
   scene: any,
   x: number,
   y: number,
-  levelId: string | null = null
+  levelId: string | null = null,
+  assumeActive = false
 ): string | null {
-  if (!scene || !isWildCanvasActive()) return null;
+  if (!scene || (!assumeActive && !isWildCanvasActive())) return null;
   const px = Number(x);
   const py = Number(y);
   if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
@@ -169,8 +195,8 @@ export function getWildCanvasSurfaceAt(
 }
 
 /** Whether `(x, y)` lies on a Wild Canvas water surface (water, waterfall, fountain, or water grid cell). */
-export function isWildCanvasWaterAt(scene: any, x: number, y: number, levelId: string | null = null): boolean {
-  return getWildCanvasSurfaceAt(scene, x, y, levelId) === 'water';
+export function isWildCanvasWaterAt(scene: any, x: number, y: number, levelId: string | null = null, assumeActive = false): boolean {
+  return getWildCanvasSurfaceAt(scene, x, y, levelId, assumeActive) === 'water';
 }
 
 /** Whether `(x, y)` lies on a Wild Canvas surface that produces liquid splashes (`'water'` or `'swamp'`). */

@@ -1,0 +1,305 @@
+/* Showstopper <-> Boundless UX Integration (POI pins & character edge indicators) */
+
+.ss-bl-poi-dialog .form-fields input[type="color"] {
+  flex: 0 0 42px;
+  height: 28px;
+  padding: 2px;
+  cursor: pointer;
+}
+
+.ss-bl-poi-dialog .ss-bl-use-cur-scale {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 0 0.55rem;
+}
+
+.ss-bl-poi-menu {
+  position: fixed;
+  z-index: 10050;
+  min-width: 190px;
+  padding: 5px;
+  border-radius: 8px;
+  background: rgba(17, 14, 11, 0.94);
+  border: 1px solid rgba(245, 201, 107, 0.42);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(8px);
+  color: #f4ead6;
+  font-family: Signika, sans-serif;
+  font-size: 13px;
+}
+
+.ss-bl-poi-menu-header {
+  padding: 4px 8px 6px;
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #f5c96b;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  margin-bottom: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.ss-bl-poi-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ss-bl-poi-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 5px 8px;
+  margin: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #f0e6d2;
+  font-size: 13px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.ss-bl-poi-menu-item:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.ss-bl-poi-menu-item i {
+  width: 15px;
+  text-align: center;
+  opacity: 0.85;
+}
+
+.ss-bl-poi-menu-item:hover {
+  background: rgba(245, 201, 107, 0.18);
+  color: #fff8ea;
+  box-shadow: none;
+}
+
+.ss-bl-poi-menu-item.is-danger {
+  color: #ff9c90;
+}
+
+.ss-bl-poi-menu-item.is-danger:hover {
+  background: rgba(255, 92, 74, 0.22);
+  color: #ffd0ca;
+}
+
+.ss-bl-tool-hint {
+  position: fixed;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(16, 13, 10, 0.88);
+  border: 1px solid rgba(245, 201, 107, 0.48);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  color: #f7ebd2;
+  font-family: Signika, sans-serif;
+  font-size: 13px;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
+.ss-bl-tool-hint i {
+  color: #f5c96b;
+}
+
+.ss-bl-char-edge-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ss-bl-char-edge {
+  --ss-bl-char-color: #f5c96b;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: none;
+  will-change: transform;
+  outline: none;
+  box-shadow: none;
+}
+
+.ss-bl-char-edge.is-self {
+  width: 48px;
+  height: 48px;
+}
+
+.ss-bl-char-edge:hover,
+.ss-bl-char-edge:focus {
+  box-shadow: none;
+  outline: none;
+}
+
+.ss-bl-char-edge-ring {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 2.5px solid var(--ss-bl-char-color);
+  background: #14110d;
+  overflow: hidden;
+  box-shadow:
+    0 3px 12px rgba(0, 0, 0, 0.72),
+    0 0 0 1.5px rgba(0, 0, 0, 0.75),
+    0 0 12px color-mix(in srgb, var(--ss-bl-char-color) 45%, transparent);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+.ss-bl-char-edge:hover .ss-bl-char-edge-ring {
+  transform: scale(1.1);
+  box-shadow:
+    0 4px 16px rgba(0, 0, 0, 0.8),
+    0 0 0 1.5px rgba(0, 0, 0, 0.85),
+    0 0 18px color-mix(in srgb, var(--ss-bl-char-color) 75%, transparent);
+}
+
+.ss-bl-char-edge-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 20%;
+  border: none;
+  border-radius: 50%;
+  user-select: none;
+}
+
+.ss-bl-char-edge-arrow {
+  position: absolute;
+  inset: -6px;
+  pointer-events: none;
+}
+
+.ss-bl-char-edge-arrow::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: -6px;
+  transform: translateY(-50%);
+  width: 0;
+  height: 0;
+  border-top: 6px solid transparent;
+  border-bottom: 6px solid transparent;
+  border-left: 9px solid var(--ss-bl-char-color);
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.9));
+}
+
+.ss-bl-char-edge-level-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #14110d;
+  border: 1.5px solid var(--ss-bl-char-color);
+  color: var(--ss-bl-char-color);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.7);
+}
+
+.ss-bl-char-edge-tip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%) translateY(4px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(15, 12, 9, 0.92);
+  border: 1px solid color-mix(in srgb, var(--ss-bl-char-color) 65%, transparent);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.65);
+  color: #faf0dc;
+  font-family: Signika, sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 130ms ease, transform 130ms ease;
+}
+
+.ss-bl-char-edge:hover .ss-bl-char-edge-tip {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.ss-bl-char-edge.tip-bottom .ss-bl-char-edge-tip {
+  bottom: auto;
+  top: calc(100% + 10px);
+  transform: translateX(-50%) translateY(-4px);
+}
+
+.ss-bl-char-edge.tip-bottom:hover .ss-bl-char-edge-tip {
+  transform: translateX(-50%) translateY(0);
+}
+
+.ss-bl-char-edge.tip-left .ss-bl-char-edge-tip {
+  left: auto;
+  right: calc(100% + 12px);
+  bottom: auto;
+  top: 50%;
+  align-items: flex-end;
+  transform: translateY(-50%) translateX(4px);
+}
+
+.ss-bl-char-edge.tip-left:hover .ss-bl-char-edge-tip {
+  transform: translateY(-50%) translateX(0);
+}
+
+.ss-bl-char-edge.tip-right .ss-bl-char-edge-tip {
+  left: calc(100% + 12px);
+  bottom: auto;
+  top: 50%;
+  align-items: flex-start;
+  transform: translateY(-50%) translateX(-4px);
+}
+
+.ss-bl-char-edge.tip-right:hover .ss-bl-char-edge-tip {
+  transform: translateY(-50%) translateX(0);
+}
+
+.ss-bl-char-edge-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.ss-bl-char-edge-sub {
+  font-size: 11px;
+  opacity: 0.78;
+  line-height: 1.15;
+}

@@ -14,6 +14,8 @@ import { TAU, clamp, settingGet, shadeHex8, wallProfile, WALL_RADIUS_K, SNOW_WEA
 import { mixHex } from './colors.mjs';
 import { playBurst, spawnStepPuff } from './particles.mjs';
 import { mintSeed } from './rng.mjs';
+import { isBoundlessActive, queryBoundlessWallsNear, getBoundlessSnowBubble, queryBoundlessWarmLights, isWarmHeatLight, resolveBoundlessDoorWallDoc, getViewportWorldRect } from '../integrations/boundless.mjs';
+import { getWildCanvasSurfaceAt } from '../integrations/wild-canvas.mjs';
 export const SNOW_COLOR = '#e8ecf2e0';
 export const SNOW_SHADOW_COLOR = '#9aa4b4d0';
 export const SNOW_LEVEL = Object.freeze({
@@ -22,9 +24,17 @@ export const SNOW_LEVEL = Object.freeze({
     MEDIUM: 2,
     DRIFT: 3,
     DRIFT_HIGH: 4,
-    DRIFT_DEEP: 5
+    DRIFT_DEEP: 5,
+    DRIFT_TOWERING: 6,
+    MAX: 7
 });
-export const MAX_SNOW_LEVEL = 5;
+export const MAX_SNOW_LEVEL = 7;
+export const SNOW_LEVEL_FEET = Object.freeze([0, 0.2, 0.5, 1, 2, 3, 4, 5]);
+/** Convert snow level (1..7) to approximate height in feet (L1 frost, L2 0.5 ft, L3..L7 = 1..5 ft). */
+export function snowLevelToFeet(lv) {
+    const n = Math.max(0, Math.min(MAX_SNOW_LEVEL, Math.round(Number(lv) || 0)));
+    return SNOW_LEVEL_FEET[n] ?? 0;
+}
 let _snowAdapter = null;
 const _snowListeners = [];
 export function setSnowAdapter(adapter) {
@@ -45,6 +55,11 @@ export function getSnowAdapter() {
 }
 export function hasSnowAdapter() {
     return _snowAdapter !== null;
+}
+export function snowAlbedoUrl() {
+    return typeof _snowAdapter?.albedoUrl === 'string' && _snowAdapter.albedoUrl
+        ? _snowAdapter.albedoUrl
+        : null;
 }
 export function onSnowAdapter(fn) {
     _snowListeners.push(fn);
@@ -87,6 +102,9 @@ export function trampleSnowStains(...args) {
     if (_snowAdapter?.trampleSnowStains)
         _snowAdapter.trampleSnowStains(...args);
 }
+export function stainSnowColorAt(...args) {
+    return _snowAdapter?.stainSnowColorAt ? _snowAdapter.stainSnowColorAt(...args) : 0;
+}
 /** Publish the internal blood subsystem SDK via `registerAPI` for the `showstopper-plus` extension module. */
 registerAPI('bloodSdk', {
     MODULE_ID,
@@ -95,6 +113,8 @@ registerAPI('bloodSdk', {
     SNOW_SHADOW_COLOR,
     SNOW_LEVEL,
     MAX_SNOW_LEVEL,
+    SNOW_LEVEL_FEET,
+    snowLevelToFeet,
     surfaceAt,
     elevationMatches,
     currentLevelId,
@@ -115,6 +135,14 @@ registerAPI('bloodSdk', {
     playBurst,
     spawnStepPuff,
     mintSeed,
+    isBoundlessActive,
+    queryBoundlessWallsNear,
+    getBoundlessSnowBubble,
+    queryBoundlessWarmLights,
+    isWarmHeatLight,
+    resolveBoundlessDoorWallDoc,
+    getViewportWorldRect,
+    getWildCanvasSurfaceAt,
     setSnowAdapter,
     getSnowAdapter,
     hasSnowAdapter,

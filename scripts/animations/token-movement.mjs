@@ -32,6 +32,7 @@
  */
 import { registerAPI } from '../core/runtime.mjs';
 import { triggerWildCanvasSplash } from '../integrations/wild-canvas.mjs';
+import { is3DCanvasActive, setToken3DJumpLift } from '../integrations/levels-3d.mjs';
 const MODULE_ID = 'showstopper';
 const SETTING_NS = 'tokenMovement';
 export const TOKEN_MOVEMENT_DEFAULTS = {
@@ -745,11 +746,27 @@ export function resolveSupportingSurface(tokenOrDoc, positionOverride, origScene
         hasSceneMoveSurfaces = Boolean(scene?.getSurfaces?.({ type: 'move' })?.length > 0);
     }
     catch { /* ignore */ }
-    // 2) Tiles (`canvas.tiles.placeables`) — pixel-perfect against texture alpha (tokens cannot stand on transparent air)
-    const tiles = globalThis.canvas?.tiles?.placeables;
+    // 2) Tiles (`canvas.tiles.placeables`) — pixel-perfect against texture alpha (tokens cannot stand on transparent air).
+    // Use the TilesLayer quadtree (`O(log N)`) when available instead of linearly scanning hundreds of scene tiles per move.
+    const tileLayer = globalThis.canvas?.tiles;
+    const tiles = tileLayer?.placeables;
+    let tileCandidates = null;
     if (Array.isArray(tiles) && tiles.length > 0) {
-        for (let i = 0; i < tiles.length; i++) {
-            const tile = tiles[i];
+        try {
+            const qt = tileLayer?.quadtree;
+            const RectCtor = globalThis.PIXI?.Rectangle;
+            if (qt?.getObjects && RectCtor) {
+                tileCandidates = qt.getObjects(new RectCtor(cx - rCore - 2, cy - rCore - 2, (rCore + 2) * 2, (rCore + 2) * 2));
+            }
+        }
+        catch {
+            tileCandidates = null;
+        }
+        if (!tileCandidates)
+            tileCandidates = tiles;
+    }
+    if (tileCandidates) {
+        for (const tile of tileCandidates) {
             const tileDoc = tile?.document;
             if (!tile || tile.destroyed || !tileDoc || tileDoc.hidden)
                 continue;
@@ -3175,9 +3192,10 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
         const tBokeh = _smootherstep(Math.min(1, (rho - 0.70) / (1.05 - 0.70)));
         nearLensBlurPx = 2.2 * (tBokeh * tBokeh * 0.35 + tBokeh * 0.65) * bokehHeightGate;
     }
-    // Smoothly clear DoF on macro/orbital zooms (`scale < 0.22`, e.g. Boundless world maps) so continental views stay crisp
-    const macroDofFade = rawCamScale < 0.22
-        ? _smootherstep(Math.max(0, Math.min(1, (rawCamScale - 0.10) / 0.12)))
+    // Smoothly clear DoF on macro/orbital zooms (`effCamScale < 0.22`, i.e. < 22 px per grid cell) so continental views stay crisp across any PPI
+    const effCamScale = rawCamScale * (g / 100);
+    const macroDofFade = effCamScale < 0.22
+        ? _smootherstep(Math.max(0, Math.min(1, (effCamScale - 0.10) / 0.12)))
         : 1;
     const dofBlurPx = Math.max(bgDofBlurPx, fgPlaneBlurPx + nearLensBlurPx) * macroDofFade;
     // 5) Live radial 3D parallax relative to `cameraCenter` with linear onset at low flight altitudes
@@ -4583,6 +4601,8 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
     }
 }
 function canZoomZoomStage(cv) {
+    if (is3DCanvasActive())
+        return false;
     return Boolean(cv?.stage?.scale && cv?.stage?.pivot && typeof cv?.pan === 'function');
 }
 /** Resolve the supporting surface elevation for `token`, clamping safely when below every scene floor. */
@@ -5037,6 +5057,11 @@ export function applyJumpStateToToken(token) {
         globalThis.showstopper?.dynamicItems?.manager?._updateTokenDisplayPositions?.(token);
     }
     catch { /* ignore */ }
+    if (is3DCanvasActive() && token.id) {
+        // Mirror vertical parabolic jump/hop lift (upward = negative 2D offsetY relative to paceOffsetY) onto Token3D
+        const liftPx = Math.max(0, (Number(state.paceOffsetY) || 0) - (Number(state.offsetY) || 0));
+        setToken3DJumpLift(token.id, liftPx);
+    }
     _syncDragPreviewFromToken(token);
 }
 /**
@@ -5160,6 +5185,9 @@ export function clearJumpStateForToken(token, { destroyShadow = false } = {}) {
     token._ssPerspOffset = undefined;
     _applyTokenOcclusionAlpha(token, 1, 0, 0, 1);
     token._ssOcclusionAlpha = undefined;
+    if (is3DCanvasActive() && token.id) {
+        setToken3DJumpLift(token.id, 0);
+    }
     if (hadState && token.mesh && !token.mesh.destroyed) {
         const linearCenter = token.center ?? {
             x: (token.document?.x ?? 0) + ((token.w ?? 100) * 0.5),
@@ -6909,11 +6937,14 @@ export function installJumpAnimationPatch(TokenClass) {
             const origRefreshPosition = proto._refreshPosition;
             if (typeof origRefreshPosition === 'function') {
                 proto._refreshPosition = function (...args) {
+                    if (this.destroyed || !this.transform || !this.mesh || this.mesh.destroyed || !this.mesh.transform) {
+                        return;
+                    }
                     const outer = !this._ssInRefreshPos;
                     this._ssInRefreshPos = true;
                     try {
                         const res = origRefreshPosition.apply(this, args);
-                        if (outer) {
+                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
                             const previewSrc = this.isPreview ? (this._ssPreviewSourceToken ?? this._original) : null;
                             if (previewSrc && (previewSrc._ssJumpState || previewSrc._ssPerspState)) {
                                 _syncDragPreviewFromToken(previewSrc);
@@ -6926,9 +6957,7 @@ export function installJumpAnimationPatch(TokenClass) {
                             }
                             else if (this._ssMeshAnimOffset
                                 && (this._ssMeshAnimOffset.x || this._ssMeshAnimOffset.y)
-                                && !this._animation
-                                && this.mesh
-                                && !this.mesh.destroyed) {
+                                && !this._animation) {
                                 const c = this.center;
                                 if (c) {
                                     this.mesh.position.set(c.x + this._ssMeshAnimOffset.x, c.y + this._ssMeshAnimOffset.y);
@@ -6948,11 +6977,13 @@ export function installJumpAnimationPatch(TokenClass) {
             const origRefreshElevation = proto._refreshElevation;
             if (typeof origRefreshElevation === 'function') {
                 proto._refreshElevation = function (...args) {
+                    if (this.destroyed || !this.mesh || this.mesh.destroyed)
+                        return;
                     const outer = !this._ssInRefreshElev;
                     this._ssInRefreshElev = true;
                     try {
                         const res = origRefreshElevation.apply(this, args);
-                        if (outer) {
+                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
                             if (this._ssJumpState)
                                 applyJumpStateToToken(this);
                             else if (this._ssPerspState)
@@ -6971,11 +7002,13 @@ export function installJumpAnimationPatch(TokenClass) {
             const origRefreshSize = proto._refreshSize;
             if (typeof origRefreshSize === 'function') {
                 proto._refreshSize = function (...args) {
+                    if (this.destroyed || !this.transform)
+                        return;
                     const outer = !this._ssInRefreshSize;
                     this._ssInRefreshSize = true;
                     try {
                         const res = origRefreshSize.apply(this, args);
-                        if (outer) {
+                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
                             if (this._ssJumpState)
                                 applyJumpStateToToken(this);
                             else if (this._ssPerspState)
@@ -6994,11 +7027,13 @@ export function installJumpAnimationPatch(TokenClass) {
             const origRefreshTooltip = proto._refreshTooltip;
             if (typeof origRefreshTooltip === 'function') {
                 proto._refreshTooltip = function (...args) {
+                    if (this.destroyed || !this.transform)
+                        return;
                     const outer = !this._ssInRefreshTooltip;
                     this._ssInRefreshTooltip = true;
                     try {
                         const res = origRefreshTooltip.apply(this, args);
-                        if (outer) {
+                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
                             if (this._ssJumpState)
                                 applyJumpStateToToken(this);
                             else if (this._ssPerspState)
@@ -7017,6 +7052,8 @@ export function installJumpAnimationPatch(TokenClass) {
             const origRefreshMeshSizeAndScale = proto._refreshMeshSizeAndScale;
             if (typeof origRefreshMeshSizeAndScale === 'function') {
                 proto._refreshMeshSizeAndScale = function (...args) {
+                    if (this.destroyed || !this.mesh || this.mesh.destroyed || !this.mesh.transform)
+                        return;
                     const outer = !this._ssInRefreshMesh;
                     this._ssInRefreshMesh = true;
                     try {
@@ -7026,7 +7063,7 @@ export function installJumpAnimationPatch(TokenClass) {
                             this.mesh.scale.set(preBaseX, preBaseY);
                         }
                         const res = origRefreshMeshSizeAndScale.apply(this, args);
-                        if (outer && this.mesh) {
+                        if (outer && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
                             this._ssBaseScaleX = this.mesh.scale.x;
                             this._ssBaseScaleY = this.mesh.scale.y;
                             if (this._ssJumpState) {
@@ -7058,11 +7095,13 @@ export function installJumpAnimationPatch(TokenClass) {
             const origRefreshRotation = proto._refreshRotation;
             if (typeof origRefreshRotation === 'function') {
                 proto._refreshRotation = function (...args) {
+                    if (this.destroyed || !this.mesh || this.mesh.destroyed || !this.mesh.transform)
+                        return;
                     const outer = !this._ssInRefreshRot;
                     this._ssInRefreshRot = true;
                     try {
                         const res = origRefreshRotation.apply(this, args);
-                        if (outer && this.mesh) {
+                        if (outer && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
                             if (this._ssJumpState) {
                                 const baseAngle = this.document?.lockRotation ? 0 : (this.document?.rotation ?? 0);
                                 this.mesh.angle = baseAngle + (this._ssJumpState.tiltAngle || 0) + (Number(this._ssMeshAnimOffset?.angle) || 0);
@@ -7475,58 +7514,85 @@ export function installJumpAnimationPatch(TokenClass) {
     //    - eliminates sub-pixel float drift (`3789.6072072080665` when shifting odd-width tokens in `Token5e`),
     //      which caused `PlaceableObject._getShiftedPosition` (`position.x >= snapped.x - 1.5`) to burn 2 separate WASD steps
     //      inside the same grid cell (first re-centering within the cell, and only then stepping into the adjacent cell).
+    //    - Uses libWrapper when present so 3D Canvas (`levels-3d-preview`) and other modules share the wrapper chain cleanly.
     const layerProto = globalThis.foundry?.canvas?.layers?.TokenLayer?.prototype
         ?? Object.getPrototypeOf(globalThis.canvas?.tokens ?? {});
     if (layerProto && typeof layerProto.moveMany === 'function' && !_patchedPrototypes.has(layerProto)) {
         _patchedPrototypes.add(layerProto);
-        const origMoveMany = layerProto.moveMany;
-        layerProto.moveMany = function (...args) {
+        const hasLibWrapper = typeof globalThis.libWrapper?.register === 'function' &&
+            Boolean(globalThis.game?.modules?.get?.('lib-wrapper')?.active);
+        const wrapMoveMany = function (wrapped, ...args) {
             _lastWasdDispatchMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            return origMoveMany.apply(this, args);
+            return wrapped.apply(this, args);
         };
-        const origPrepKbMove = layerProto._prepareKeyboardMovementUpdates;
-        if (typeof origPrepKbMove === 'function') {
-            layerProto._prepareKeyboardMovementUpdates = function (objects, dx, dy, dz) {
-                const restores = [];
-                if (Array.isArray(objects) && !globalThis.canvas?.grid?.isGridless && (dx || dy)) {
-                    for (const obj of objects) {
-                        const doc = obj?.document;
-                        const src = doc?._source;
-                        if (!doc || !src || typeof doc.getSnappedPosition !== 'function')
-                            continue;
-                        const snapped = doc.getSnappedPosition({
-                            x: src.x,
-                            y: src.y,
-                            elevation: src.elevation,
-                            width: src.width,
-                            height: src.height,
-                            shape: src.shape
-                        });
-                        if (snapped && Number.isFinite(snapped.x) && Number.isFinite(snapped.y)) {
-                            const gridSz = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            // Temporarily snap `doc._source` only during synchronous `_getShiftedPosition` so WASD steps straight
-                            // into the neighbor cell, then immediately restore `doc._source` so `#preUpdateMovement` preserves
-                            // the true movement origin and region boundary crossings.
-                            if ((src.x !== snapped.x || src.y !== snapped.y) &&
-                                Math.abs(src.x - snapped.x) < gridSz * 0.45 &&
-                                Math.abs(src.y - snapped.y) < gridSz * 0.45) {
-                                restores.push({ src, x: src.x, y: src.y });
-                                src.x = snapped.x;
-                                src.y = snapped.y;
-                            }
+        const wrapPrepKbMove = function (wrapped, objects, dx, dy, dz, ...rest) {
+            const restores = [];
+            if (Array.isArray(objects) && !globalThis.canvas?.grid?.isGridless && (dx || dy)) {
+                for (const obj of objects) {
+                    const doc = obj?.document;
+                    const src = doc?._source;
+                    if (!doc || !src || typeof doc.getSnappedPosition !== 'function')
+                        continue;
+                    const snapped = doc.getSnappedPosition({
+                        x: src.x,
+                        y: src.y,
+                        elevation: src.elevation,
+                        width: src.width,
+                        height: src.height,
+                        shape: src.shape
+                    });
+                    if (snapped && Number.isFinite(snapped.x) && Number.isFinite(snapped.y)) {
+                        const gridSz = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                        // Temporarily snap `doc._source` only during synchronous `_getShiftedPosition` so WASD steps straight
+                        // into the neighbor cell, then immediately restore `doc._source` so `#preUpdateMovement` preserves
+                        // the true movement origin and region boundary crossings.
+                        if ((src.x !== snapped.x || src.y !== snapped.y) &&
+                            Math.abs(src.x - snapped.x) < gridSz * 0.45 &&
+                            Math.abs(src.y - snapped.y) < gridSz * 0.45) {
+                            restores.push({ src, x: src.x, y: src.y });
+                            src.x = snapped.x;
+                            src.y = snapped.y;
                         }
                     }
                 }
+            }
+            try {
+                return wrapped.call(this, objects, dx, dy, dz, ...rest);
+            }
+            finally {
+                for (let i = 0; i < restores.length; i++) {
+                    const r = restores[i];
+                    r.src.x = r.x;
+                    r.src.y = r.y;
+                }
+            }
+        };
+        let moveManyWrapped = false;
+        let prepKbWrapped = false;
+        if (hasLibWrapper && globalThis.foundry?.canvas?.layers?.TokenLayer?.prototype === layerProto) {
+            try {
+                globalThis.libWrapper.register(MODULE_ID, 'foundry.canvas.layers.TokenLayer.prototype.moveMany', wrapMoveMany, 'WRAPPER');
+                moveManyWrapped = true;
+            }
+            catch { /* fall back to direct patch */ }
+            if (typeof layerProto._prepareKeyboardMovementUpdates === 'function') {
                 try {
-                    return origPrepKbMove.call(this, objects, dx, dy, dz);
+                    globalThis.libWrapper.register(MODULE_ID, 'foundry.canvas.layers.TokenLayer.prototype._prepareKeyboardMovementUpdates', wrapPrepKbMove, 'WRAPPER');
+                    prepKbWrapped = true;
                 }
-                finally {
-                    for (let i = 0; i < restores.length; i++) {
-                        const r = restores[i];
-                        r.src.x = r.x;
-                        r.src.y = r.y;
-                    }
-                }
+                catch { /* fall back to direct patch */ }
+            }
+        }
+        if (!moveManyWrapped) {
+            const origMoveMany = layerProto.moveMany;
+            layerProto.moveMany = function (...args) {
+                return wrapMoveMany.call(this, origMoveMany, ...args);
+            };
+        }
+        if (!prepKbWrapped && typeof layerProto._prepareKeyboardMovementUpdates === 'function') {
+            const origPrepKbMove = layerProto._prepareKeyboardMovementUpdates;
+            layerProto._prepareKeyboardMovementUpdates = function (objects, dx, dy, dz, ...rest) {
+                return wrapPrepKbMove.call(this, origPrepKbMove, objects, dx, dy, dz, ...rest);
             };
         }
         patchedAny = true;

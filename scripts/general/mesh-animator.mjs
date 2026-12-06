@@ -1,6 +1,7 @@
 import { registerAPI } from "../core/runtime.mjs";
 import { registerRawHandler, emitRaw } from "../core/socket-manager.mjs";
 import { CanvasEffect, canvasEffects } from "../core/effect-manager.mjs";
+import { is3DCanvasActive, applyToken3DOffset, resetToken3DOffset, flashToken3D } from "../integrations/levels-3d.mjs";
 /* ─── Easing & Offset State ─── */
 const MESH_EASING = {
     linear: (t) => t,
@@ -130,6 +131,9 @@ function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity =
     if (effIntensity <= 0.01)
         return;
     const dur = Math.max(30, Number(duration) || 90);
+    if (is3DCanvasActive()) {
+        flashToken3D(tokenId, { color, duration: dur, intensity: effIntensity });
+    }
     const [r, g, b] = parseHexRgb(color);
     // Native Foundry v14 token ring: softly flash the rim in the impact color
     if (token.ring?.enabled && typeof token.ring.flashColor === "function") {
@@ -276,6 +280,8 @@ function animateMeshLocal(data) {
             offset.scaleY = 0;
             offset.angle = 0;
             lastWritten.delete(tokenId);
+            if (is3DCanvasActive())
+                resetToken3DOffset(tokenId);
             effect.complete();
             return;
         }
@@ -291,6 +297,8 @@ function animateMeshLocal(data) {
                 offset.scaleY = 0;
                 offset.angle = 0;
                 applyDeformToMesh(token, mesh, written, offset);
+                if (is3DCanvasActive())
+                    resetToken3DOffset(tokenId);
                 written.x = mesh.position.x;
                 written.y = mesh.position.y;
                 effect.complete();
@@ -314,6 +322,9 @@ function animateMeshLocal(data) {
         if (hasDeformProps || offset.scaleX !== 0 || offset.scaleY !== 0 || offset.angle !== 0) {
             applyDeformToMesh(token, mesh, written, offset);
         }
+        if (is3DCanvasActive()) {
+            applyToken3DOffset(tokenId, offset);
+        }
         if (hasPosProps || (!token._ssJumpState && !token._ssPerspState)) {
             written.x = mesh.position.x;
             written.y = mesh.position.y;
@@ -328,6 +339,8 @@ function animateMeshLocal(data) {
                 offset.angle = 0;
             if (hasDeformProps)
                 applyDeformToMesh(token, mesh, written, offset);
+            if (is3DCanvasActive())
+                applyToken3DOffset(tokenId, offset);
             effect.complete();
         }
     };
@@ -381,6 +394,8 @@ function resetMeshPosition(tokenId, duration = 0) {
         offset.scaleY = 0;
         offset.angle = 0;
         applyDeformToMesh(token, mesh, written, offset);
+        if (is3DCanvasActive())
+            resetToken3DOffset(tokenId);
         written.x = mesh.position.x;
         written.y = mesh.position.y;
         return Promise.resolve();
@@ -444,6 +459,8 @@ function resetMeshPosition(tokenId, duration = 0) {
         offset.scaleY = startSY * rem;
         offset.angle = startAng * rem;
         applyDeformToMesh(token, mesh, written, offset);
+        if (is3DCanvasActive())
+            applyToken3DOffset(tokenId, offset);
         written.x = mesh.position.x;
         written.y = mesh.position.y;
         if (tNorm >= 1) {
@@ -455,6 +472,8 @@ function resetMeshPosition(tokenId, duration = 0) {
             offset.scaleY = 0;
             offset.angle = 0;
             applyDeformToMesh(token, mesh, written, offset);
+            if (is3DCanvasActive())
+                resetToken3DOffset(tokenId);
             written.x = mesh.position.x;
             written.y = mesh.position.y;
             effect.complete();

@@ -6,6 +6,7 @@
  * zooming (logarithmic damping) simultaneously without interrupting one another.
  */
 import { registerAPI } from "../core/runtime.mjs";
+import { is3DCanvasActive } from "../integrations/levels-3d.mjs";
 const MODULE_ID = "showstopper";
 const SETTING_NS = "smoothCamera";
 const DEFAULTS = Object.freeze({
@@ -147,6 +148,8 @@ class SmoothCameraController {
         if (this._attached || !canvas)
             return;
         this._attached = true;
+        this._hadOwnPan = Object.prototype.hasOwnProperty.call(canvas, "pan");
+        this._hadOwnAnimatePan = Object.prototype.hasOwnProperty.call(canvas, "animatePan");
         const origPan = unwrapOriginal(canvas.pan);
         const origAnimatePan = unwrapOriginal(canvas.animatePan);
         const origWheel = unwrapOriginal(canvas._onMouseWheel);
@@ -207,10 +210,18 @@ class SmoothCameraController {
         this.cancelAll();
         this._detachWindowListeners();
         if (canvas) {
-            if (this._origPan)
-                canvas.pan = unwrapOriginal(canvas.pan);
-            if (this._origAnimatePan)
-                canvas.animatePan = unwrapOriginal(canvas.animatePan);
+            if (this._origPan) {
+                if (this._hadOwnPan)
+                    canvas.pan = unwrapOriginal(canvas.pan);
+                else
+                    delete canvas.pan;
+            }
+            if (this._origAnimatePan) {
+                if (this._hadOwnAnimatePan)
+                    canvas.animatePan = unwrapOriginal(canvas.animatePan);
+                else
+                    delete canvas.animatePan;
+            }
             if (this._origWheel)
                 canvas._onMouseWheel = this._origWheel;
             if (this._origDragStart)
@@ -292,6 +303,9 @@ class SmoothCameraController {
     }
     /* ─── Canvas Handler Wrappers ─── */
     _handlePan(ctx, opts) {
+        if (is3DCanvasActive()) {
+            return this._origPan.call(ctx, opts);
+        }
         const isInternal = this._applyingPan || Boolean(opts?.__sstInternal);
         let cleanOpts = opts;
         if (opts && typeof opts === "object" && "__sstInternal" in opts) {
@@ -324,7 +338,7 @@ class SmoothCameraController {
         return this._origPan.call(ctx, cleanOpts);
     }
     _handleDragStart(ctx, event) {
-        if (!canvas?.app || !canvas?.stage || !readSetting("enabled")) {
+        if (is3DCanvasActive() || !canvas?.app || !canvas?.stage || !readSetting("enabled")) {
             return this._origDragStart?.call(ctx, event);
         }
         this._dragging = true;
@@ -334,7 +348,7 @@ class SmoothCameraController {
         return this._origDragStart?.call(ctx, event);
     }
     _handleDragMove(ctx, event) {
-        if (!canvas?.app || !canvas?.stage || !readSetting("enabled")) {
+        if (is3DCanvasActive() || !canvas?.app || !canvas?.stage || !readSetting("enabled")) {
             return this._origDragMove?.call(ctx, event);
         }
         const gx = Number(event?.global?.x ?? event?.globalX);
@@ -379,7 +393,7 @@ class SmoothCameraController {
         this._ensureTicker();
     }
     _handleWheel(ctx, event) {
-        if (!canvas?.app || !canvas?.stage || !readSetting("enabled")) {
+        if (is3DCanvasActive() || !canvas?.app || !canvas?.stage || !readSetting("enabled")) {
             return this._origWheel?.call(ctx, event);
         }
         const notches = normalizeWheelNotches(event);
@@ -403,6 +417,16 @@ class SmoothCameraController {
         this._ensureTicker();
     }
     _handleAnimatePan(target, options = {}) {
+        if (is3DCanvasActive()) {
+            this.cancelAll();
+            // Invoke the prototype method rather than `_origAnimatePan` so `levels-3d-preview`'s
+            // libWrapper MIXED wrapper on `Canvas.prototype.animatePan` is never shadowed.
+            const protoPan = foundry?.canvas?.Canvas?.prototype?.animatePan;
+            if (typeof protoPan === "function" && protoPan !== canvas?.animatePan) {
+                return protoPan.call(canvas, target, options);
+            }
+            return this._origAnimatePan(target, options);
+        }
         if (!readSetting("enabled") || !canvas?.app || !canvas?.stage) {
             return this._origAnimatePan(target, options);
         }
@@ -640,5 +664,9 @@ Hooks.once("canvasReady", () => {
 });
 Hooks.on("canvasTearDown", () => {
     _controller.cancelAll();
+});
+Hooks.on("3DCanvasToggleMode", (active) => {
+    if (active)
+        _controller.cancelAll();
 });
 export { SmoothCameraConfig, SmoothCameraController, killPan, killZoom };

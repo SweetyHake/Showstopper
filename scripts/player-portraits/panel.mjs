@@ -4,6 +4,7 @@ import { dragPreview } from '../general/drag-preview.mjs';
 import { StatsWidget } from './stats-widget.mjs';
 import { PortraitContextMenu } from './context-menu.mjs';
 import { getHp, getHpMax, hpPaths } from '../blood/vitals.mjs';
+import { is3DCanvasActive, pan3DCameraToToken } from '../integrations/levels-3d.mjs';
 /** LiveKit connection quality -> localization keys for the portrait dot tooltip. */
 const QUALITY_LABEL_KEYS = {
     excellent: "showstopper.Portrait.Quality.Excellent",
@@ -979,6 +980,11 @@ export class DiscordVoicePortraits {
         const token = this._getTokenForActor(data.character.id);
         if (!token)
             return;
+        if (is3DCanvasActive()) {
+            pan3DCameraToToken(token);
+            token.control({ releaseOthers: true });
+            return;
+        }
         canvas.animatePan({
             x: token.center.x,
             y: token.center.y,

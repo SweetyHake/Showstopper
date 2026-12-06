@@ -28,10 +28,37 @@ const _live = [];
 const _pool = [];
 const _soundCooldown = new Map();
 /* ---------------------------- module & settings ---------------------------- */
+let _wcActiveCache = null;
+let _wcHooksBound = false;
+function _bindWildCanvasHooks() {
+    if (_wcHooksBound)
+        return;
+    const H = globalThis.Hooks;
+    if (typeof H?.on !== 'function')
+        return;
+    _wcHooksBound = true;
+    const prefix = `${WILD_CANVAS_ID}.`;
+    H.on('updateSetting', (setting) => {
+        if (!setting?.key || String(setting.key).startsWith(prefix))
+            _wcActiveCache = null;
+    });
+    H.on('closeSettingsConfig', () => { _wcActiveCache = null; });
+}
 /** Whether the Wild Canvas (`burn-living-map`) module is installed, active, and enabled. */
 export function isWildCanvasActive() {
     try {
         const g = globalThis.game;
+        const canCache = typeof globalThis.window !== 'undefined' && g?.ready === true;
+        if (canCache) {
+            _bindWildCanvasHooks();
+            const now = performance.now();
+            if (_wcActiveCache && now - _wcActiveCache.at < 1000)
+                return _wcActiveCache.val;
+            const mod = g?.modules?.get?.(WILD_CANVAS_ID);
+            const val = Boolean(mod?.active) && g?.settings?.get?.(WILD_CANVAS_ID, 'enabled') !== false;
+            _wcActiveCache = { val, at: now };
+            return val;
+        }
         const mod = g?.modules?.get?.(WILD_CANVAS_ID);
         if (!mod?.active)
             return false;
@@ -115,8 +142,8 @@ function _regionEffectAt(scene, x, y, levelId) {
  * behaviors, Wild Canvas regions, bridges, and Cartographer's surface grid) and
  * supplements it with `fountain` / `swamp` region checks.
  */
-export function getWildCanvasSurfaceAt(scene, x, y, levelId = null) {
-    if (!scene || !isWildCanvasActive())
+export function getWildCanvasSurfaceAt(scene, x, y, levelId = null, assumeActive = false) {
+    if (!scene || (!assumeActive && !isWildCanvasActive()))
         return null;
     const px = Number(x);
     const py = Number(y);
@@ -143,8 +170,8 @@ export function getWildCanvasSurfaceAt(scene, x, y, levelId = null) {
     return regEff ?? null;
 }
 /** Whether `(x, y)` lies on a Wild Canvas water surface (water, waterfall, fountain, or water grid cell). */
-export function isWildCanvasWaterAt(scene, x, y, levelId = null) {
-    return getWildCanvasSurfaceAt(scene, x, y, levelId) === 'water';
+export function isWildCanvasWaterAt(scene, x, y, levelId = null, assumeActive = false) {
+    return getWildCanvasSurfaceAt(scene, x, y, levelId, assumeActive) === 'water';
 }
 /** Whether `(x, y)` lies on a Wild Canvas surface that produces liquid splashes (`'water'` or `'swamp'`). */
 export function isWildCanvasSplashSurfaceAt(scene, x, y, levelId = null) {

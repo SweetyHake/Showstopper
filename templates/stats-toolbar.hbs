@@ -1,4 +1,43 @@
 <header class="ss-st-header">
+  <nav class="sheet-tabs tabs ss-st-tabs" role="tablist" aria-label="{{localize 'showstopper.Stats.Title'}}">
+    <button type="button"
+            role="tab"
+            id="ss-st-tab-overview"
+            class="ss-st-tab{{#if isTabOverview}} active{{/if}}"
+            data-action="switchTab"
+            data-tab="overview"
+            aria-selected="{{#if isTabOverview}}true{{else}}false{{/if}}"
+            aria-controls="ss-st-panel-overview"
+            tabindex="{{#if isTabOverview}}0{{else}}-1{{/if}}">
+      <i class="fa-solid fa-table-list" aria-hidden="true"></i>
+      <span>{{localize "showstopper.Stats.Overview"}}</span>
+    </button>
+    <button type="button"
+            role="tab"
+            id="ss-st-tab-characters"
+            class="ss-st-tab{{#if isTabCharacters}} active{{/if}}"
+            data-action="switchTab"
+            data-tab="characters"
+            aria-selected="{{#if isTabCharacters}}true{{else}}false{{/if}}"
+            aria-controls="ss-st-panel-characters"
+            tabindex="{{#if isTabCharacters}}0{{else}}-1{{/if}}">
+      <i class="fa-solid fa-id-card" aria-hidden="true"></i>
+      <span>{{localize "showstopper.Stats.Characters"}}</span>
+    </button>
+    <button type="button"
+            role="tab"
+            id="ss-st-tab-log"
+            class="ss-st-tab{{#if isTabLog}} active{{/if}}"
+            data-action="switchTab"
+            data-tab="log"
+            aria-selected="{{#if isTabLog}}true{{else}}false{{/if}}"
+            aria-controls="ss-st-panel-log"
+            tabindex="{{#if isTabLog}}0{{else}}-1{{/if}}">
+      <i class="fa-solid fa-dice-d20" aria-hidden="true"></i>
+      <span>{{localize "showstopper.Stats.RollLog"}}</span>
+    </button>
+  </nav>
+
   <div class="ss-st-controls">
     <div class="ss-st-seg" role="group" aria-label="{{localize 'showstopper.Stats.Session'}}">
       <button type="button"
@@ -57,6 +96,8 @@
       </button>
     </search>
 
+    <span class="ss-st-divider" aria-hidden="true"></span>
+
     <div class="ss-st-actions">
       {{#if isGM}}
         <label class="ss-st-toggle" data-tooltip="showstopper.Stats.StatsEnabled.Hint">
@@ -92,43 +133,4 @@
       {{/if}}
     </div>
   </div>
-
-  <nav class="sheet-tabs tabs ss-st-tabs" role="tablist" aria-label="{{localize 'showstopper.Stats.Title'}}">
-    <button type="button"
-            role="tab"
-            id="ss-st-tab-overview"
-            class="ss-st-tab{{#if isTabOverview}} active{{/if}}"
-            data-action="switchTab"
-            data-tab="overview"
-            aria-selected="{{#if isTabOverview}}true{{else}}false{{/if}}"
-            aria-controls="ss-st-panel-overview"
-            tabindex="{{#if isTabOverview}}0{{else}}-1{{/if}}">
-      <i class="fa-solid fa-table-list" aria-hidden="true"></i>
-      <span>{{localize "showstopper.Stats.Overview"}}</span>
-    </button>
-    <button type="button"
-            role="tab"
-            id="ss-st-tab-characters"
-            class="ss-st-tab{{#if isTabCharacters}} active{{/if}}"
-            data-action="switchTab"
-            data-tab="characters"
-            aria-selected="{{#if isTabCharacters}}true{{else}}false{{/if}}"
-            aria-controls="ss-st-panel-characters"
-            tabindex="{{#if isTabCharacters}}0{{else}}-1{{/if}}">
-      <i class="fa-solid fa-id-card" aria-hidden="true"></i>
-      <span>{{localize "showstopper.Stats.Characters"}}</span>
-    </button>
-    <button type="button"
-            role="tab"
-            id="ss-st-tab-log"
-            class="ss-st-tab{{#if isTabLog}} active{{/if}}"
-            data-action="switchTab"
-            data-tab="log"
-            aria-selected="{{#if isTabLog}}true{{else}}false{{/if}}"
-            aria-controls="ss-st-panel-log"
-            tabindex="{{#if isTabLog}}0{{else}}-1{{/if}}">
-      <i class="fa-solid fa-dice-d20" aria-hidden="true"></i>
-      <span>{{localize "showstopper.Stats.RollLog"}}</span>
-    </button>
-  </nav>
 </header>

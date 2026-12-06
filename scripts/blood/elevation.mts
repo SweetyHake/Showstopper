@@ -16,6 +16,12 @@
  * Our floor threshold is alpha 10/255 so invisible PNG halos do not catch blood.
  */
 
+import {
+  isBoundlessActive,
+  boundlessSurfaceAt,
+  isBoundlessPointUnderCover
+} from '../integrations/boundless.mjs';
+
 const EPSILON = 0.51;        // elevation comparison tolerance (tiles typically use integer elevations)
 const BLOOD_ALPHA_MIN = 10 / 255; // minimum alpha for a pixel to count as solid
 
@@ -217,10 +223,13 @@ export function surfaceAt(x, y, upTo = Number.POSITIVE_INFINITY, levelOrId: any 
   const floorE = levelBaseElevation(lvl);
   const floorId: string | null = lvl?.id ?? null;
 
-  // Tileless scene: always floor (quadtree would return empty) — exit with zero
-  // allocations; typical for snow combat on a tileless map
+  // Tileless scene: check Boundless virtual tiles/roofs if active, otherwise floor — zero allocations
   const layer = canvas.tiles;
   if (!layer?.placeables?.length) {
+    if (isBoundlessActive()) {
+      const bSurf = boundlessSurfaceAt(x, y, upTo, floorId);
+      if (bSurf && (bSurf.e >= floorE || upTo < floorE)) return bSurf;
+    }
     const dropLvl = _lowerVisibleLevelAt(lvl, x, y, upTo);
     if (dropLvl) return _floorSurface(levelBaseElevation(dropLvl), dropLvl.id);
     return _floorSurface(floorE, floorId);
@@ -276,9 +285,12 @@ export function surfaceAt(x, y, upTo = Number.POSITIVE_INFINITY, levelOrId: any 
     return dropLvl;
   };
 
+  const bSurf = isBoundlessActive() ? boundlessSurfaceAt(x, y, upTo, floorId) : null;
+
   if (firstTile) {
     if (!hits) {
       if ((firstE >= floorE || upTo < floorE || getDropLvl()) && _isOpaque(firstTile, x, y)) {
+        if (bSurf && bSurf.e > firstE) return bSurf;
         const tileLvl = _resolveTileLevelId(firstTile, firstE < floorE ? (getDropLvl() ?? lvl) : lvl);
         return tileLvl
           ? { e: firstE, tid: firstTile.document?.id ?? null, lvl: tileLvl }
@@ -290,6 +302,7 @@ export function surfaceAt(x, y, upTo = Number.POSITIVE_INFINITY, levelOrId: any 
       for (const { tile, e } of hits) {
         if (e < floorE && upTo >= floorE && !getDropLvl()) break; // solid floor of current level stops drops above lower tiles
         if (!_isOpaque(tile, x, y)) continue;
+        if (bSurf && bSurf.e > e) return bSurf;
         const tileLvl = _resolveTileLevelId(tile, e < floorE ? (getDropLvl() ?? lvl) : lvl);
         return tileLvl
           ? { e, tid: tile.document?.id ?? null, lvl: tileLvl }
@@ -297,6 +310,7 @@ export function surfaceAt(x, y, upTo = Number.POSITIVE_INFINITY, levelOrId: any 
       }
     }
   }
+  if (bSurf && (bSurf.e >= floorE || upTo < floorE)) return bSurf;
 
   const lower = getDropLvl();
   if (lower) return _floorSurface(levelBaseElevation(lower), lower.id);
@@ -405,6 +419,11 @@ export function isPointUnderCover(
       }
     }
   } catch { /* non-critical */ }
+
+  // 3) Boundless interactive building roofs & overhead virtual tiles
+  if (isBoundlessActive() && isBoundlessPointUnderCover(x, y, e0, lvl?.id ?? levelId ?? null)) {
+    return true;
+  }
 
   return false;
 }

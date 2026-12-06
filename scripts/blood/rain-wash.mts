@@ -58,10 +58,6 @@ function _rainWashEnabled(): boolean {
   return Boolean(settingGet('bloodEnabled', true) && settingGet('bloodRainWash', true));
 }
 
-function _tokenBloodDisabled(token: any): boolean {
-  try { return token?.document?.getFlag?.(MODULE_ID, 'bloodDisabled') === true; } catch { return false; }
-}
-
 /** Relative wash speed by stain kind: thin prints/droplets fade first, deep pools last. */
 function _stainKindSpeed(st: any): number {
   switch (st.t) {
@@ -432,7 +428,9 @@ export class RainWashEngine {
 
       for (const token of placeables) {
         const doc = token?.document;
-        if (!doc || doc.hidden || token.destroyed || _tokenBloodDisabled(token)) continue;
+        // Do NOT skip `bloodDisabled` tokens: constructs/skeletons can wear external blood
+        // splashed from nearby kills, and rain must still wash that blood off them.
+        if (!doc || doc.hidden || token.destroyed) continue;
 
         const cx = Number.isFinite(token.center?.x)
           ? token.center.x

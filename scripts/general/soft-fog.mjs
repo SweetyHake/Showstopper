@@ -41,30 +41,67 @@ void main(void) {
   vUv = aVertexPosition;
   gl_Position = vec4(aVertexPosition * 2.0 - 1.0, 0.0, 1.0);
 }`;
-// Combine unexplored/explored (uSampler) + active vision (uVisionTex) into 1/4-res mask.
+// Combine unexplored/explored (uSampler + uFogTex) + active vision (uVisionTex) into 1/4-res mask.
 // Uses 2x2 bilinear box filter (4x4 logical px footprint) to eliminate shimmer during panning.
-// Strict threshold on visionTexture (0.45..0.55) clips Foundry's symmetric 4px vision blur
+// Strict threshold on visionTexture (0.45..0.55) clips Foundry's symmetric blur
 // so light/vision NEVER leaks through walls into unexplored areas.
 const COMBINE_FRAG = `
 precision highp float;
 varying vec2 vUv;
 uniform sampler2D uSampler;
 uniform sampler2D uVisionTex;
+uniform sampler2D uFogTex;
 uniform float uPersistentVision;
+uniform float uHasFogTex;
+uniform vec2 uExtSize;
+uniform vec2 uPadPx;
+uniform vec2 uScreenSize;
 uniform vec2 uInputUvScale;
 uniform vec2 uInputUvOffset;
 uniform vec2 uInputUvMin;
 uniform vec2 uInputUvMax;
+uniform vec2 uScreenToFogScale;
+uniform vec2 uScreenToFogOffset;
+uniform vec2 uFogFrameScale;
+uniform vec2 uFogFrameOffset;
 uniform vec2 uMaskTexel;
 
-float sampleOpen(vec2 muv) {
-  vec2 cmuv = clamp(muv, vec2(0.0), vec2(1.0));
-  vec2 iuv = clamp(cmuv * uInputUvScale + uInputUvOffset, uInputUvMin, uInputUvMax);
-  float r = texture2D(uSampler, iuv).r;
+float sampleOpen(vec2 extUv) {
+  vec2 screenPx = extUv * uExtSize - uPadPx;
+  vec2 muv = screenPx / uScreenSize;
+  bool inScreen = (muv.x >= 0.0 && muv.x <= 1.0 && muv.y >= 0.0 && muv.y <= 1.0);
+
+  // World-space explored fog mask (valid even far outside the current viewport!)
+  vec2 fogNorm = screenPx * uScreenToFogScale + uScreenToFogOffset;
+  bool inScene = (fogNorm.x >= 0.0 && fogNorm.x <= 1.0 && fogNorm.y >= 0.0 && fogNorm.y <= 1.0);
+
+  float r = 0.0;
+  if (inScene) {
+    if (uHasFogTex > 1.5) {
+      // Boundless ChunkedFog pre-rendered directly into overscanned RT (extUv space)
+      r = texture2D(uFogTex, clamp(extUv, vec2(0.0), vec2(1.0))).r;
+    } else if (uHasFogTex > 0.5) {
+      vec2 fuv = fogNorm * uFogFrameScale + uFogFrameOffset;
+      r = texture2D(uFogTex, fuv).r;
+    } else {
+      vec2 cmuv = clamp(muv, vec2(0.0), vec2(1.0));
+      vec2 iuv = clamp(cmuv * uInputUvScale + uInputUvOffset, uInputUvMin, uInputUvMax);
+      r = texture2D(uSampler, iuv).r;
+    }
+  }
+  if (inScreen) {
+    vec2 iuv = clamp(muv * uInputUvScale + uInputUvOffset, uInputUvMin, uInputUvMax);
+    r = max(r, texture2D(uSampler, iuv).r);
+  }
+
   if (uPersistentVision > 0.5) return r;
-  float v = texture2D(uVisionTex, cmuv).r;
-  float vStrict = smoothstep(0.45, 0.55, v);
-  return max(r, vStrict);
+
+  vec2 cmuv = clamp(muv, vec2(0.0), vec2(1.0));
+  float vRaw = texture2D(uVisionTex, cmuv).r;
+  float vStrict = smoothstep(0.45, 0.55, vRaw);
+  // Outside viewport: explored fog already contains committed vision when fog exploration is active;
+  // outside scene bounds, open is strictly 0.0 so map edges always feather smoothly off-screen.
+  return inScreen ? max(r, vStrict) : (inScene ? (uHasFogTex > 0.5 ? r : max(r, vStrict)) : 0.0);
 }
 
 void main(void) {
@@ -75,7 +112,7 @@ void main(void) {
     sampleOpen(vUv + vec2(-o.x,  o.y)) +
     sampleOpen(vUv + vec2( o.x,  o.y))
   );
-  gl_FragColor = vec4(s, s, s, 1.0);
+  gl_FragColor = vec4(s, 0.0, 0.0, 1.0);
 }`;
 // Downsample 2x2 box (1/4 -> 1/8 res for wide world-space radii at high zoom)
 const DOWNSAMPLE_FRAG = `
@@ -92,7 +129,7 @@ void main(void) {
     texture2D(uSampler, vUv + vec2(-o.x,  o.y)).r +
     texture2D(uSampler, vUv + vec2( o.x,  o.y)).r
   );
-  gl_FragColor = vec4(s, s, s, 1.0);
+  gl_FragColor = vec4(s, 0.0, 0.0, 1.0);
 }`;
 // Exact 13-tap separable Gaussian blur implemented with 7 linear-sampled fetches (sigma = 2.4116 texels).
 const BLUR_FRAG = `
@@ -109,7 +146,7 @@ void main(void) {
   sum += (texture2D(uSampler, vUv + o1).r + texture2D(uSampler, vUv - o1).r) * 0.2655372909;
   sum += (texture2D(uSampler, vUv + o2).r + texture2D(uSampler, vUv - o2).r) * 0.1231336988;
   sum += (texture2D(uSampler, vUv + o3).r + texture2D(uSampler, vUv - o3).r) * 0.0308273234;
-  gl_FragColor = vec4(sum, sum, sum, 1.0);
+  gl_FragColor = vec4(sum, 0.0, 0.0, 1.0);
 }`;
 let _copyState = null;
 let _combineShader = null;
@@ -124,11 +161,20 @@ function ensureShaders() {
         _combineShader = PIXI.Shader.from(PASS_VERT, COMBINE_FRAG, {
             uSampler: PIXI.Texture.EMPTY,
             uVisionTex: PIXI.Texture.EMPTY,
+            uFogTex: PIXI.Texture.EMPTY,
             uPersistentVision: 0,
+            uHasFogTex: 0,
+            uExtSize: new Float32Array([1024, 1024]),
+            uPadPx: new Float32Array([0, 0]),
+            uScreenSize: new Float32Array([1024, 1024]),
             uInputUvScale: new Float32Array([1, 1]),
             uInputUvOffset: new Float32Array([0, 0]),
             uInputUvMin: new Float32Array([0, 0]),
             uInputUvMax: new Float32Array([1, 1]),
+            uScreenToFogScale: new Float32Array([1, 1]),
+            uScreenToFogOffset: new Float32Array([0, 0]),
+            uFogFrameScale: new Float32Array([1, 1]),
+            uFogFrameOffset: new Float32Array([0, 0]),
             uMaskTexel: new Float32Array([1 / 1024, 1 / 1024])
         });
     }
@@ -193,6 +239,8 @@ function installVisibilityFilter() {
                 uSoftNear: PIXI.Texture.EMPTY,
                 uSoftWide: PIXI.Texture.EMPTY,
                 uSoftFogEnabled: 0.0,
+                uMaskUvScale: new Float32Array([1, 1]),
+                uMaskUvOffset: new Float32Array([0, 0]),
                 uInputTexel: new Float32Array([1 / 1024, 1 / 1024]),
                 uInputUvMin: new Float32Array([0, 0]),
                 uInputUvMax: new Float32Array([1, 1])
@@ -214,6 +262,8 @@ function installVisibilityFilter() {
       uniform vec3 backgroundColor;
       uniform bool hasOverlayTexture;
       uniform float uSoftFogEnabled;
+      uniform vec2 uMaskUvScale;
+      uniform vec2 uMaskUvOffset;
       uniform vec2 uInputTexel;
       uniform vec2 uInputUvMin;
       uniform vec2 uInputUvMax;
@@ -270,21 +320,25 @@ function installVisibilityFilter() {
              float openRaw = max(rRaw, vWallSafe);`}
 
         vec2 muv = clamp(vMaskTextureCoord, vec2(0.0), vec2(1.0));
-        // Zero-erosion dual-scale blend: keeps full 10ft/wall radius intact while stretching a silky
-        // ~170px falloff inward. On a straight wall soft == 0.50 -> t == 0.0 (zero bleed past walls).
-        float softNear = texture2D(uSoftNear, muv).r;
-        float softWide = texture2D(uSoftWide, muv).r;
+        vec2 extUv = muv * uMaskUvScale + uMaskUvOffset;
+        // Zero-erosion dual-scale blend for unexplored darkness (.r), sampled from overscanned mask
+        // so off-screen fog continues feathering smoothly into the viewport.
+        float softNear = texture2D(uSoftNear, extUv).r;
+        float softWide = texture2D(uSoftWide, extUv).r;
+
         float tNear = clamp((softNear - 0.50) * 2.0, 0.0, 1.0);
         float tWide = clamp((softWide - 0.49) * 1.96, 0.0, 1.0);
-        // Balanced perceptual curve (~pow(t, 1.32)): soft exit from black without shrinking radius
-        float t = mix(tNear, tWide, 0.65);
-        float edge = t * mix(0.45, 1.0, t);
-        // Multiplying by openRaw guarantees 0.000 behind thin walls, pillars, and narrow closed rooms.
-        float u = openRaw * edge;
-
+        float t = mix(tNear, max(tWide, tNear * 0.75), 0.65);
+        float edgeVis = t * mix(0.45, 1.0, t);
+        float edgeExp = t * mix(0.68, 1.0, t);
         ${pv
-                ? `gl_FragColor = mix(unexplored, vec4(0.0), u);`
-                : `vec4 revealed = mix(explored, vec4(0.0), v);
+                ? `float u = openRaw * edgeVis;
+             gl_FragColor = mix(unexplored, vec4(0.0), u);`
+                : `float u = openRaw * mix(edgeExp, edgeVis, vWallSafe);
+             // Active vision <-> explored fog boundary: preserve Foundry's native ~7px AlphaBlurFilter
+             // inward-only (strictly 0 below 0.48 so walls never leak and never get an 80px dark halo).
+             float vSoft = smoothstep(0.48, 0.96, v);
+             vec4 revealed = mix(explored, vec4(0.0), vSoft);
              gl_FragColor = mix(unexplored, revealed, u);`}
         gl_FragColor.rgb *= gl_FragColor.a;
       }`;
@@ -361,6 +415,12 @@ function installVisibilityFilter() {
             const uvMinY = 0.5 / inputH;
             const uvMaxX = Math.max(uvMinX, (frameW - 0.5) / inputW);
             const uvMaxY = Math.max(uvMinY, (frameH - 0.5) / inputH);
+            const nearSigma = screenRadius * 0.20;
+            const wideSigma = screenRadius * 0.65;
+            // Overscan margin around all 4 viewport edges so off-screen fog/map-borders feather smoothly into view
+            const padPx = Math.ceil(Math.min(400, Math.max(48, wideSigma * 2.5)) / 8) * 8;
+            const extW = screenW + 2 * padPx;
+            const extH = screenH + 2 * padPx;
             // Recompute offscreen soft masks ONLY when camera, viewport, radius, or visibility/fog changed.
             // Static frames reuse cached textures directly -> 0 offscreen passes (~0.00 ms GPU overhead!).
             const needRebuild = !this._cachedNearRT
@@ -374,12 +434,18 @@ function installVisibilityFilter() {
                 || this._cachedRadius !== _radius
                 || Boolean(canvas.masks?.vision?.renderDirty);
             if (needRebuild) {
-                // Step 1: Combine raw explored + wall-safe vision into 1/4-res texture
-                this._ensureQuarterRTs(screenW, screenH);
+                // Step 1: Combine world-space explored fog + wall-safe vision into overscanned 1/4-res texture
+                this._ensureQuarterRTs(extW, extH);
                 const cu = _combineShader.uniforms;
                 cu.uSampler = input;
                 cu.uVisionTex = this.uniforms.visionTexture || PIXI.Texture.EMPTY;
                 cu.uPersistentVision = (this._persistentVision || !this.uniforms.visionTexture) ? 1.0 : 0.0;
+                cu.uExtSize[0] = extW;
+                cu.uExtSize[1] = extH;
+                cu.uPadPx[0] = padPx;
+                cu.uPadPx[1] = padPx;
+                cu.uScreenSize[0] = screenW;
+                cu.uScreenSize[1] = screenH;
                 cu.uInputUvScale[0] = screenW / inputW;
                 cu.uInputUvScale[1] = screenH / inputH;
                 cu.uInputUvOffset[0] = -offX / inputW;
@@ -388,9 +454,92 @@ function installVisibilityFilter() {
                 cu.uInputUvMin[1] = uvMinY;
                 cu.uInputUvMax[0] = uvMaxX;
                 cu.uInputUvMax[1] = uvMaxY;
-                cu.uMaskTexel[0] = 1 / screenW;
-                cu.uMaskTexel[1] = 1 / screenH;
+                cu.uMaskTexel[0] = 1 / extW;
+                cu.uMaskTexel[1] = 1 / extH;
+                // Bind world-space explored fog texture directly so off-screen fog is sampled accurately.
+                // On Boundless scenes where ChunkedFog hides canvas.fog.sprite, pre-render BoundlessChunkedFog
+                // into _rtQ2 in overscanned coordinates so off-screen explored chunks feather smoothly too.
+                const fogSprite = canvas.fog?.sprite;
+                const fogTex = fogSprite?.texture;
+                const hasFogTex = Boolean(canvas.fog?.fogExploration !== false
+                    && fogSprite?.visible
+                    && fogTex?.valid
+                    && fogSprite.width > 0
+                    && fogSprite.height > 0);
+                const chunkedFog = (!hasFogTex && canvas.fog?.fogExploration !== false)
+                    ? canvas.visibility?.explored?.children?.find((c) => c?.name === "BoundlessChunkedFog" && c.visible && c.children?.length > 0)
+                    : null;
+                const sceneRect = canvas.dimensions?.sceneRect;
+                const refX = hasFogTex ? (fogSprite.x ?? 0) : (sceneRect?.x ?? 0);
+                const refY = hasFogTex ? (fogSprite.y ?? 0) : (sceneRect?.y ?? 0);
+                const refW = Math.max(1, hasFogTex ? fogSprite.width : (sceneRect?.width ?? 1));
+                const refH = Math.max(1, hasFogTex ? fogSprite.height : (sceneRect?.height ?? 1));
+                const invScale = 1 / (stageScale || 1);
+                cu.uScreenToFogScale[0] = invScale / refW;
+                cu.uScreenToFogScale[1] = invScale / refH;
+                cu.uScreenToFogOffset[0] = (-tx * invScale - refX) / refW;
+                cu.uScreenToFogOffset[1] = (-ty * invScale - refY) / refH;
+                if (chunkedFog) {
+                    const sxQ = this._rtQW / extW;
+                    const syQ = this._rtQH / extH;
+                    const extWorldX0 = (-padPx - tx) * invScale;
+                    const extWorldY0 = (-padPx - ty) * invScale;
+                    const extWorldX1 = (screenW + padPx - tx) * invScale;
+                    const extWorldY1 = (screenH + padPx - ty) * invScale;
+                    // Temporarily un-cull any chunk sprite overlapping the overscan margin
+                    const restoredVis = [];
+                    for (const ch of chunkedFog.children) {
+                        if (!ch || ch.destroyed || ch.visible)
+                            continue;
+                        const cx0 = ch.x ?? 0;
+                        const cy0 = ch.y ?? 0;
+                        const cx1 = cx0 + (ch.width || 0);
+                        const cy1 = cy0 + (ch.height || 0);
+                        if (cx1 >= extWorldX0 && cx0 <= extWorldX1 && cy1 >= extWorldY0 && cy0 <= extWorldY1) {
+                            ch.visible = true;
+                            restoredVis.push(ch);
+                        }
+                    }
+                    const mat = new PIXI.Matrix(stageScale * sxQ, 0, 0, stageScale * syQ, (tx + padPx) * sxQ, (ty + padPx) * syQ);
+                    renderer.batch.flush();
+                    renderer.render(chunkedFog, {
+                        renderTexture: this._rtQ2,
+                        clear: true,
+                        transform: mat,
+                        skipUpdateTransform: false
+                    });
+                    renderer.batch.flush();
+                    for (const ch of restoredVis)
+                        ch.visible = false;
+                    cu.uHasFogTex = 2.0;
+                    cu.uFogTex = this._rtQ2;
+                    cu.uFogFrameScale[0] = 1;
+                    cu.uFogFrameScale[1] = 1;
+                    cu.uFogFrameOffset[0] = 0;
+                    cu.uFogFrameOffset[1] = 0;
+                }
+                else if (hasFogTex) {
+                    cu.uHasFogTex = 1.0;
+                    cu.uFogTex = fogTex;
+                    const btW = fogTex.baseTexture?.width || fogTex.width || 1;
+                    const btH = fogTex.baseTexture?.height || fogTex.height || 1;
+                    const fr = fogTex.frame;
+                    cu.uFogFrameScale[0] = (fr?.width ?? btW) / btW;
+                    cu.uFogFrameScale[1] = (fr?.height ?? btH) / btH;
+                    cu.uFogFrameOffset[0] = (fr?.x ?? 0) / btW;
+                    cu.uFogFrameOffset[1] = (fr?.y ?? 0) / btH;
+                }
+                else {
+                    cu.uHasFogTex = 0.0;
+                    cu.uFogTex = PIXI.Texture.EMPTY;
+                    cu.uFogFrameScale[0] = 1;
+                    cu.uFogFrameScale[1] = 1;
+                    cu.uFogFrameOffset[0] = 0;
+                    cu.uFogFrameOffset[1] = 0;
+                }
                 runQuadPass(renderer, filterManager, _combineShader, this._rtQ1);
+                // Unbind _rtQ2 from uFogTex immediately before blur passes write to _rtQ2 (prevents WebGL feedback loop)
+                cu.uFogTex = PIXI.Texture.EMPTY;
                 // Step 2: Zero-erosion Dual-Scale Soft Mask (Near on 1/4-res + Wide on 1/8-res)
                 // 13-tap linear Gaussian kernel has exact sigma0 = 2.41161 texels:
                 //   1/4-res (1 texel = 4 px): 1 pass sigma = 9.6464 * k; 2 passes sigma = 13.6421 * k
@@ -398,8 +547,6 @@ function installVisibilityFilter() {
                 const bu = _blurShader.uniforms;
                 const invQW = 1 / this._rtQW;
                 const invQH = 1 / this._rtQH;
-                const nearSigma = screenRadius * 0.20;
-                const wideSigma = screenRadius * 0.65;
                 const runBlurPair = (srcA, srcB, stepX, stepY) => {
                     bu.uSampler = srcA;
                     bu.uStep[0] = stepX;
@@ -423,7 +570,7 @@ function installVisibilityFilter() {
                     runBlurPair(nearRT, tmpQ, k1 * invQW, k1 * invQH);
                 }
                 // 2c. Wide Gaussian pass on 1/8-res (downsampled from nearRT -> exact remaining sigma)
-                this._ensureEighthRTs(screenW, screenH);
+                this._ensureEighthRTs(extW, extH);
                 const du = _downsampleShader.uniforms;
                 du.uSampler = nearRT;
                 du.uTexel[0] = invQW;
@@ -460,6 +607,10 @@ function installVisibilityFilter() {
             this.uniforms.uSoftFogEnabled = 1.0;
             this.uniforms.uSoftNear = this._cachedNearRT;
             this.uniforms.uSoftWide = this._rtE1;
+            this.uniforms.uMaskUvScale[0] = screenW / extW;
+            this.uniforms.uMaskUvScale[1] = screenH / extH;
+            this.uniforms.uMaskUvOffset[0] = padPx / extW;
+            this.uniforms.uMaskUvOffset[1] = padPx / extH;
             this.uniforms.uInputTexel[0] = 1 / inputW;
             this.uniforms.uInputTexel[1] = 1 / inputH;
             this.uniforms.uInputUvMin[0] = uvMinX;
@@ -472,117 +623,6 @@ function installVisibilityFilter() {
     }
     CONFIG.Canvas.visibilityFilter = SoftFogVisibilityFilter;
     _installed = true;
-}
-/* ─── Settings Dialog (ApplicationV2) ─── */
-const { HandlebarsApplicationMixin, ApplicationV2 } = foundry.applications.api;
-function readDoorLightingEnabled() {
-    try {
-        const val = game.settings.get(MODULE_ID, "doorLighting.enabled");
-        if (typeof val === "boolean")
-            return val;
-    }
-    catch { /* fallback if doorLighting is not registered yet */ }
-    return true;
-}
-class SoftFogConfig extends HandlebarsApplicationMixin(ApplicationV2) {
-    _savedEnabled = DEFAULTS.enabled;
-    _savedRadius = DEFAULTS.radius;
-    _committed = false;
-    static DEFAULT_OPTIONS = {
-        id: "sst-soft-fog-cfg",
-        classes: ["showstopper-app", "effect-settings-dialog"],
-        tag: "form",
-        form: {
-            handler: SoftFogConfig._submit,
-            closeOnSubmit: true
-        },
-        window: {
-            title: "showstopper.SoftFog.Title",
-            icon: "fas fa-smog"
-        },
-        position: { width: 440 }
-    };
-    static PARTS = {
-        form: { template: `modules/${MODULE_ID}/templates/soft-fog-config.hbs` }
-    };
-    async _prepareContext() {
-        this._savedEnabled = Boolean(readSetting("enabled"));
-        this._savedRadius = Number(readSetting("radius"));
-        this._committed = false;
-        return {
-            enabled: this._savedEnabled,
-            radius: this._savedRadius,
-            isGM: Boolean(game.user?.isGM),
-            doorLightingEnabled: readDoorLightingEnabled()
-        };
-    }
-    static async _submit(_event, _form, formData) {
-        const d = formData.object;
-        const enabled = Boolean(d.enabled);
-        const radius = Math.max(15, Math.min(200, Number(d.radius) || DEFAULTS.radius));
-        this._committed = true;
-        await game.settings.set(MODULE_ID, `${SK}.enabled`, enabled);
-        await game.settings.set(MODULE_ID, `${SK}.radius`, radius);
-        if (game.user?.isGM) {
-            const doorInput = _form?.querySelector?.('input[name="doorLightingEnabled"]');
-            if (doorInput || "doorLightingEnabled" in d) {
-                const nextDoor = doorInput ? Boolean(doorInput.checked) : Boolean(d.doorLightingEnabled);
-                if (nextDoor !== readDoorLightingEnabled()) {
-                    await game.settings.set(MODULE_ID, "doorLighting.enabled", nextDoor);
-                }
-            }
-        }
-        syncCache();
-        refreshCanvas();
-    }
-    _onRender() {
-        const enabledInput = this.element.querySelector('input[name="enabled"]');
-        const range = this.element.querySelector('input[type="range"][name="radius"]');
-        const num = this.element.querySelector('input[type="number"]');
-        const subRows = this.element.querySelectorAll('[data-fog-sub="true"]');
-        const syncSubDisabled = () => {
-            const on = Boolean(enabledInput?.checked);
-            subRows.forEach((row) => row.classList.toggle("is-sub-disabled", !on));
-        };
-        const applyPreview = () => {
-            if (enabledInput)
-                _enabled = Boolean(enabledInput.checked);
-            if (range)
-                _radius = Math.max(15, Math.min(200, Number(range.value) || DEFAULTS.radius));
-            syncSubDisabled();
-            markFogDirty();
-            refreshCanvas();
-        };
-        syncSubDisabled();
-        enabledInput?.addEventListener("change", applyPreview);
-        if (range && num) {
-            range.addEventListener("input", () => {
-                num.value = range.value;
-                applyPreview();
-            });
-            num.addEventListener("input", () => {
-                const c = Math.max(+range.min, Math.min(+range.max, +num.value || DEFAULTS.radius));
-                range.value = String(c);
-                applyPreview();
-            });
-            num.addEventListener("change", () => {
-                const c = Math.max(+range.min, Math.min(+range.max, +num.value || DEFAULTS.radius));
-                num.value = String(c);
-                range.value = String(c);
-                applyPreview();
-            });
-        }
-    }
-    _onClose(options) {
-        if (super._onClose)
-            super._onClose(options);
-        if (!this._committed) {
-            _enabled = this._savedEnabled;
-            _radius = this._savedRadius;
-            markFogDirty();
-            refreshCanvas();
-        }
-    }
 }
 /* ─── Foundry Hooks & Public API ─── */
 Hooks.once("init", () => {
@@ -610,14 +650,6 @@ Hooks.once("init", () => {
             refreshCanvas();
         }
     });
-    game.settings.registerMenu(MODULE_ID, `${SK}.menu`, {
-        name: "showstopper.SoftFog.MenuName",
-        label: "showstopper.SoftFog.MenuLabel",
-        hint: "showstopper.SoftFog.MenuHint",
-        icon: "fas fa-smog",
-        type: SoftFogConfig,
-        restricted: false
-    });
     syncCache();
     installVisibilityFilter();
     registerAPI("softFog", {
@@ -634,12 +666,24 @@ Hooks.once("init", () => {
             syncCache();
             refreshCanvas();
         },
-        openSettings: () => new SoftFogConfig().render(true)
+        setPreview(enabled, radius) {
+            _enabled = Boolean(enabled);
+            _radius = Math.max(15, Math.min(200, Number(radius) || DEFAULTS.radius));
+            markFogDirty();
+            refreshCanvas();
+        },
+        clearPreview() {
+            syncCache();
+            refreshCanvas();
+        },
+        openSettings: () => globalThis.showstopper?.immersiveVision?.openSettings?.("fog")
     });
 });
 Hooks.on("visibilityRefresh", markFogDirty);
 Hooks.on("sightRefresh", markFogDirty);
 Hooks.on("lightingRefresh", markFogDirty);
+Hooks.on("updateFogExploration", markFogDirty);
+Hooks.on("drawFog", markFogDirty);
 Hooks.on("canvasReady", markFogDirty);
 Hooks.on("canvasPan", markFogDirty);
 Hooks.on("canvasTearDown", () => {
@@ -649,4 +693,3 @@ Hooks.on("canvasTearDown", () => {
         filter._destroyRTs();
     }
 });
-export { SoftFogConfig };

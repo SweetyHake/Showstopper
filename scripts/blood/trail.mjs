@@ -331,10 +331,28 @@ function _pickGround(list, tsize, surface, cx = 0, cy = 0, maxR = Infinity, leve
                 continue;
         }
         if (checkR) {
-            const dx = st.x - cx, dy = st.y - cy;
-            const rr = st.m === 2
-                ? maxR + s * 0.35
-                : (hasDirtySoles ? Math.min(maxR, tsize * 0.12) + s * 0.36 : tsize * 0.12 + s * 0.34);
+            let dx = st.x - cx, dy = st.y - cy;
+            let rr;
+            if (st.m === 2) {
+                const clv = Number.isInteger(st.lv) ? Math.min(7, Math.max(1, st.lv)) : 1;
+                // Match the renderer's 2.5D swept-prism crown extrusion (-Y/-X for lv >= 3) so tokens stepping
+                // onto the northern face of tall snowdrifts register immediately with zero overhang deadzone!
+                if (clv >= 3) {
+                    const ex = -((clv - 2) * 2);
+                    const ey = -(((clv - 2) * 4 - 1) * 2);
+                    const len2 = ex * ex + ey * ey;
+                    const t = Math.max(0, Math.min(1, ((cx - st.x) * ex + (cy - st.y) * ey) / len2));
+                    dx = (st.x + ex * t) - cx;
+                    dy = (st.y + ey * t) - cy;
+                }
+                // Tight visual radius of snow stain (avoids picking snow 20–40 px away on bare grass)
+                rr = Number.isInteger(st.lv)
+                    ? Math.max(tsize * 0.14, s * (clv === 1 ? 0.50 : 0.46)) + tsize * 0.10
+                    : maxR + s * 0.35;
+            }
+            else {
+                rr = hasDirtySoles ? Math.min(maxR, tsize * 0.12) + s * 0.36 : tsize * 0.12 + s * 0.34;
+            }
             if (dx * dx + dy * dy > rr * rr)
                 continue;
         }
@@ -382,6 +400,10 @@ export class TrailEngine {
         this._soles.delete(tokenId);
         this._lastTrail.delete(tokenId);
         this._trailOps.delete(tokenId);
+    }
+    /** Whether the token currently has stained soles that could be washed off in water. */
+    hasSoles(tokenId) {
+        return this._soles.has(tokenId);
     }
     /** Wash blood/snow off a token's soles (e.g. stepping into Wild Canvas water or manual wash). */
     clearSoles(tokenId) {
@@ -440,7 +462,7 @@ export class TrailEngine {
      * spawning nothing outside existing snow.
      */
     _stampSnowDentAt(store, doc, px, py, { grid, tsize, tElev, tLevel = doc?.level ?? currentLevelId(), rot, sizeK = 1.28, alpha = 0.76, delayMs = 0, dedupR = 18, addFootprints = false, spawnPuff = false, puffsOn = false, stains, trampledSnow }) {
-        const queryR = Math.max(tsize * 0.5, grid * 0.55);
+        const queryR = Math.max(tsize * 0.5, grid * 0.55) + 38;
         const near = store.queryCircle(px, py, queryR, _nearScratch);
         if (!near.length)
             return false;
@@ -449,8 +471,7 @@ export class TrailEngine {
         if (tElev > surface + 0.51)
             return false;
         const activeLvl = surf.lvl ?? tLevel;
-        // Keep only snow stains that directly cover (px, py)
-        // (so a drift midway along a teleport/jump doesn't trigger at fringes beyond its effR)
+        // Keep only snow stains that directly cover (px, py) (including tall 2.5D snowdrift crowns for lv >= 3)
         const localSnow = [];
         for (let i = 0; i < near.length; i++) {
             const st = near[i];
@@ -462,8 +483,17 @@ export class TrailEngine {
                 continue;
             if (!elevationMatches(st.e, surface))
                 continue;
-            const effR = Math.max(grid * 0.48, (Number(st.s) || 60) * 0.45);
-            const ddx = st.x - px, ddy = st.y - py;
+            const clv = Number.isInteger(st.lv) ? Math.min(7, Math.max(1, st.lv)) : 1;
+            let ddx = st.x - px, ddy = st.y - py;
+            if (clv >= 3) {
+                const ex = -((clv - 2) * 2);
+                const ey = -(((clv - 2) * 4 - 1) * 2);
+                const len2 = ex * ex + ey * ey;
+                const t = Math.max(0, Math.min(1, ((px - st.x) * ex + (py - st.y) * ey) / len2));
+                ddx = (st.x + ex * t) - px;
+                ddy = (st.y + ey * t) - py;
+            }
+            const effR = Math.max(grid * 0.48, (Number(st.s) || 60) * 0.48);
             if (ddx * ddx + ddy * ddy <= effR * effR)
                 localSnow.push(st);
         }
@@ -478,21 +508,19 @@ export class TrailEngine {
         const soles = this._soles.get(doc.id) ?? null;
         let bloodySnowColor = null;
         if (soles && (soles.m || 0) === 0 && soles.steps > 0) {
-            bloodySnowColor = mixHex(shadeHex8(ground.c, -0.35), soles.c, 0.58);
+            const bloodK = Math.min(1, soles.steps / Math.max(1, soles.total));
+            bloodySnowColor = bloodK >= 0.5 ? soles.c : mixHex(SNOW_SHADOW_COLOR, soles.c, 0.45 + bloodK * 0.9);
         }
-        if (bloodySnowColor || !ground.lv) {
+        if (!ground.lv) {
             const hitWeight = snowLv >= SNOW_LEVEL.DRIFT ? 0.5 : 1;
-            const tint = bloodySnowColor ? soles.c : undefined;
             const prevT = trampledSnow.get(ground.i);
             if (prevT) {
                 prevT.hits += hitWeight;
-                if (tint)
-                    prevT.tintColor = tint;
                 if (delayMs < (prevT.delayMs ?? Infinity))
                     prevT.delayMs = delayMs;
             }
             else {
-                trampledSnow.set(ground.i, { stain: ground, hits: hitWeight, tintColor: tint, delayMs });
+                trampledSnow.set(ground.i, { stain: ground, hits: hitWeight, delayMs });
             }
         }
         const dedupR2 = dedupR * dedupR;
@@ -513,7 +541,8 @@ export class TrailEngine {
                 alreadyCarved = true;
         }
         const tidProp = surf.tid ? { tid: surf.tid } : {};
-        const lvlProp = activeLvl ? { lvl: activeLvl } : {};
+        const carveLvl = ground?.lvl || '';
+        const lvlProp = carveLvl ? { lvl: carveLvl } : {};
         const fpStyle = resolveTokenFootprintStyle(doc);
         if (fpStyle === 'none')
             return false;
@@ -717,12 +746,12 @@ export class TrailEngine {
      * instead of paired footprints, the body plows a wide cleared rut
      * (`STAIN.SMEAR` with `m: 2`) and compresses snowdrifts underneath more heavily.
      */
-    snowDragFurrow(doc, changes, options = {}) {
+    snowDragFurrow(doc, changes, options = {}, { moveAction: moveActionOverride = null } = {}) {
         if (!settingGet('bloodFootprints', true))
             return;
         if (resolveTokenFootprintStyle(doc) === 'none')
             return;
-        const moveAction = resolveMoveAction(doc, changes, options);
+        const moveAction = moveActionOverride ?? resolveMoveAction(doc, changes, options);
         if (moveAction === 'teleport') {
             this.snowTeleportDents(doc, changes, options);
             return;
@@ -760,10 +789,10 @@ export class TrailEngine {
         const stains = [];
         const trampledSnow = new Map();
         const pickR = tsize * 0.55;
-        const queryR = Math.max(pickR, grid * 0.55);
+        const queryR = Math.max(pickR, grid * 0.55) + (store.snowCount() > 0 ? 38 : 0);
         for (let i = 1; i <= n; i++) {
             const f = i / (n + 0.5);
-            const stepDelayMs = moveDurationMs > 0 ? Math.round(f * moveDurationMs) : 0;
+            const stepDelayMs = moveDurationMs > 0 ? Math.round(Math.max(0, (i - 0.5) / n) * moveDurationMs) : 0;
             const sx = x0 + hw + dx * f;
             const sy = y0 + hh + dy * f;
             const near = store.queryCircle(sx, sy, queryR, _nearScratch);
@@ -774,12 +803,14 @@ export class TrailEngine {
             if (tElev > surface + 0.51)
                 continue;
             const activeLvl = surf.lvl ?? tLevel;
-            const snowLv = snowLevelFromNear(_filterNearLevel(near, activeLvl), sx, sy, grid, surface);
+            const nearLvl = _filterNearLevel(near, activeLvl);
+            const snowLv = snowLevelFromNear(nearLvl, sx, sy, grid, surface);
             if (snowLv < SNOW_LEVEL.MEDIUM)
                 continue; // level 1 (light frost) — no trampling interaction
             const ground = _pickGround(near, tsize, surface, sx, sy, pickR, activeLvl).any;
             if (!ground || Number(ground.m) !== 2)
                 continue;
+            const carveLvl = ground?.lvl || '';
             // Regular fallen snow (with explicit lv >= 1) is carved via a 3D furrow in the renderer
             // without mutating the base snow stains — keeping the chunk's `snowBase` cache intact!
             // `ground` mutation applies only to standalone non-leveled snow stains (legacy SPLAT in tests).
@@ -818,7 +849,7 @@ export class TrailEngine {
                     e: surface,
                     ...(stepDelayMs > 0 ? { d: stepDelayMs } : {}),
                     ...(surf.tid ? { tid: surf.tid } : {}),
-                    ...(activeLvl ? { lvl: activeLvl } : {})
+                    ...(carveLvl ? { lvl: carveLvl } : {})
                 }));
             }
             if (puffsOn && stepDelayMs === 0) {
@@ -843,7 +874,7 @@ export class TrailEngine {
      * On snow (`m: 2`), footsteps progressively press and carve snowdrifts in sync
      * with token movement (for both short and long moves; teleports leave no trail).
      */
-    footprints(doc, changes, options = {}) {
+    footprints(doc, changes, options = {}, { snowOnly = false, moveAction: moveActionOverride = null } = {}) {
         if (!settingGet('bloodFootprints', true))
             return;
         const fpStyle = resolveTokenFootprintStyle(doc);
@@ -851,7 +882,7 @@ export class TrailEngine {
             return;
         const fpSub = footprintSubtypeOfStyle(fpStyle);
         const isSlither = fpStyle === 'slither';
-        const moveAction = resolveMoveAction(doc, changes, options);
+        const moveAction = moveActionOverride ?? resolveMoveAction(doc, changes, options);
         if (moveAction === 'teleport') {
             this.snowTeleportDents(doc, changes, options);
             return;
@@ -866,7 +897,7 @@ export class TrailEngine {
         // A corpse or crawling token (prone / unconscious / movementAction === 'crawl') doesn't "step":
         // on snow, it drags a wide cleared furrow behind it
         if (moveAction === 'crawl' || isDeadDoc(doc) || isCrawlingOrDragged(doc)) {
-            this.snowDragFurrow(doc, changes, options);
+            this.snowDragFurrow(doc, changes, options, { moveAction });
             return;
         }
         const grid = canvas.grid?.size ?? 100;
@@ -893,6 +924,9 @@ export class TrailEngine {
         // soles, footprints are impossible
         if (!store.stains.length && !soles)
             return;
+        if (snowOnly && store.snowCount() === 0)
+            return;
+        const bleedingBloodHex = (snowOnly && doc?.object && !bloodDisabled(doc.object)) ? hexOf(doc.object) : null;
         const moveDurationMs = _smartMoveDurationMs(dist, grid, options, doc);
         const rot = Math.atan2(dy, dx);
         const ux = Math.cos(rot), uy = Math.sin(rot); // forward along movement
@@ -906,11 +940,12 @@ export class TrailEngine {
         let lastDriftLv = 0;
         const tElev = elevOf(doc); // surface ceiling: token cannot stand on a surface above its elevation
         const pickR = tsize * 0.45;
-        const queryR = Math.max(pickR, grid * 0.55);
+        const queryR = Math.max(pickR, grid * 0.55) + (store.snowCount() > 0 ? 38 : 0);
         const wt = Math.round(worldTime());
+        const wcActive = isWildCanvasActive();
         for (let i = 1; i <= n; i++) {
             const f = i / (n + 0.5);
-            const stepDelayMs = moveDurationMs > 0 ? Math.round(f * moveDurationMs) : 0;
+            const stepDelayMs = moveDurationMs > 0 ? Math.round(Math.max(0, (i - 0.5) / n) * moveDurationMs) : 0;
             const sx = x0 + hw + dx * f; // step along the token's per-axis center
             const sy = y0 + hh + dy * f;
             side = -side;
@@ -933,7 +968,7 @@ export class TrailEngine {
                 continue;
             const activeLvl = surf.lvl ?? tLevel;
             // Walking into Wild Canvas water washes blood off the soles and leaves no footprints on water
-            if (isWildCanvasActive() && isElevationAtWaterLevel(tElev, canvas.scene, activeLvl) && isWildCanvasWaterAt(canvas.scene, sx, sy, activeLvl)) {
+            if (wcActive && isElevationAtWaterLevel(tElev, canvas.scene, activeLvl) && isWildCanvasWaterAt(canvas.scene, sx, sy, activeLvl, true)) {
                 this._soles.delete(doc.id);
                 soles = null;
                 continue;
@@ -941,52 +976,73 @@ export class TrailEngine {
             // single pass over `near` yields both the best stain (snow allowed/disallowed) and
             // `sawSnow` — gating snowLevelFromNear without a second queryCircle!
             const picked = _pickGround(near, tsize, surface, sx, sy, pickR, activeLvl, Boolean(soleWear));
-            const rawSnowLv = picked.sawSnow
-                ? snowLevelFromNear(_filterNearLevel(near, activeLvl), sx, sy, grid, surface)
+            const nearLvl = picked.sawSnow ? _filterNearLevel(near, activeLvl) : null;
+            const rawSnowLv = nearLvl
+                ? snowLevelFromNear(nearLvl, sx, sy, grid, surface)
                 : SNOW_LEVEL.NONE;
-            const snowLv = (rawSnowLv === SNOW_LEVEL.MEDIUM && lastDriftLv >= SNOW_LEVEL.DRIFT)
+            const snowLv = (rawSnowLv === SNOW_LEVEL.LIGHT && lastDriftLv >= SNOW_LEVEL.MEDIUM)
                 ? lastDriftLv
                 : rawSnowLv;
-            lastDriftLv = rawSnowLv >= SNOW_LEVEL.DRIFT ? rawSnowLv : 0;
-            const ground = snowLv >= SNOW_LEVEL.LIGHT ? picked.any : picked.bloodOnly;
+            lastDriftLv = rawSnowLv >= SNOW_LEVEL.MEDIUM ? rawSnowLv : 0;
+            const ground = snowLv >= SNOW_LEVEL.LIGHT ? picked.any : (snowOnly ? null : picked.bloodOnly);
             let sole;
             let fresh = false;
             let bloodySnowColor = null;
             let stepWear = 1;
+            let carveLvl = '';
             if (ground) {
                 const m = Number(ground.m) || 0;
+                if (snowOnly && m !== 2)
+                    continue;
+                if (m === 2)
+                    carveLvl = ground?.lvl || '';
                 const steps = 4 + Math.min(6, Math.round((ground.s / tsize) * 3)); // larger pools coat soles longer
-                // when a token with bloody soles steps into snow, blood from the soles
-                // soaks into the snow (crimson footprint + tinting the snowdrift itself)
+                // When a token with bloody soles (or an actively bleeding token) steps into snow,
+                // blood soaks into the carved snow track over several fading steps instead of vanishing on step 1!
+                let bloodySourceHex = null;
                 if (m === 2 && soles && (soles.m || 0) === 0 && soles.steps > 0) {
-                    bloodySnowColor = mixHex(shadeHex8(ground.c, -0.35), soles.c, 0.58);
+                    const bloodK = Math.min(1, soles.steps / Math.max(1, soles.total));
+                    bloodySourceHex = soles.c;
+                    bloodySnowColor = bloodK >= 0.45
+                        ? soles.c
+                        : mixHex(SNOW_SHADOW_COLOR, soles.c, 0.35 + bloodK * 1.15);
+                }
+                else if (m === 2 && bleedingBloodHex) {
+                    bloodySourceHex = bleedingBloodHex;
+                    bloodySnowColor = mixHex(SNOW_SHADOW_COLOR, bleedingBloodHex, 0.65);
                 }
                 // On snow (lv >= 2), step and drift relief is carved via 3D footprints (FOOTPRINT)
                 // and 3D trenches (SMEAR) in the renderer WITHOUT mutating/shrinking the base snow stains
-                // (except when tinting with bloody soles or hitting standalone non-leveled stains `!ground.lv`):
-                // this keeps each chunk's `snowBase` layer cache 100% valid and avoids redrawing
-                // the base snow cover when tokens walk or get dragged!
-                if (m === 2 && (bloodySnowColor || !ground.lv)) {
+                // (except hitting standalone non-leveled stains `!ground.lv`):
+                // this keeps each chunk's `hfCache` 100% valid and avoids turning entire drifts into pink blobs!
+                if (m === 2 && !ground.lv) {
                     const hitWeight = snowLv >= SNOW_LEVEL.DRIFT ? 0.5 : 1;
-                    const tint = bloodySnowColor ? soles.c : undefined;
                     const prevT = trampledSnow.get(ground.i);
                     if (prevT) {
                         prevT.hits += hitWeight;
-                        if (tint)
-                            prevT.tintColor = tint;
                         if (stepDelayMs < (prevT.delayMs ?? Infinity))
                             prevT.delayMs = stepDelayMs;
                     }
                     else {
-                        trampledSnow.set(ground.i, { stain: ground, hits: hitWeight, tintColor: tint, delayMs: stepDelayMs });
+                        trampledSnow.set(ground.i, { stain: ground, hits: hitWeight, delayMs: stepDelayMs });
                     }
                 }
-                // Level 3+ (waist-deep snowdrift) or slithering creature/ooze/swarm (`isSlither` on snow lv >= 2):
-                // instead of individual footprints, leave a carved body trench that affects ONLY existing snow
-                // (pixel-perfect clip against the snow mask in the renderer) and NEVER spawns new drifts outside it
-                if (m === 2 && (snowLv >= SNOW_LEVEL.DRIFT || isSlither)) {
-                    this._soles.delete(doc.id);
-                    soles = null;
+                // Level 1 (light frost): individual footprints only.
+                // Level 2+ (0.5 ft cover up to 5 ft towering drifts) or slithering creatures:
+                // physical snow depression/trench that scales in width & depth with snow height!
+                if (m === 2 && (snowLv >= SNOW_LEVEL.MEDIUM || isSlither)) {
+                    // Deep snow progressively wipes blood off soles over 2–4 strides rather than erasing it on step 1
+                    if (soles && (soles.m || 0) === 0 && soles.steps > 0) {
+                        soles.steps = Math.max(0, soles.steps - 2);
+                        if (soles.steps <= 0) {
+                            this._soles.delete(doc.id);
+                            soles = null;
+                        }
+                    }
+                    else if (soles) {
+                        this._soles.delete(doc.id);
+                        soles = null;
+                    }
                     const tidProp = surf.tid ? { tid: surf.tid } : {};
                     const snowBaseCol = ground.c || SNOW_COLOR;
                     // Stamp 2 sub-stamps per stride (on both short and long paths)
@@ -994,23 +1050,33 @@ export class TrailEngine {
                     const shiftIdx = [-stride * 0.24, stride * 0.12];
                     const carveNearR2 = (stride * 0.46) * (stride * 0.46);
                     const carveSelfR2 = (stride * 0.28) * (stride * 0.28);
-                    const trenchSizeBase = snowLv >= SNOW_LEVEL.DRIFT_DEEP
-                        ? 1.44
-                        : snowLv >= SNOW_LEVEL.DRIFT_HIGH
-                            ? 1.40
-                            : snowLv >= SNOW_LEVEL.DRIFT
-                                ? 1.36
-                                : 0.92;
-                    const trenchAlpha = snowLv >= SNOW_LEVEL.DRIFT_DEEP
-                        ? 0.84
-                        : snowLv >= SNOW_LEVEL.DRIFT_HIGH
-                            ? 0.81
-                            : snowLv >= SNOW_LEVEL.DRIFT
-                                ? 0.78
-                                : 0.72;
+                    const trenchSizeBase = snowLv >= SNOW_LEVEL.MAX
+                        ? 1.48
+                        : snowLv >= SNOW_LEVEL.DRIFT_TOWERING
+                            ? 1.45
+                            : snowLv >= SNOW_LEVEL.DRIFT_DEEP
+                                ? 1.42
+                                : snowLv >= SNOW_LEVEL.DRIFT_HIGH
+                                    ? 1.35
+                                    : snowLv >= SNOW_LEVEL.DRIFT
+                                        ? 1.26
+                                        : snowLv >= SNOW_LEVEL.MEDIUM
+                                            ? 1.12
+                                            : 0.92;
+                    const trenchAlpha = snowLv >= SNOW_LEVEL.MAX
+                        ? 0.90
+                        : snowLv >= SNOW_LEVEL.DRIFT_TOWERING
+                            ? 0.88
+                            : snowLv >= SNOW_LEVEL.DRIFT_DEEP
+                                ? 0.85
+                                : snowLv >= SNOW_LEVEL.DRIFT_HIGH
+                                    ? 0.82
+                                    : snowLv >= SNOW_LEVEL.DRIFT
+                                        ? 0.78
+                                        : 0.72;
                     for (let sIdx = 0; sIdx < shiftIdx.length; sIdx++) {
                         const alongShift = shiftIdx[sIdx];
-                        const waveOff = isSlither && snowLv < SNOW_LEVEL.DRIFT
+                        const waveOff = isSlither && snowLv < SNOW_LEVEL.MEDIUM
                             ? Math.sin((i + sIdx * 0.5) * 1.3) * tsize * 0.08
                             : Math.sin((i + sIdx * 0.5) * 1.55) * tsize * 0.045;
                         const tx = Math.round(sx + ux * alongShift + nx * waveOff + (Math.random() - 0.5) * grid * 0.035);
@@ -1038,9 +1104,8 @@ export class TrailEngine {
                             if (!bloodySnowColor)
                                 continue;
                         }
-                        const subDelayMs = stepDelayMs > 0
-                            ? Math.max(1, stepDelayMs + (shiftIdx.length > 1 && sIdx === 1 ? 4 : 0))
-                            : 0;
+                        // Coalesce both sub-stamps of a single stride onto the SAME frame delay (0 extra GPU upload!)
+                        const subDelayMs = stepDelayMs > 0 ? Math.max(1, stepDelayMs) : 0;
                         driftTrenches.push(store.createStain({
                             t: STAIN.SMEAR,
                             x: tx,
@@ -1053,7 +1118,7 @@ export class TrailEngine {
                             e: surface,
                             ...(subDelayMs > 0 ? { d: subDelayMs } : {}),
                             ...tidProp,
-                            ...(activeLvl ? { lvl: activeLvl } : {})
+                            ...(carveLvl ? { lvl: carveLvl } : {})
                         }));
                     }
                     if (puffsOn && stepDelayMs === 0) {
@@ -1061,11 +1126,20 @@ export class TrailEngine {
                     }
                     continue;
                 }
-                // On snow (`m === 2`), soles do NOT track snow onto bare snowless floors:
-                // snow boot prints appear ONLY where snow actually lies
+                // On snow (`m === 2`), snow itself never tracks onto bare floors, while bloody soles
+                // gradually wipe off over several steps across light frost instead of vanishing on step 1!
                 if (m === 2) {
-                    this._soles.delete(doc.id);
-                    soles = null;
+                    if (soles && (soles.m || 0) === 0 && soles.steps > 0) {
+                        soles.steps = Math.max(0, soles.steps - 1);
+                        if (soles.steps <= 0) {
+                            this._soles.delete(doc.id);
+                            soles = null;
+                        }
+                    }
+                    else if (soles) {
+                        this._soles.delete(doc.id);
+                        soles = null;
+                    }
                     sole = { m: 2, c: ground.c, steps: 1, total: 1 };
                     fresh = true;
                 }
@@ -1076,7 +1150,7 @@ export class TrailEngine {
                     fresh = true;
                 }
             }
-            else if (soles && soles.steps > 0 && soles.m !== 2) {
+            else if (!snowOnly && soles && soles.steps > 0 && soles.m !== 2) {
                 stepWear = soles.steps / Math.max(1, soles.total);
                 soles.steps--;
                 sole = soles;
@@ -1199,7 +1273,7 @@ export class TrailEngine {
                 ...(fpSub > 0 ? { fp: fpSub } : {}),
                 ...(stepDelayMs > 0 ? { d: stepDelayMs } : {}),
                 ...(surf.tid ? { tid: surf.tid } : {}),
-                ...(activeLvl ? { lvl: activeLvl } : {})
+                ...((sole.m === 2 ? carveLvl : activeLvl) ? { lvl: sole.m === 2 ? carveLvl : activeLvl } : {})
             }));
         }
         this._footSide.set(doc.id, side);
@@ -1216,12 +1290,12 @@ export class TrailEngine {
         }
     }
     /** Bleeding trail for wounded tokens (smears + droplets along the path; wound depth drives density). */
-    bleedingTrail(doc, changes, options = {}) {
+    bleedingTrail(doc, changes, options = {}, { moveAction: moveActionOverride = null } = {}) {
         if (changes?.level && doc?.level && changes.level !== doc.level)
             return;
         if (!settingGet('bloodTrail', true))
             return;
-        const moveAction = resolveMoveAction(doc, changes, options);
+        const moveAction = moveActionOverride ?? resolveMoveAction(doc, changes, options);
         if (moveAction === 'teleport' || moveAction === 'jump')
             return; // no mid-air blood trail during teleports or jumps
         const token = doc.object;
@@ -1270,7 +1344,6 @@ export class TrailEngine {
         const step = grid * 0.75;
         const n = Math.min(12, Math.max(1, Math.round((dist / step) * (0.55 + depth * 0.45))));
         const stains = [];
-        const tintedSnow = new Map();
         const wt = worldTime();
         for (let i = 1; i <= n; i++) {
             const t = i / (n + 0.5);
@@ -1284,7 +1357,7 @@ export class TrailEngine {
             if (isWildCanvasActive() && isElevationAtWaterLevel(tElev, canvas.scene, activeLvl) && isWildCanvasWaterAt(canvas.scene, x, y, activeLvl)) {
                 continue;
             }
-            const absorbed = absorbBloodIntoSnow(store, x, y, tsize * 0.5, surf.e, hex, tintedSnow, activeLvl);
+            const absorbed = absorbBloodIntoSnow(store, x, y, tsize * 0.5, surf.e, hex, null, activeLvl);
             const sizeK = absorbed ? absorbed.sizeK : 1;
             const alphaK = absorbed ? absorbed.alphaK : 1;
             const stainColor = absorbed ? absorbed.color : hex;
@@ -1303,12 +1376,7 @@ export class TrailEngine {
                 ...(activeLvl ? { lvl: activeLvl } : {})
             }));
         }
-        if (tintedSnow.size) {
-            trampleSnowStains(store, tintedSnow, stains);
-            if (stains.length)
-                this._pushTrailOp(doc.id, x0, y0, stains);
-        }
-        else if (stains.length) {
+        if (stains.length) {
             store.add(stains);
             this._pushTrailOp(doc.id, x0, y0, stains);
         }

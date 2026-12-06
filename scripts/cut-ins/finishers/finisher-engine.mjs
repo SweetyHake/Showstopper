@@ -29,6 +29,7 @@ import { CanvasEffect } from '../../core/effect-manager.mjs';
 import { buildCloneBody, upgradeCloneBody, tokenTextureScale, ringScaleCorrection, isRingToken } from '../../general/token-ring.mjs';
 import { MODULE_ID } from '../../config.mjs';
 import { Rng } from '../../blood/rng.mjs';
+import { is3DCanvasActive, shake3DCamera, save3DCameraState, restore3DCameraState, focus3DCameraOnTokens, setToken3DVisible } from '../../integrations/levels-3d.mjs';
 // v7: blendMode is numeric; string 'add' is kept as a fallback for v8,
 // where the BLEND_MODES enum no longer exists.
 const ADD_BLEND = (typeof PIXI !== 'undefined' && PIXI.BLEND_MODES)
@@ -1372,6 +1373,9 @@ export class FinisherRunner {
     shake({ duration = 500, strength = 14 } = {}) {
         if (this._stopped)
             return;
+        if (is3DCanvasActive()) {
+            shake3DCamera(strength, duration);
+        }
         // clear any PREVIOUS shake offset before replacing the slot: the new shake
         // starts with its own lastX/lastY = 0, so an uncompensated remainder from the
         // old shake would stay baked into pivot until the next pan
@@ -1415,8 +1419,14 @@ export class FinisherRunner {
         // window (depth already 0 while pan is still moving and `saved` is alive),
         // a new claimant must inherit the PRE-zoom origin — snapshotting the mid-pan
         // pivot would park its own return halfway through the pull-back.
-        if (!_cameraSaved)
-            _cameraSaved = { x: stage.pivot.x, y: stage.pivot.y, s: stage.scale.x };
+        if (!_cameraSaved) {
+            _cameraSaved = {
+                x: stage.pivot.x,
+                y: stage.pivot.y,
+                s: stage.scale.x,
+                cam3d: is3DCanvasActive() ? save3DCameraState() : null
+            };
+        }
         _cameraDepth++;
         // count claims PER RUNNER: a boolean latch broke blackhole's double zoom
         // (the FIRST zoom's tail found the flag cleared by the second and silently
@@ -1425,7 +1435,12 @@ export class FinisherRunner {
         const target = Math.max(_cameraSaved.s, scale);
         // Choreographies often call zoomCamera() without await — animatePan rejections
         // must be swallowed on entry as well (matching the tail and _dispose).
-        await canvas.animatePan({ x: this.center.x, y: this.center.y, scale: target, duration: ms }).catch(() => { });
+        if (is3DCanvasActive()) {
+            await focus3DCameraOnTokens([this.token], { durationMs: ms, zoomScale: scale }).catch(() => { });
+        }
+        else {
+            await canvas.animatePan({ x: this.center.x, y: this.center.y, scale: target, duration: ms }).catch(() => { });
+        }
         if (holdMs)
             await this.wait(holdMs);
         // Climax shake must not be wiped out by the return pan: animatePan writes
@@ -1462,7 +1477,12 @@ export class FinisherRunner {
         try {
             if (!saved || !canvas?.stage)
                 return;
-            await canvas.animatePan({ x: saved.x, y: saved.y, scale: saved.s, duration: ms });
+            if (is3DCanvasActive() && saved.cam3d) {
+                await restore3DCameraState(saved.cam3d, ms);
+            }
+            else {
+                await canvas.animatePan({ x: saved.x, y: saved.y, scale: saved.s, duration: ms });
+            }
         }
         finally {
             if (_cameraDepth === 0 && _cameraSaved === saved)
@@ -1805,6 +1825,8 @@ export class FinisherRunner {
         }
         entry.owners.add(this);
         this._hiddenTokensById.set(id, token);
+        if (is3DCanvasActive())
+            setToken3DVisible(id, false);
         console.info(`showstopper | finisher ${this.effectId}: hide token ${id} (${entry.parts.length} parts)`);
     }
     /**
@@ -1835,6 +1857,8 @@ export class FinisherRunner {
             }
             catch { /* empty */ }
         }
+        if (is3DCanvasActive())
+            setToken3DVisible(id, true);
         console.info(`showstopper | finisher ${this.effectId}: restore token ${id}`);
     }
     /**
@@ -1869,6 +1893,8 @@ export class FinisherRunner {
                 }
                 catch { /* empty */ }
             }
+            if (is3DCanvasActive())
+                setToken3DVisible(id, false);
             try {
                 const items = globalThis.showstopper?.dynamicItems?.manager?._displays?.get?.(id);
                 if (items) {

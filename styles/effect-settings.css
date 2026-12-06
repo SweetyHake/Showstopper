@@ -416,11 +416,6 @@
   accent-color: var(--ss-accent);
 }
 
-.effect-settings-form .form-group.is-sub-field {
-  padding-left: 12px;
-  border-left: 2px solid var(--ss-color-border-soft);
-}
-
 .effect-settings-form .form-group.is-sub-disabled {
   opacity: 0.45;
   pointer-events: none;
@@ -484,4 +479,81 @@
   cursor: not-allowed;
   filter: none;
   transform: none;
+}
+
+/* Immersive Vision & Smooth UI config tabs & panels */
+.showstopper-app .sst-iv-form .tab-bar,
+.sst-iv-form .tab-bar {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  background: var(--ss-bg-primary);
+  border: 1px solid var(--ss-color-border);
+  border-radius: var(--ss-radius-md, 6px);
+}
+
+.showstopper-app .sst-iv-form .tab-btn,
+.showstopper-app .sst-iv-form .tab-btn:last-child,
+.sst-iv-form .tab-btn,
+.sst-iv-form .tab-btn:last-child {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--ss-radius-sm);
+  color: var(--ss-color-text-secondary);
+  font-size: var(--ss-font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.showstopper-app .sst-iv-form .tab-btn span,
+.sst-iv-form .tab-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.showstopper-app .sst-iv-form .tab-btn:hover,
+.sst-iv-form .tab-btn:hover {
+  color: var(--ss-color-text-emphatic);
+  background: var(--ss-color-surface-hover);
+}
+
+.showstopper-app .sst-iv-form .tab-btn.active,
+.showstopper-app .sst-iv-form .tab-btn.active:last-child,
+.sst-iv-form .tab-btn.active,
+.sst-iv-form .tab-btn.active:last-child {
+  background: var(--ss-color-surface);
+  border: 1px solid var(--ss-accent);
+  color: var(--ss-color-text-emphatic);
+  font-weight: 600;
+}
+
+.sst-iv-form .sst-iv-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sst-iv-form .sst-iv-panel.hidden {
+  display: none;
+}
+
+.sst-iv-form [data-iv-token-preview] {
+  background: var(--ss-color-surface);
+  border: 1px solid var(--ss-color-border);
+  color: var(--ss-color-text-emphatic);
+}
+
+.sst-iv-form [data-iv-token-preview].active {
+  background: var(--ss-accent);
+  border-color: var(--ss-accent);
+  color: var(--ss-accent-contrast);
 }

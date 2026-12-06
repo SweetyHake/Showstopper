@@ -12,7 +12,7 @@
  * Automatic finisher playback when HP drops to 0 (`midi-qol.RollComplete`) is provided by
  * the `showstopper-plus` expansion module.
  */
-import { aaDefersAttackToDamage, classifyItemAttack, deferAttackForDamageRoll, flushUnclaimedAATicketsForToken, getAnimSettings, isDnd5e, isFirearmItem, resolveToken, determineMissState, midiTriggerActive, playAttackAnimation } from "./attack.mjs";
+import { aaDefersAttackToDamage, aaSyncActive, classifyItemAttack, deferAttackForDamageRoll, flushUnclaimedAATicketsForToken, getAnimSettings, isDnd5e, isFirearmItem, resolveToken, determineMissState, midiTriggerActive, playAttackAnimation, waitForAATicket } from "./attack.mjs";
 function midiActive() {
     return game.modules.get("midi-qol")?.active ?? false;
 }
@@ -74,6 +74,10 @@ Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
             activity: workflow.activity
         });
         return;
+    }
+    if (aaSyncActive(settings)) {
+        // Allow AA's async `dnd5e.rollAttackV2` handler to finish registering its deferral ticket
+        await waitForAATicket(attacker.id, 120);
     }
     // Deliberate await: callMidiHooks awaits handlers so midi's damage phase
     // (autoRollDamage) and subsequent hooks start AFTER the cinematic, not on top of it.
