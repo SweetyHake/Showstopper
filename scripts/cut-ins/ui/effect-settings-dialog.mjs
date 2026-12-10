@@ -164,8 +164,7 @@ export class EffectSettingsDialog extends HandlebarsApplicationMixin(Application
             volumeRange.addEventListener('input', () => {
                 if (this.#previewSound) {
                     try {
-                        const interfaceVolume = game.settings.get("core", "globalInterfaceVolume") ?? 0.5;
-                        this.#previewSound.volume = parseFloat(volumeRange.value) * interfaceVolume;
+                        this.#previewSound.volume = parseFloat(volumeRange.value);
                     }
                     catch (e) { }
                 }
@@ -323,10 +322,11 @@ export class EffectSettingsDialog extends HandlebarsApplicationMixin(Application
         try {
             const volumeRange = this.element.querySelector('input[name="soundVolume"]');
             const volume = volumeRange ? parseFloat(volumeRange.value) : 0.8;
-            const interfaceVolume = game.settings.get("core", "globalInterfaceVolume") ?? 0.5;
+            if (!(volume > 0))
+                return;
             this.#previewSound = await foundry.audio.AudioHelper.play({
                 src: soundPath,
-                volume: volume * interfaceVolume,
+                volume,
                 autoplay: true,
                 loop: false
             }, false);

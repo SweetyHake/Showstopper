@@ -718,10 +718,15 @@ export function queryBoundlessWarmLights(levelId = null) {
             const lsLid = d.level ?? ls.level ?? keyLid ?? null;
             if (curLid && lsLid && lsLid !== curLid)
                 continue;
-            if (!isWarmHeatLight(d.color, d.animation?.type))
+            const animType = String(d.animation?.type || '').toLowerCase();
+            if (!isWarmHeatLight(d.color, animType))
                 continue;
+            const isFlame = animType === 'torch' || animType === 'flame' || animType === 'sunburst';
             const r = Number(d.bright) || (Number(d.dim) || 0) * 0.45;
             if (!(r > 20))
+                continue;
+            const heatR = isFlame ? Math.min(grid * 1.65, r * 0.42) : Math.min(grid * 0.65, r * 0.16);
+            if (!(heatR >= 24))
                 continue;
             const x = Number(d.x ?? ls.x) || 0;
             const y = Number(d.y ?? ls.y) || 0;
@@ -732,7 +737,7 @@ export function queryBoundlessWarmLights(levelId = null) {
                 if (sep < 0 && curLid)
                     emittedLightKeys.add(`${curLid}::${dynKeyStr}`);
             }
-            out.push({ x, y, radius: Math.min(r, grid * 3.5), elev: Number(d.elevation ?? ls.elevation) || 0, lvl: lsLid ?? curLid });
+            out.push({ x, y, radius: heatR, elev: Number(d.elevation ?? ls.elevation) || 0, lvl: lsLid ?? curLid, isFlame });
             if (out.length >= 24)
                 return out;
         }
@@ -776,17 +781,23 @@ export function queryBoundlessWarmLights(levelId = null) {
                     const y = Number(v.y) || 0;
                     if (x < vp.x0 || x > vp.x1 || y < vp.y0 || y > vp.y1)
                         continue;
-                    if (!isWarmHeatLight(v.color, v.anim))
+                    const animType = String(v.anim || '').toLowerCase();
+                    if (!isWarmHeatLight(v.color, animType))
                         continue;
+                    const isFlame = animType === 'torch' || animType === 'flame' || animType === 'sunburst';
                     const r = (Number(v.bright) || 0) * pxPerUnit;
                     if (!(r > 20))
+                        continue;
+                    const heatR = isFlame ? Math.min(grid * 1.65, r * 0.42) : Math.min(grid * 0.65, r * 0.16);
+                    if (!(heatR >= 24))
                         continue;
                     out.push({
                         x,
                         y,
-                        radius: Math.min(r, grid * 3.5),
+                        radius: heatR,
                         elev: Number(v.elevation) || 0,
-                        lvl: lid
+                        lvl: lid,
+                        isFlame
                     });
                 }
                 else {
@@ -799,17 +810,23 @@ export function queryBoundlessWarmLights(levelId = null) {
                     const brightUnits = Number(Array.isArray(l) ? l[3] : (l.bright ?? l.config?.bright)) || 0;
                     const color = Array.isArray(l) ? l[4] : (l.color ?? l.config?.color);
                     const anim = Array.isArray(l) ? l[6] : (l.anim ?? l.animation?.type ?? l.config?.animation?.type);
-                    if (!isWarmHeatLight(color, anim))
+                    const animType = String(anim || '').toLowerCase();
+                    if (!isWarmHeatLight(color, animType))
                         continue;
+                    const isFlame = animType === 'torch' || animType === 'flame' || animType === 'sunburst';
                     const r = brightUnits * pxPerUnit;
                     if (!(r > 20))
+                        continue;
+                    const heatR = isFlame ? Math.min(grid * 1.65, r * 0.42) : Math.min(grid * 0.65, r * 0.16);
+                    if (!(heatR >= 24))
                         continue;
                     out.push({
                         x,
                         y,
-                        radius: Math.min(r, grid * 3.5),
+                        radius: heatR,
                         elev: Number(Array.isArray(l) ? l[7] : l.elevation) || 0,
-                        lvl: lid
+                        lvl: lid,
+                        isFlame
                     });
                 }
             }

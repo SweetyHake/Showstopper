@@ -20,6 +20,42 @@
           "endings": "Endings",
           "finishers": "Finishers"
         },
+        "finisherGroups": {
+          "physical": "Physical Damage",
+          "ranged": "Ranged Weapons",
+          "elemental": "Elemental Damage",
+          "arcane": "Arcane Damage",
+          "special": "Special"
+        },
+        "finisherTags": {
+          "slashing": "Slashing",
+          "piercing": "Piercing",
+          "bludgeoning": "Bludgeoning",
+          "fire": "Fire",
+          "cold": "Cold",
+          "thunder": "Thunder",
+          "lightning": "Lightning",
+          "acid": "Acid",
+          "poison": "Poison",
+          "force": "Force",
+          "radiant": "Radiant",
+          "necrotic": "Necrotic",
+          "psychic": "Psychic",
+          "swords": "Swords",
+          "daggers": "Daggers",
+          "axes": "Axes",
+          "thrown": "Thrown",
+          "starward": "Swords",
+          "executioner": "Two-Handed",
+          "flurry": "One-Handed",
+          "fall": "Falling",
+          "volley": "Bows & Crossbows",
+          "deadeye": "Pistols",
+          "buckshot": "Shotguns",
+          "sniper": "Rifles",
+          "blackhole": "Void",
+          "glitch": "Digital"
+        },
         "dangerLevels": {
           "harmless": "Harmless",
           "minor": "Minor Threat",
@@ -358,13 +394,125 @@
               "subtitle": "LET THE DICE FALL"
             }
           }
+        },
+        "chronicle": {
+          "name": "Party Chronicle",
+          "description": "High-fantasy campaign recap opening with poster dossiers, titles, and signature deeds",
+          "requiresSystem": "Requires D&D 5e",
+          "alreadyPlaying": "Party Chronicle is already playing",
+          "noData": "No character statistics available for the chronicle",
+          "defaultCampaign": "Chronicle of Heroes",
+          "settings": {
+            "slideDuration": "Slide Duration",
+            "slideDurationHint": "Display duration for each hero dossier",
+            "campaignTitle": "Campaign Title",
+            "campaignTitleHint": "Leave empty to use the current world title",
+            "showGroupFinale": "Party Lineup Finale",
+            "showGroupFinaleHint": "Close the opening with all hero portraits standing together"
+          },
+          "slides": {
+            "intro": {
+              "kicker": "Chronicle of the Party",
+              "subtitle": "Their deeds echo across the realm",
+              "duoLabel": "Proven Bond",
+              "duoJoin": "{a} and {b}"
+            },
+            "group": {
+              "title": "The Story Continues",
+              "subtitle": "A new chapter begins"
+            }
+          },
+          "metrics": {
+            "damage": "Damage",
+            "healing": "Healing",
+            "kills": "Defeated",
+            "taken": "Taken",
+            "spells": "Spells",
+            "crits": "Crits",
+            "skills": "Checks",
+            "saves": "Saves"
+          },
+          "signature": {
+            "maxHit": "Record Strike",
+            "favoriteSpell": "Signature Spell",
+            "revives": "Allies Saved",
+            "nat20": "Natural 20s"
+          }
+        },
+        "roster": {
+          "name": "Tactical Roster",
+          "description": "High-energy anime JRPG opening with combat cards, a 6-axis radar chart, and a team cut-in",
+          "requiresSystem": "Requires D&D 5e",
+          "alreadyPlaying": "Tactical Roster is already playing",
+          "noData": "No character statistics available for the roster",
+          "settings": {
+            "slideDuration": "Card Duration",
+            "slideDurationHint": "Display duration for each hero combat card",
+            "showRadar": "Combat Radar",
+            "showRadarHint": "Display the 6-axis combat profile chart on hero cards",
+            "showSlashFinale": "Team Cut-In Finale",
+            "showSlashFinaleHint": "Close with all heroes framed in a single diagonal showcase"
+          },
+          "slides": {
+            "intro": {
+              "kicker": "Battle Formation",
+              "title": "Party Roster"
+            },
+            "finale": {
+              "title": "Ready for Battle",
+              "subtitle": "Roll Initiative"
+            }
+          },
+          "axes": {
+            "offense": "Offense",
+            "defense": "Defense",
+            "magic": "Magic",
+            "support": "Support",
+            "utility": "Skill",
+            "luck": "Luck"
+          },
+          "metrics": {
+            "accuracy": "Accuracy",
+            "maxHit": "Max Hit",
+            "damage": "Damage",
+            "healing": "Healing",
+            "kills": "Kills",
+            "nat20": "Nat 20",
+            "spells": "Spells"
+          }
         }
       },
       "ending": {
         "skip": "Skip",
+        "statsDisabled": "Statistics tracking is disabled",
+        "statsPeriod": "Statistics Period",
+        "statsPeriodHint": "Use current session or all-time campaign statistics",
+        "controls": {
+          "prev": "Previous slide",
+          "pause": "Pause",
+          "resume": "Resume",
+          "next": "Next slide"
+        },
+        "audio": {
+          "soundSource": "Sound Source",
+          "soundSourceHint": "Choose default track, built-in synth, custom file, or silence",
+          "sources": {
+            "default": "Default",
+            "synth": "Built-in Synth",
+            "custom": "Custom File",
+            "none": "None (Silent)"
+          },
+          "duckMusic": "Duck Background Music",
+          "duckMusicHint": "Smoothly lower Foundry playlist volume while playing",
+          "loopSound": "Loop Music",
+          "loopSoundHint": "Loop the soundtrack if credits run longer than the track",
+          "enableSlideSfx": "Slide Sound Effects",
+          "enableSlideSfxHint": "Procedural accents for slide transitions, MVP, and title reveals"
+        },
         "tbc": {
           "name": "To Be Continued",
           "description": "Sepia freeze-frame cliffhanger ending with classic arrow banner and cast credits",
+          "bannerText": "TO BE CONTINUED",
           "gameMaster": "Game Master",
           "asRole": "As",
           "andManyOthers": "...and many others",
@@ -444,7 +592,7 @@
             "attacks": "Attacks",
             "crits": "Crits",
             "skills": "Skills",
-            "saves": "Saves",
+            "saves": "Saving Throws",
             "taken": "Damage Taken",
             "none": "none",
             "mainTitle": "Main Title",
@@ -452,6 +600,40 @@
             "kills": "kills",
             "downs": "downs",
             "skillChecks": "checks"
+          },
+          "units": {
+            "damage": {
+              "one": "DMG",
+              "many": "DMG"
+            },
+            "kills": {
+              "one": "kill",
+              "many": "kills"
+            },
+            "healing": {
+              "one": "HP",
+              "many": "HP"
+            },
+            "downs": {
+              "one": "down",
+              "many": "downs"
+            },
+            "spells": {
+              "one": "spell",
+              "many": "spells"
+            },
+            "skillChecks": {
+              "one": "check",
+              "many": "checks"
+            },
+            "taken": {
+              "one": "DMG",
+              "many": "DMG"
+            },
+            "saves": {
+              "one": "save",
+              "many": "saves"
+            }
           },
           "slides": {
             "intro": {
@@ -464,10 +646,6 @@
             "roles": {
               "title": "Roles & Rewards",
               "subtitle": "Main and mini titles for standout plays"
-            },
-            "miniTitles": {
-              "title": "Little Triumphs",
-              "subtitle": "Memorable achievements from the session"
             },
             "damage": {
               "title": "Damage Rankings",
@@ -488,7 +666,11 @@
             "overview": {
               "title": "Session Overview",
               "subtitle": "At a glance",
-              "footer": "Data tracked for {0} characters"
+              "footer": "Data tracked for {0} characters",
+              "charOne": "character",
+              "charFew": "characters",
+              "charMany": "characters",
+              "footerTpl": "Data tracked for {count} {unit}"
             },
             "finale": {
               "title": "Curtain Call",
@@ -510,30 +692,245 @@
             "spellbook": {
               "title": "Party Grimoire",
               "subtitle": "The session's favorite spells"
+            },
+            "taken": {
+              "title": "Under Fire",
+              "subtitle": "Who weathered the heaviest enemy assault"
+            },
+            "elements": {
+              "title": "Elements of Battle",
+              "subtitle": "How the party brought down their foes"
+            },
+            "saves": {
+              "title": "Iron Resolve",
+              "subtitle": "Saving throws braved by the party"
+            },
+            "synergy": {
+              "title": "Synergy and Duo",
+              "subtitle": "Strength of United Allies"
             }
           }
         },
-        "heroes": {
-          "name": "Heroes' Titles",
-          "description": "End-of-session party showcase with stat-based titles",
+        "awards": {
+          "name": "Awards Ceremony",
+          "description": "Gala session awards with a Top 3 podium, dramatic nomination reveals, comedy honors, and MVP",
           "requiresSystem": "Requires D&D 5e",
-          "alreadyPlaying": "Already playing",
-          "noData": "No session data yet",
+          "alreadyPlaying": "Awards Ceremony is already playing",
+          "noData": "No statistics recorded for the awards ceremony",
           "settings": {
-            "slideDuration": "Slide Duration",
-            "slideDurationHint": "Duration of each character slide",
-            "showDescriptions": "Title Descriptions",
-            "showDescriptionsHint": "Flavor text under each title"
+            "slideDuration": "Stage Duration",
+            "slideDurationHint": "Display duration for each ceremony stage",
+            "showPodium": "Champions Podium",
+            "showPodiumHint": "Display the podium for top session contributors",
+            "showFunAwards": "Comedy Nominations",
+            "showFunAwardsHint": "Include light-hearted unlucky and mischievous awards"
           },
           "slides": {
-            "intro": {
-              "title": "Session Report",
-              "subtitle": "HEROES OF THE NIGHT"
+            "open": {
+              "kicker": "Grand Ceremony",
+              "title": "Session Awards",
+              "subtitle": "Honoring the heroes of the night"
             },
-            "finale": {
-              "title": "Thank You for Playing",
-              "subtitle": "UNTIL NEXT TIME"
+            "podium": {
+              "title": "Hall of Champions",
+              "subtitle": "Top contributors of the adventure"
+            },
+            "nominations": {
+              "kicker": "Official Nomination",
+              "title": "Session Honors"
+            },
+            "fun": {
+              "kicker": "Special Mention",
+              "title": "Moments of Mischief"
+            },
+            "mvp": {
+              "kicker": "Grand Prize",
+              "title": "Session MVP"
+            },
+            "gala": {
+              "title": "Walk of Fame",
+              "subtitle": "Until the next chapter"
+            },
+            "duo": {
+              "kicker": "Team Honor",
+              "title": "Duo of the Session",
+              "subtitle": "Unstoppable Pair of the Night"
             }
+          },
+          "nominations": {
+            "blade": "Blade of the Session",
+            "executioner": "Decisive Strike",
+            "guardian": "Keeper of Life",
+            "arcanist": "Master of Arcana",
+            "lucky": "Favored by Fate",
+            "virtuoso": "Master of Craft",
+            "jinxed": "Magnet for Disaster",
+            "floorInspector": "Brink of Defeat"
+          }
+        },
+        "postmatch": {
+          "name": "Post-Match Summary",
+          "description": "Tactical after-action scoreboard with accuracy, damage elements, session records, and party medals",
+          "requiresSystem": "Requires D&D 5e",
+          "alreadyPlaying": "Post-Match Summary is already playing",
+          "noData": "No combat data recorded for the summary",
+          "elementsTitle": "Damage Element Distribution",
+          "settings": {
+            "slideDuration": "Panel Duration",
+            "slideDurationHint": "Display duration for each tactical panel",
+            "showAccuracy": "Combat Efficiency",
+            "showAccuracyHint": "Display accuracy, average d20, and saving throw rates",
+            "showDamageTypes": "Damage Elements",
+            "showDamageTypesHint": "Display party damage breakdown by element type"
+          },
+          "slides": {
+            "scoreboard": {
+              "kicker": "After Action Report",
+              "title": "Party Scoreboard"
+            },
+            "efficiency": {
+              "kicker": "Performance Metrics",
+              "title": "Combat Efficiency"
+            },
+            "highlights": {
+              "kicker": "Session Highlights",
+              "title": "Records and Elements"
+            },
+            "medals": {
+              "kicker": "Distinctions Earned",
+              "title": "Party Medals"
+            }
+          },
+          "columns": {
+            "hero": "Hero",
+            "damage": "Damage",
+            "kills": "Kills",
+            "healing": "Healing",
+            "crits": "Crits / 20",
+            "fails": "1s / Downs",
+            "accuracy": "Accuracy",
+            "saves": "Saves",
+            "avgD20": "Avg d20",
+            "maxHit": "Max Hit",
+            "taken": "Taken"
+          },
+          "highlights": {
+            "maxHit": "Strongest Strike",
+            "hitStreak": "Longest Hit Streak",
+            "bestCheck": "Highest Check",
+            "revives": "Allies Saved",
+            "finishers": "Finishers Executed",
+            "nat20": "Most Natural 20s"
+          }
+        },
+        "grimoire": {
+          "name": "Pages of the Grimoire",
+          "description": "Atmospheric parchment chronicle book with wax title seals, hero spreads, and chronicler signature",
+          "requiresSystem": "Requires D&D 5e",
+          "alreadyPlaying": "Grimoire chronicle is already open",
+          "noData": "No chronicle entries available",
+          "defaultWorld": "Campaign Chronicle",
+          "settings": {
+            "slideDuration": "Spread Duration",
+            "slideDurationHint": "Reading time for each open book spread",
+            "showDamageBreakdown": "Arcana and Elements",
+            "showDamageBreakdownHint": "Include top spells and damage types in the chapter summary",
+            "showGMSignature": "Chronicler Signature",
+            "showGMSignatureHint": "Sign the final seal page with the Game Master name"
+          },
+          "slides": {
+            "cover": {
+              "title": "Pages of the Grimoire",
+              "subtitle": "Inscribed for posterity"
+            },
+            "chapter": {
+              "title": "Chronicle of Deeds",
+              "arcanaTitle": "Arcana and Elements"
+            },
+            "spread": {
+              "momentsTitle": "Memorable Moments"
+            },
+            "seal": {
+              "title": "Chapter Sealed",
+              "subtitle": "Until the next page turns",
+              "chronicler": "Chronicler"
+            }
+          },
+          "deeds": {
+            "damage": "Damage inflicted",
+            "kills": "Foes felled",
+            "healing": "HP restored",
+            "spells": "Spells woven",
+            "nat20": "Triumphs of fate",
+            "downs": "Brushes with death"
+          },
+          "notes": {
+            "damage": "Damage dealt",
+            "kills": "Foes vanquished",
+            "healing": "HP healed",
+            "spells": "Spells cast",
+            "taken": "Wounds endured",
+            "nat20": "Natural 20s",
+            "saves": "Saves succeeded",
+            "hottestRound": "Turning Point Round",
+            "synergyDuo": "Battle Bond",
+            "nemesis": "Sworn Foe",
+            "vendetta": "Vendetta Fulfilled"
+          },
+          "moments": {
+            "champion": "Foremost Hero",
+            "fortune": "Favored by Fate",
+            "slayer": "Final Blows",
+            "mender": "Keeper of Life"
+          }
+        },
+        "synergy": {
+          "newRecord": "New Personal Record",
+          "newRecordShort": "Record",
+          "duoTitle": "Session Duo",
+          "supportMvp": "Unsung Support",
+          "supportImpactTag": "Team Impact",
+          "nemesisLabel": "Nemesis",
+          "vendettaLabel": "Vendetta Claimed",
+          "hottestRoundTitle": "Turning Point Round",
+          "roundNum": "Round {round}",
+          "roundDamage": "{value} damage",
+          "roundHealing": "{value} healing",
+          "roundDowns": "{value} downs",
+          "roundKills": "{value} kills",
+          "roundCrits": "{value} crits",
+          "karmaTitle": "Dice Karma",
+          "karma": {
+            "doubleNat20": "Double 20s",
+            "doubleNat1": "Double 1s",
+            "stolenCrits": "Stolen Crits",
+            "disadvCrits": "Disadvantage Crits",
+            "advTurnedMissToHit": "Saved by Advantage",
+            "disadvTurnedHitToMiss": "Blocked by Disadvantage"
+          },
+          "records": {
+            "maxHit": "Max Strike",
+            "maxHeal": "Max Healing",
+            "bestHitStreak": "Hit Streak",
+            "bestCritStreak": "Crit Streak",
+            "bestNat20Streak": "Nat 20 Streak",
+            "maxTaken": "Max Damage Endured"
+          },
+          "facts": {
+            "heals": "Heals",
+            "revives": "Revives",
+            "buffs": "Buffs",
+            "clutchAdv": "Clutch Advantage",
+            "clutchAdvGiven": "Clutch Advantage",
+            "clutchAdvDamage": "Advantage Damage",
+            "bonusHitsGiven": "Bonus Hits",
+            "bonusSaves": "Saved Rolls",
+            "bonusSavesGiven": "Saved Rolls",
+            "disadvBlocks": "Blocked Strikes",
+            "disadvBlocksGiven": "Blocked Strikes",
+            "tempHpSaves": "Temp HP Saves",
+            "tempHpAbsorbed": "Temp HP Absorbed",
+            "comboKills": "Combo Kills"
           }
         }
       },
@@ -723,6 +1120,7 @@
           "title": "Unlucky",
           "desc": "The dice have a personal grudge",
           "chip": "Fumbles",
+          "chipNat1": "Nat 1",
           "titleAlt": [
             "Dice-Cursed",
             "Enemy of RNG"
@@ -933,13 +1331,886 @@
           "participant": {
             "title": "Participant",
             "desc": "Took part in the session"
+          },
+          "bossKillMini": {
+            "title": "Boss Slayer",
+            "desc": "Brought down a major boss enemy"
+          },
+          "finisherMini": {
+            "title": "Showstopper",
+            "desc": "Triggered a cinematic finisher"
+          },
+          "reviverMini": {
+            "title": "Back from Zero",
+            "desc": "Revived an ally from 0 HP"
+          },
+          "multiKillMini": {
+            "title": "Multi-Kill",
+            "desc": "Defeated two or more foes in one turn"
+          },
+          "maxHitMini": {
+            "title": "Heavy Hitter",
+            "desc": "Dealt 35 or more damage in a single hit"
+          },
+          "hotStreakMini": {
+            "title": "Hot Streak",
+            "desc": "Landed a hot streak of consecutive rolls"
+          },
+          "clutchMini": {
+            "title": "Clutch Moment",
+            "desc": "Succeeded right on the target DC or AC"
+          },
+          "highCircleMini": {
+            "title": "High Arcana",
+            "desc": "Cast a 4th-level or higher spell"
+          },
+          "summonerMini": {
+            "title": "Summon's Aid",
+            "desc": "A summoned ally made an impact"
+          },
+          "dodgerMini": {
+            "title": "Nimble",
+            "desc": "Dodged three or more enemy attacks"
+          },
+          "mitigatorMini": {
+            "title": "Resilient",
+            "desc": "Mitigated 20 or more damage"
+          },
+          "overkillMini": {
+            "title": "Overkill",
+            "desc": "Dealt heavy excess damage on a kill"
+          },
+          "friendlyFireMini": {
+            "title": "Crossfire",
+            "desc": "Accidentally damaged an ally"
+          },
+          "untouchedMini": {
+            "title": "Unscathed",
+            "desc": "Contributed without taking damage"
+          },
+          "conditionMini": {
+            "title": "Hexer",
+            "desc": "Inflicted two or more conditions"
+          },
+          "firstInitMini": {
+            "title": "First Strike",
+            "desc": "Acted first in combat initiative"
+          },
+          "reactionMini": {
+            "title": "Quick Reflex",
+            "desc": "Used two or more reactions"
+          },
+          "potionMini": {
+            "title": "Well Stocked",
+            "desc": "Used two or more consumables"
+          },
+          "doubleTwentyMini": {
+            "title": "Double 20",
+            "desc": "Rolled twin natural 20s with advantage"
+          },
+          "doubleOneMini": {
+            "title": "Double 1",
+            "desc": "Rolled twin natural 1s with advantage"
+          },
+          "vendettaMini": {
+            "title": "Vendetta",
+            "desc": "Rose from 0 HP and finished the foe who downed them"
+          },
+          "disadvCritMini": {
+            "title": "Disadv. Crit",
+            "desc": "Landed a critical hit through disadvantage"
+          },
+          "twoFailsMini": {
+            "title": "Two Fails Deep",
+            "desc": "Survived after suffering two death save failures"
+          },
+          "newRecordMini": {
+            "title": "New Record",
+            "desc": "Beat a personal campaign record"
+          },
+          "tempHpSaveMini": {
+            "title": "Temp HP Save",
+            "desc": "Temporary HP prevented an ally from dropping to 0 HP"
+          },
+          "stolenCritMini": {
+            "title": "Stolen Crit",
+            "desc": "Had a natural 20 erased by disadvantage"
+          },
+          "brinkMini": {
+            "title": "On the Brink",
+            "desc": "Survived a hit with 1 to 3 HP left"
+          },
+          "clutchAdvMini": {
+            "title": "Clutch Setup",
+            "desc": "Granted advantage that turned a miss into a hit"
+          },
+          "bonusSaveMini": {
+            "title": "Clutch Buff",
+            "desc": "Bonus or aura turned an ally's failure into success"
+          },
+          "disadvBlockMini": {
+            "title": "Hit Disrupted",
+            "desc": "Imposed disadvantage that stopped an enemy strike"
           }
+        },
+        "oneShotWonder": {
+          "title": "Devastator",
+          "titleAlt": [
+            "Thunderstrike",
+            "Hammer of Fate"
+          ],
+          "desc": "Landed the single most devastating blow in the party",
+          "descAlt": [
+            "One strike was enough to turn the tide"
+          ],
+          "chip": "Max Hit"
+        },
+        "showstopper": {
+          "title": "Showstopper",
+          "titleAlt": [
+            "Arena Star",
+            "Master of Finales"
+          ],
+          "desc": "Ended battles with unforgettable cinematic finishers",
+          "descAlt": [
+            "Every final blow deserved an encore"
+          ],
+          "chip": "Finishers"
+        },
+        "bossSlayer": {
+          "title": "Titan Slayer",
+          "titleAlt": [
+            "Monster Bane",
+            "Boss Breaker"
+          ],
+          "desc": "Personally brought down the deadliest foe on the field",
+          "descAlt": [
+            "The bigger the threat, the steadier their strike"
+          ],
+          "chip": "Bosses Slain"
+        },
+        "lifesaver": {
+          "title": "Lifesaver",
+          "titleAlt": [
+            "Beacon in the Dark",
+            "Soul Keeper"
+          ],
+          "desc": "Pulled fallen allies back from the brink of death",
+          "descAlt": [
+            "Refused to let death claim a single companion"
+          ],
+          "chip": "Revives"
+        },
+        "untouchable": {
+          "title": "Untouchable",
+          "titleAlt": [
+            "Ghost Step",
+            "Fleet Wind"
+          ],
+          "desc": "Fought through the fray without taking a single scratch",
+          "descAlt": [
+            "Every enemy swing cut nothing but air"
+          ],
+          "chip": "Dodges",
+          "chipDealt": "Unscathed Damage"
+        },
+        "immortal": {
+          "title": "Immortal",
+          "titleAlt": [
+            "Unkillable",
+            "Party Phoenix"
+          ],
+          "desc": "Fell again and again, yet kept rising back into the fight",
+          "descAlt": [
+            "Death tried to claim them and gave up first"
+          ],
+          "chip": "Downs"
+        },
+        "summonCommander": {
+          "title": "Master of Summons",
+          "titleAlt": [
+            "Spirit Commander",
+            "Pack Leader"
+          ],
+          "desc": "Their conjured allies turned the course of battle",
+          "descAlt": [
+            "Never steps onto the battlefield alone"
+          ],
+          "chip": "Summon Impact"
+        },
+        "archmage": {
+          "title": "Archmage",
+          "titleAlt": [
+            "High Arcanist",
+            "Master of High Circles"
+          ],
+          "desc": "Unleashed high-level spells that reshaped the battle",
+          "descAlt": [
+            "The weave itself bent to their command"
+          ],
+          "chip": "Highest Spell"
+        },
+        "multiKiller": {
+          "title": "Reaper of Ranks",
+          "titleAlt": [
+            "Whirlwind",
+            "Crowd Breaker"
+          ],
+          "desc": "Cut down multiple enemies in a single turn",
+          "descAlt": [
+            "One flash of steel and the enemy line collapsed"
+          ],
+          "chip": "Multi-Kills"
+        },
+        "hotStreak": {
+          "title": "Unstoppable Streak",
+          "titleAlt": [
+            "On Fire",
+            "In the Zone"
+          ],
+          "desc": "Strung together a breathtaking streak of clutch rolls",
+          "descAlt": [
+            "Once momentum kicked in, nothing could slow them down"
+          ],
+          "chip": "Best Streak"
+        },
+        "ironBastion": {
+          "title": "Iron Bastion",
+          "titleAlt": [
+            "Stone Fortress",
+            "Unbroken Wall"
+          ],
+          "desc": "Shrugged off huge amounts of damage with resistances and wards",
+          "descAlt": [
+            "Enemy blows broke against them like waves on stone"
+          ],
+          "chip": "Mitigated"
+        },
+        "clutchMaster": {
+          "title": "Clutch Master",
+          "titleAlt": [
+            "Razor's Edge",
+            "Pinpoint"
+          ],
+          "desc": "Hit the exact target number when it mattered most",
+          "descAlt": [
+            "Always delivered on the very edge of success"
+          ],
+          "chip": "Clutch Rolls"
+        },
+        "shadowDancer": {
+          "title": "Shadow Dancer",
+          "titleAlt": [
+            "Evasion Master",
+            "Phantom Step"
+          ],
+          "desc": "Slipped past enemy strikes with effortless grace",
+          "descAlt": [
+            "Blades and arrows missed by a hair's breadth"
+          ],
+          "chip": "Dodges"
+        },
+        "overkillKing": {
+          "title": "Master of Overkill",
+          "titleAlt": [
+            "No Half Measures",
+            "Double Tap"
+          ],
+          "desc": "Dealt the most excess damage to already doomed foes",
+          "descAlt": [
+            "Made absolutely sure the enemy stayed down"
+          ],
+          "chip": "Overkill"
+        },
+        "friendlyFire": {
+          "title": "Hazard to Allies",
+          "titleAlt": [
+            "Friendly Fire",
+            "Blast Radius"
+          ],
+          "desc": "Caught allies in the crossfire during the heat of battle",
+          "descAlt": [
+            "They did warn everyone not to stand near the monsters"
+          ],
+          "chip": "Friendly Fire"
+        },
+        "firstBloodHunter": {
+          "title": "First Blood",
+          "titleAlt": [
+            "Vanguard",
+            "Tone Setter"
+          ],
+          "desc": "Claimed the opening kill of the fight",
+          "descAlt": [
+            "Set the pace of battle from the very first strike"
+          ],
+          "chip": "First Bloods"
+        },
+        "expandedCritMaster": {
+          "title": "Lethal Precision",
+          "titleAlt": [
+            "Weakpoint Hunter",
+            "Keen Edge"
+          ],
+          "desc": "Landed critical hits even without a natural 20",
+          "descAlt": [
+            "Did not need a 20 on the d20 to strike true"
+          ],
+          "chip": "Expanded Crits"
+        },
+        "arcaneOverload": {
+          "title": "Overcharger",
+          "titleAlt": [
+            "Full Power",
+            "Spell Amplifier"
+          ],
+          "desc": "Upcast spells with higher slots more than anyone else",
+          "descAlt": [
+            "Never held back a higher slot when more power fit"
+          ],
+          "chip": "Upcasts"
+        },
+        "pyromancer": {
+          "title": "Pyromancer",
+          "titleAlt": [
+            "Flame Lord",
+            "Spark of Wrath"
+          ],
+          "desc": "Turned the battlefield into a roaring sea of fire",
+          "descAlt": [
+            "Left nothing but ash in their wake"
+          ],
+          "chip": "Fire Damage"
+        },
+        "frostborn": {
+          "title": "Frostborn",
+          "titleAlt": [
+            "Heart of Ice",
+            "Winter's Breath"
+          ],
+          "desc": "Froze enemies solid with relentless cold",
+          "descAlt": [
+            "Brought bitter winter straight into combat"
+          ],
+          "chip": "Cold Damage"
+        },
+        "stormcaller": {
+          "title": "Stormcaller",
+          "titleAlt": [
+            "Thunderlord",
+            "Sky's Fury"
+          ],
+          "desc": "Struck foes with crackling lightning and roaring thunder",
+          "descAlt": [
+            "The tempest answered every call"
+          ],
+          "chip": "Storm Damage"
+        },
+        "lightbringer": {
+          "title": "Lightbringer",
+          "titleAlt": [
+            "Dawnblade",
+            "Sacred Radiance"
+          ],
+          "desc": "Burned away the darkness with blazing radiant power",
+          "descAlt": [
+            "Pure light left the enemy nowhere to hide"
+          ],
+          "chip": "Radiant Damage"
+        },
+        "soulreaper": {
+          "title": "Soulreaper",
+          "titleAlt": [
+            "Herald of Wither",
+            "Shadow Whisper"
+          ],
+          "desc": "Drained foes dry with relentless necrotic energy",
+          "descAlt": [
+            "Enemy vitality faded before their eyes"
+          ],
+          "chip": "Necrotic Damage"
+        },
+        "mindbreaker": {
+          "title": "Mindbreaker",
+          "titleAlt": [
+            "Psionic Blade",
+            "Echo of Thought"
+          ],
+          "desc": "Shattered foes with focused psychic power",
+          "descAlt": [
+            "No armor can block a strike to the mind"
+          ],
+          "chip": "Psychic Damage"
+        },
+        "sharpshooter": {
+          "title": "Deadeye",
+          "titleAlt": [
+            "Sure Hand",
+            "Never Misses"
+          ],
+          "desc": "Almost every single attack found its mark",
+          "descAlt": [
+            "Unmatched accuracy throughout the fight"
+          ],
+          "chip": "Hit Rate"
+        },
+        "silverTongue": {
+          "title": "Silver Tongue",
+          "titleAlt": [
+            "Party Diplomat",
+            "Wordsmith"
+          ],
+          "desc": "Led negotiations, persuasion, and deception for the group",
+          "descAlt": [
+            "Won more ground with words than others did with steel"
+          ],
+          "chip": "Social Checks"
+        },
+        "shadowWalker": {
+          "title": "Shadow Walker",
+          "titleAlt": [
+            "Silent Step",
+            "Night Blade"
+          ],
+          "desc": "Thrived in stealth, sleight of hand, and agility",
+          "descAlt": [
+            "Only noticed once it was already too late"
+          ],
+          "chip": "Stealth Checks"
+        },
+        "eagleEye": {
+          "title": "Eagle Eye",
+          "titleAlt": [
+            "Pathfinder",
+            "Keen Watch"
+          ],
+          "desc": "Spotted ambushes, clues, and hidden threats first",
+          "descAlt": [
+            "Nothing slipped past their watchful gaze"
+          ],
+          "chip": "Scout Checks"
+        },
+        "polymath": {
+          "title": "Polymath",
+          "titleAlt": [
+            "Versatile Mind",
+            "Ready for Anything"
+          ],
+          "desc": "Stepped up across the widest variety of skills",
+          "descAlt": [
+            "Had the right skill for every challenge"
+          ],
+          "chip": "Distinct Skills"
+        },
+        "againstAllOdds": {
+          "title": "Against All Odds",
+          "titleAlt": [
+            "Defiant",
+            "Unfazed"
+          ],
+          "desc": "Kept delivering results despite rolling at disadvantage",
+          "descAlt": [
+            "Bad odds only fueled their resolve"
+          ],
+          "chip": "Disadvantage Rolls"
+        },
+        "hexMaster": {
+          "title": "Hex Master",
+          "titleAlt": [
+            "Bane Weaver",
+            "Battlefield Control"
+          ],
+          "desc": "Crippled and locked down enemies with conditions",
+          "descAlt": [
+            "Foes lost control of the fight one by one"
+          ],
+          "chip": "Conditions Applied"
+        },
+        "auraKeeper": {
+          "title": "Pillar of Support",
+          "titleAlt": [
+            "Inspirer",
+            "Aegis of Spirit"
+          ],
+          "desc": "Bolstered allies with buffs and temporary HP",
+          "descAlt": [
+            "Everyone fights twice as hard at their side"
+          ],
+          "chip": "Buffs Given",
+          "chipTempHp": "Temp HP Given"
+        },
+        "lightningReflex": {
+          "title": "Lightning Reflexes",
+          "titleAlt": [
+            "First to Act",
+            "Swift Strike"
+          ],
+          "desc": "Consistently jumped to the top of initiative",
+          "descAlt": [
+            "Already moving before foes drew their weapons"
+          ],
+          "chip": "First Turns",
+          "chipAvg": "Avg Initiative"
+        },
+        "cursedStreak": {
+          "title": "Cursed Streak",
+          "titleAlt": [
+            "Dice Wrath",
+            "Cold Hand"
+          ],
+          "desc": "Endured the most brutal run of bad rolls in a row",
+          "descAlt": [
+            "Those dice belong straight in dice jail"
+          ],
+          "chip": "Unlucky Streak"
+        },
+        "venomancer": {
+          "title": "Venomancer",
+          "titleAlt": [
+            "Toxin Alchemist",
+            "Caustic Edge"
+          ],
+          "desc": "Wore enemies down with poison and acid",
+          "descAlt": [
+            "Corrosive force melted through every defense"
+          ],
+          "chip": "Poison & Acid"
+        },
+        "arcaneForce": {
+          "title": "Force Weaver",
+          "titleAlt": [
+            "Pure Energy",
+            "Arcane Blast"
+          ],
+          "desc": "Hammered foes with raw force damage",
+          "descAlt": [
+            "Pure arcane power few creatures can resist"
+          ],
+          "chip": "Force Damage"
+        },
+        "cantripVirtuoso": {
+          "title": "Cantrip Virtuoso",
+          "titleAlt": [
+            "Thrifty Mage",
+            "Endless Spark"
+          ],
+          "desc": "Saved spell slots and relied on trusty cantrips",
+          "descAlt": [
+            "Why burn a slot when a cantrip gets the job done"
+          ],
+          "chip": "Cantrips"
+        },
+        "lorekeeper": {
+          "title": "Lorekeeper",
+          "titleAlt": [
+            "Party Sage",
+            "Chronicler"
+          ],
+          "desc": "Handled arcana, history, religion, and nature lore",
+          "descAlt": [
+            "Had an answer ready for the oldest riddles"
+          ],
+          "chip": "Lore Checks"
+        },
+        "ironAthlete": {
+          "title": "Iron Athlete",
+          "titleAlt": [
+            "Powerhouse",
+            "Acrobat"
+          ],
+          "desc": "Mastered athletics, acrobatics, and raw physicality",
+          "descAlt": [
+            "No wall, gap, or grapple could hold them back"
+          ],
+          "chip": "Physical Checks"
+        },
+        "fieldMedic": {
+          "title": "Field Medic",
+          "titleAlt": [
+            "Steady Hands",
+            "Herbalist"
+          ],
+          "desc": "Tended wounds with medicine checks and cool resolve",
+          "descAlt": [
+            "Always kept bandages and calm nerves on hand"
+          ],
+          "chip": "Medicine"
+        },
+        "tactician": {
+          "title": "Tactician",
+          "titleAlt": [
+            "Master of Position",
+            "Calculated"
+          ],
+          "desc": "Created and pressed advantage more than anyone else",
+          "descAlt": [
+            "Never rolled without stacking the odds first"
+          ],
+          "chip": "Advantage Rolls"
+        },
+        "stormtrooper": {
+          "title": "Wide of the Mark",
+          "titleAlt": [
+            "Warning Shot",
+            "Scenery Hazard"
+          ],
+          "desc": "Enemies felt safest standing right in their sights",
+          "descAlt": [
+            "Full marks for enthusiasm, zero for the walls nearby"
+          ],
+          "chip": "Misses"
+        },
+        "fashionablyLate": {
+          "title": "Fashionably Late",
+          "titleAlt": [
+            "Unbothered",
+            "Encore Entrance"
+          ],
+          "desc": "Entered the fray last, once the dust was already flying",
+          "descAlt": [
+            "Heroes are never late, they make an entrance"
+          ],
+          "chip": "Last Turns",
+          "chipAvg": "Avg Initiative"
+        },
+        "statusMagnet": {
+          "title": "Curse Magnet",
+          "titleAlt": [
+            "Debuff Collector",
+            "Trouble Attractor"
+          ],
+          "desc": "Soaked up more negative conditions than anyone else",
+          "descAlt": [
+            "Endured every dirty trick the enemy had prepared"
+          ],
+          "chip": "Conditions Taken"
+        },
+        "quickDraw": {
+          "title": "Quick Draw",
+          "titleAlt": [
+            "Always Ready",
+            "Instant Counter"
+          ],
+          "desc": "Caught enemies off guard with constant reactions",
+          "descAlt": [
+            "No careless move went unpunished"
+          ],
+          "chip": "Reactions"
+        },
+        "marathonRunner": {
+          "title": "Marathon Runner",
+          "titleAlt": [
+            "Battlefield Wind",
+            "Skirmisher"
+          ],
+          "desc": "Covered more ground in combat than anyone else",
+          "descAlt": [
+            "Managed to be everywhere on the map at once"
+          ],
+          "chip": "Distance Moved"
+        },
+        "alchemist": {
+          "title": "Prepared Traveler",
+          "titleAlt": [
+            "Packed Belt",
+            "Potion Master"
+          ],
+          "desc": "Put potions, scrolls, and supplies to work right on cue",
+          "descAlt": [
+            "Always had the exact vial needed in their pack"
+          ],
+          "chip": "Consumables"
+        },
+        "teamPlayer": {
+          "title": "Team Player",
+          "titleAlt": [
+            "Steady Wingman",
+            "Setup Master"
+          ],
+          "desc": "Softened up enemies for allies to finish off",
+          "descAlt": [
+            "Played for the party win over personal glory"
+          ],
+          "chip": "Assists"
+        },
+        "overhealer": {
+          "title": "Overflowing Grace",
+          "titleAlt": [
+            "Generous Healer",
+            "Full to the Brim"
+          ],
+          "desc": "Poured so much healing into allies that HP spilled over",
+          "descAlt": [
+            "Better too much healing than not enough"
+          ],
+          "chip": "Overhealing"
+        },
+        "pacifist": {
+          "title": "Peacemaker",
+          "titleAlt": [
+            "Clean Hands",
+            "Pure Support"
+          ],
+          "desc": "Helped win the day without dealing a single point of damage",
+          "descAlt": [
+            "Proved victory is forged by more than swords"
+          ],
+          "chip": "Support Actions",
+          "chipHeal": "HP Healed"
+        },
+        "selfReliant": {
+          "title": "Self-Reliant",
+          "titleAlt": [
+            "Second Wind",
+            "Lone Mender"
+          ],
+          "desc": "Patched up their own wounds without waiting for help",
+          "descAlt": [
+            "The healer can relax, they have got this covered"
+          ],
+          "chip": "Self-Healing"
+        },
+        "almostThere": {
+          "title": "One Point Short",
+          "titleAlt": [
+            "So Close",
+            "By a Hair"
+          ],
+          "desc": "Missed target numbers by a single point again and again",
+          "descAlt": [
+            "If only that modifier were just one higher"
+          ],
+          "chip": "Near Misses"
+        },
+        "versatileHero": {
+          "title": "All-Rounder",
+          "titleAlt": [
+            "Heart of the Party",
+            "Dependable"
+          ],
+          "desc": "Made a strong impact across every facet of the adventure",
+          "descAlt": [
+            "Combat, exploration, and support in equal measure"
+          ],
+          "chip": "Rolls"
+        },
+        "doubleTwenty": {
+          "title": "Chosen by Fate",
+          "desc": "Rolled twin natural 20s on a single roll with advantage",
+          "chip": "Double 20s"
+        },
+        "cursedDoubleOne": {
+          "title": "Snake Eyes of Doom",
+          "desc": "Managed to roll twin natural 1s even with advantage",
+          "chip": "Double 1s"
+        },
+        "invisibleHand": {
+          "title": "Invisible Hand",
+          "desc": "Repeatedly turned allies' misses and failed rolls into victories",
+          "chip": "Clutch Assists"
+        },
+        "guardianAngel": {
+          "title": "Guardian Angel",
+          "desc": "Disrupted enemy attacks with disadvantage and kept allies standing with temp HP",
+          "chip": "Allies Saved"
+        },
+        "masterTactician": {
+          "title": "Master Tactician",
+          "desc": "Delivered the highest hidden support impact that swung the tide of battle",
+          "chip": "Support Impact"
+        },
+        "defyingFate": {
+          "title": "Defying Fate",
+          "desc": "Landed a critical hit straight through disadvantage against all odds",
+          "chip": "Disadv. Crits"
+        },
+        "avengingSpirit": {
+          "title": "Avenging Spirit",
+          "desc": "Fell to a foe, rose back up, and personally claimed vengeance",
+          "chip": "Vendettas"
+        },
+        "deathDancer": {
+          "title": "Death Dancer",
+          "desc": "Pulled back from the grave after suffering two death saving throw failures",
+          "chip": "Brink Escapes"
+        },
+        "recordBreaker": {
+          "title": "Record Breaker",
+          "desc": "Shattered multiple personal campaign records in a single session",
+          "chip": "New Records"
+        },
+        "playmaker": {
+          "title": "Playmaker",
+          "desc": "Set up decisive advantage that fueled massive allied damage",
+          "chip": "Assist Damage"
+        },
+        "auraBastion": {
+          "title": "Aura Bastion",
+          "desc": "Carried allies through pivotal saving throws and attacks with buffs and auras",
+          "chip": "Saved Rolls"
+        },
+        "shieldOfTemp": {
+          "title": "Spectral Bulwark",
+          "desc": "Granted temporary HP that absorbed punishing blows and prevented knockouts",
+          "chip": "Temp HP Absorbed",
+          "chipSaves": "Temp HP Saves"
+        },
+        "comboFinisher": {
+          "title": "Combo Finisher",
+          "desc": "Excelled at coordinated takedowns alongside party partners",
+          "chip": "Combo Kills"
+        },
+        "critArchitect": {
+          "title": "Crit Architect",
+          "desc": "Directly enabled allied critical hits through granted advantage",
+          "chip": "Allied Crits"
+        },
+        "fateDisruptor": {
+          "title": "Fate Disruptor",
+          "desc": "Used timely disadvantage to force enemy strikes wide of allies",
+          "chip": "Blocked Hits"
+        },
+        "stolenGlory": {
+          "title": "Stolen Glory",
+          "desc": "Watched disadvantage cruelly rob them of a natural 20",
+          "chip": "Stolen Crits"
+        },
+        "brinkWalker": {
+          "title": "On the Brink",
+          "desc": "Endured a brutal strike while clinging to a sliver of HP",
+          "chip": "Brink Survivals"
+        },
+        "miracleRiser": {
+          "title": "Miracle Riser",
+          "desc": "Rolled a natural 20 on a death saving throw and jumped straight back into action",
+          "chip": "Death Comebacks"
+        },
+        "loyalPartner": {
+          "title": "Loyal Partner",
+          "desc": "Anchored the party's most reliable teamwork and battlefield bonds",
+          "chip": "Synergy"
+        },
+        "advantageSavior": {
+          "title": "Edge Seeker",
+          "desc": "Turned miss after miss into clean hits through advantage",
+          "chip": "Adv. Saves"
+        },
+        "disadvantageVictim": {
+          "title": "Disadvantage Victim",
+          "desc": "Kept losing sure hits to relentless disadvantage",
+          "chip": "Lost to Disadv."
+        },
+        "nemesisRival": {
+          "title": "Prime Target",
+          "desc": "Drew the relentless fury of one sworn enemy above all others",
+          "chip": "Nemesis Damage"
         }
       },
       "tiers": {
         "common": "Title",
         "rare": "Rare Title",
-        "epic": "Epic Title"
+        "epic": "Epic Title",
+        "legendary": "Legendary Title"
       },
       "finisher": {
         "common": {
@@ -948,6 +2219,12 @@
             "intensityHint": "Particle and visual effect density",
             "camera": "Camera Zoom",
             "cameraHint": "Briefly zoom in on the target",
+            "cinematic": "Cinematic Framing",
+            "cinematicHint": "Adds a soft vignette and 2.39:1 cinema letterbox bars during finishers",
+            "hideUi": "Hide UI During Finishers",
+            "hideUiHint": "Smoothly fades out Foundry panels, chat, portraits, and open windows while a finisher plays",
+            "hideToken": "Hide Token",
+            "hideTokenHint": "Hide the token from players after the finisher (remains visible to the GM)",
             "removeToken": "Delete Token",
             "removeTokenHint": "Delete the token from the scene after the animation"
           },
@@ -997,7 +2274,7 @@
         },
         "singularity": {
           "name": "Singularity",
-          "description": "Collapses the target into a gravity point that vanishes in a flash",
+          "description": "Psionic implosion crushes the target into a pinpoint singularity and detonates in an astral flash",
           "caption": "CONSUMED"
         },
         "smite": {
@@ -1050,17 +2327,301 @@
           "description": "Plummets from dizzying height and pancakes into the ground, carving a crater in a burst of debris and blood",
           "caption": "SPLATTERED"
         },
-        "shaders": {
-          "label": "Subject Shader",
-          "none": "Auto",
-          "frozen": "Frozen",
-          "petrified": "Petrified",
-          "burning": "Burning",
-          "corrupted": "Corrupted",
-          "gilded": "Gilded",
-          "bloodrage": "Bloodrage",
-          "glitch": "Glitch"
+        "sword-cross": {
+          "name": "Cross Quartering",
+          "description": "Double diagonal dash slashes carving the target into four sliding quarters",
+          "caption": "QUARTERED"
+        },
+        "sword-judgment": {
+          "name": "Judgment Cuts",
+          "description": "Instant sheath flash unleashing a web of razor slashes that shatter the target",
+          "caption": "JUDGMENT"
+        },
+        "sword-sever": {
+          "name": "Rising Crescent",
+          "description": "Sweeping upward crescent cleave launching the severed upper half spinning skyward",
+          "caption": "SEVERED"
+        },
+        "dagger-backstab": {
+          "name": "Shadow Backstab",
+          "description": "Vanish in dark smoke and reappear behind the target for a lethal twin puncture",
+          "caption": "BACKSTABBED"
+        },
+        "dagger-eviscerate": {
+          "name": "Blade Whirlwind",
+          "description": "High-speed orbiting slashes culminating in a twin scissor cut across the target",
+          "caption": "EVISCERATED"
+        },
+        "axe-behead": {
+          "name": "Decapitating Sweep",
+          "description": "Heavy crouched windup into a wide horizontal axe cleave blasting the upper body away",
+          "caption": "BEHEADED"
+        },
+        "axe-cleave": {
+          "name": "Brutal Twin Hack",
+          "description": "First diagonal hack embeds deep before a savage second cleave tears the target apart",
+          "caption": "HACKED APART"
+        },
+        "thrown-impale": {
+          "name": "Pinning Throw",
+          "description": "Blistering thrown strike impaling the target with a sliding knockback and quivering weapon",
+          "caption": "PINNED"
+        },
+        "thrown-barrage": {
+          "name": "Thrown Barrage",
+          "description": "Fanned barrage of thrown weapons pinning the target before a heavy spinning cleave",
+          "caption": "PINCUSHIONED"
+        },
+        "bow-pierce": {
+          "name": "Piercing Power Shot",
+          "description": "Full draw sonic release punching a hyper-velocity shaft clean through the target",
+          "caption": "PIERCED"
+        },
+        "bow-rain": {
+          "name": "Arrow Rain",
+          "description": "Ascending volley and dark target shadows unleashing a torrent of falling shafts",
+          "caption": "RAIN OF ARROWS"
+        },
+        "pistol-ricochet": {
+          "name": "Ricochet Trickshot",
+          "description": "Sparking metallic ricochets zigzagging around the target into a cross-shot burst",
+          "caption": "RICOCHET"
+        },
+        "pistol-gunfu": {
+          "name": "Lead Waltz",
+          "description": "Aggressive close-quarters gun kata shots ending in a point-blank execution blast",
+          "caption": "EXECUTED"
+        },
+        "rifle-burst": {
+          "name": "Heavy Rifle Burst",
+          "description": "High-caliber burst tearing the target apart before an armor-piercing finale",
+          "caption": "SHREDDED"
+        },
+        "lightning": {
+          "name": "Electrocution",
+          "description": "High-voltage surge jolts the target with plasma arcs before bursting into electric sparks",
+          "caption": "ELECTROCUTED"
+        },
+        "acid": {
+          "name": "Acid Meltdown",
+          "description": "Corrosive emerald splash dissolves the target downward into a sizzling bubbling pool",
+          "caption": "DISSOLVED"
+        },
+        "poison": {
+          "name": "Venomous Blight",
+          "description": "Noxious toxin veins wilt the target before crumbling it into drifting poison spores",
+          "caption": "BLIGHTED"
         }
+      },
+      "awards": {
+        "bestDamage": {
+          "title": "Heavy Artillery",
+          "desc": "Most total damage dealt to enemies"
+        },
+        "bestHealer": {
+          "title": "Keeper of Life",
+          "desc": "Greatest healing and lifesaving impact"
+        },
+        "ironWall": {
+          "title": "Unbroken Shield",
+          "desc": "Most damage absorbed and mitigated"
+        },
+        "topSlayer": {
+          "title": "Apex Slayer",
+          "desc": "Most enemies defeated"
+        },
+        "arcaneMaster": {
+          "title": "Arcane Sovereign",
+          "desc": "Strongest spellcasting impact"
+        },
+        "skillMaster": {
+          "title": "Master of Craft",
+          "desc": "Leader in skill and tool checks"
+        },
+        "clutchHero": {
+          "title": "Clutch Performer",
+          "desc": "Saves, revives, and clutch moments"
+        },
+        "luckStar": {
+          "title": "Fortune's Chosen",
+          "desc": "Most natural 20s and critical hits"
+        },
+        "cursedDice": {
+          "title": "Cursed Dice",
+          "desc": "Comedy trophy for natural 1s and fumbles"
+        },
+        "friendlyFireAward": {
+          "title": "Danger Close",
+          "desc": "Most damage accidentally dealt to allies"
+        },
+        "floorInspector": {
+          "title": "Floor Inspector",
+          "desc": "Spent the most time inspecting the floor at 0 HP"
+        },
+        "overkillAward": {
+          "title": "King of Overkill",
+          "desc": "Most excessive finishing damage"
+        },
+        "invisibleMvp": {
+          "title": "Unsung Hero",
+          "desc": "Highest hidden support impact turning the tide for allies"
+        },
+        "guardianAngelAward": {
+          "title": "Guardian Angel",
+          "desc": "Most enemy strikes disrupted and knockouts prevented by temp HP"
+        },
+        "brinkSurvivorAward": {
+          "title": "Edge of Survival",
+          "desc": "Endured the fiercest brushes with 0 HP and lived to tell the tale"
+        },
+        "vendettaAward": {
+          "title": "Sweet Vengeance",
+          "desc": "Rose from defeat and personally finished their nemesis"
+        },
+        "recordBreakerAward": {
+          "title": "New Heights",
+          "desc": "Broke the most personal campaign records this session"
+        },
+        "stolenCritAward": {
+          "title": "Robbed of Glory",
+          "desc": "Lost a natural 20 to the cruelty of disadvantage"
+        }
+      },
+      "highlights": {
+        "deathSaveMiracle": {
+          "title": "Death Save Miracle",
+          "detail": "{name} rolled a natural 20 on a death saving throw"
+        },
+        "biggestHit": {
+          "title": "Biggest Single Hit",
+          "detail": "{name} dealt {value} damage in one strike",
+          "detailSource": "{name} dealt {value} damage with {source}"
+        },
+        "bossSlay": {
+          "title": "Fall of the Titan",
+          "detail": "{name} struck down the battle's fiercest boss"
+        },
+        "lifesaverMoment": {
+          "title": "Back from the Brink",
+          "detail": "{name} revived fallen allies from 0 HP ({value})"
+        },
+        "finisherMoment": {
+          "title": "Cinematic Finish",
+          "detail": "{name} closed out fights in style ({value})"
+        },
+        "bestRollMoment": {
+          "title": "Record Roll",
+          "detail": "{name} hit the highest check total ({value})"
+        },
+        "hotStreakMoment": {
+          "title": "Blazing Streak",
+          "detail": "{name} chained {value} successes in a row"
+        },
+        "signatureSpell": {
+          "title": "Signature Spell",
+          "detail": "{spellName} defined the party's magic"
+        },
+        "friendlyFireMoment": {
+          "title": "Awkward Crossfire",
+          "detail": "{name} accidentally dealt {value} damage to allies"
+        },
+        "damageLeader": {
+          "title": "Relentless Assault",
+          "detail": "{name} led the party in damage ({value})"
+        },
+        "healingLeader": {
+          "title": "Guiding Hand",
+          "detail": "{name} restored {value} HP to the party"
+        },
+        "nat20Leader": {
+          "title": "Blessed by the d20",
+          "detail": "{name} rolled {value} natural 20s"
+        },
+        "synergyDuoHighlight": {
+          "title": "Duo of the Session",
+          "detail": "{name} and {source} formed the party's strongest bond"
+        },
+        "hottestRoundHighlight": {
+          "title": "Turning Point Round",
+          "detail": "Round {value} was the fiercest turning point of the session",
+          "detailSource": "Round {value} in {source} turned the tide of battle"
+        },
+        "doubleTwentyHighlight": {
+          "title": "Twin Natural 20s",
+          "detail": "{name} rolled twin natural 20s with advantage"
+        },
+        "doubleOneHighlight": {
+          "title": "Twin Natural 1s",
+          "detail": "{name} rolled twin natural 1s even with advantage"
+        },
+        "stolenCritHighlight": {
+          "title": "Stolen Crit",
+          "detail": "Disadvantage stole a natural 20 from {name} ({value})"
+        },
+        "vendettaHighlight": {
+          "title": "Personal Vendetta",
+          "detail": "{name} rose from 0 HP and personally finished their foe",
+          "detailSource": "{name} rose from 0 HP and personally finished {source}"
+        },
+        "personalRecordHighlight": {
+          "title": "New Personal Record",
+          "detail": "{name} broke personal campaign records ({value})"
+        }
+      },
+      "subStats": {
+        "dealt": "Damage",
+        "healing": "Healing",
+        "kills": "Kills",
+        "maxHit": "Max Hit",
+        "taken": "Taken",
+        "spells": "Spells",
+        "skills": "Skills",
+        "hitRate": "Accuracy",
+        "saves": "Saves",
+        "crits": "Crits",
+        "nat20": "Nat 20",
+        "d20Avg": "Avg d20",
+        "rolls": "Rolls",
+        "revives": "Revives",
+        "supportImpact": "Support Impact"
+      },
+      "radar": {
+        "offense": "Offense",
+        "defense": "Defense",
+        "magic": "Magic",
+        "support": "Support",
+        "utility": "Utility",
+        "luck": "Luck"
+      },
+      "sessionTypes": {
+        "combat": "Combat Chapter",
+        "balanced": "Grand Adventure",
+        "roleplay": "Roleplay Chapter",
+        "exploration": "World Exploration"
+      },
+      "records": {
+        "maxHit": "Max Hit Record",
+        "maxHeal": "Max Heal Record",
+        "bestHitStreak": "Hit Streak Record",
+        "bestCritStreak": "Crit Streak Record",
+        "bestNat20Streak": "Nat 20 Streak Record",
+        "maxTaken": "Biggest Hit Taken Record"
+      },
+      "synergyFacts": {
+        "heals": "Heals",
+        "revives": "Revives from 0 HP",
+        "buffs": "Buffs",
+        "clutchAdv": "Clutch Advantages",
+        "clutchAdvGiven": "Clutch Advantages",
+        "clutchAdvDamage": "Assist Damage",
+        "bonusSaves": "Saved Throws",
+        "bonusSavesGiven": "Saved Throws",
+        "bonusHitsGiven": "Clutch Bonus Hits",
+        "disadvBlocks": "Blocked Strikes",
+        "disadvBlocksGiven": "Blocked Strikes",
+        "tempHpSaves": "Temp HP Saves",
+        "tempHpAbsorbed": "Temp HP Absorbed",
+        "comboKills": "Combo Kills"
       }
     },
     "ItemDisplay": {
@@ -1187,7 +2748,8 @@
       },
       "Fieldset": {
         "Main": "General",
-        "Display": "Display"
+        "Display": "Display",
+        "Requests": "Requests"
       },
       "PortraitSize": {
         "Name": "Portrait Size",
@@ -1205,6 +2767,18 @@
       "SpeakingShake": {
         "Name": "Speaking Shake",
         "Hint": "Shake portrait while speaking"
+      },
+      "RequestsEnabled": {
+        "Name": "Request Queue",
+        "Hint": "Allow players to raise a hand in queue or send an urgent request"
+      },
+      "RequestsSound": {
+        "Name": "Request Sounds",
+        "Hint": "Play a short chime on new requests and when granted the floor"
+      },
+      "RequestsChatAnnounce": {
+        "Name": "Announce in Chat",
+        "Hint": "Post a short chat message when the GM grants the floor"
       },
       "MenuButton": {
         "Name": "Portrait Panel",
@@ -1238,6 +2812,31 @@
       },
       "MsShort": "ms"
     },
+    "Requests": {
+      "TierNormal": "Normal",
+      "TierUrgent": "Urgent",
+      "SpotlightLabel": "Floor",
+      "TriggerTooltip": "Requests",
+      "ClearQueue": "Clear queue",
+      "GmBadgeHint": "LMB grant floor · RMB dismiss",
+      "SelfBadgeHint": "Click to cancel",
+      "ChatSpeaker": "Requests",
+      "ChatAnnounce": "Floor granted to <strong>{name}</strong>"
+    },
+    "Keybindings": {
+      "RequestNormal": {
+        "Name": "Normal Request",
+        "Hint": "Join the request queue or cancel your request"
+      },
+      "RequestUrgent": {
+        "Name": "Urgent Request",
+        "Hint": "Send a priority request to interrupt the scene or cancel it"
+      },
+      "RequestAcceptNext": {
+        "Name": "Accept Next Request",
+        "Hint": "Grant the floor to the first player in queue (GM only)"
+      }
+    },
     "Notifications": {
       "SaveFailed": "Failed to save settings",
       "TokenCreateFailed": "Failed to create token",
@@ -1264,7 +2863,7 @@
       "D20Rolls": "d20 Rolls",
       "SectionCombat": "Combat & Attacks",
       "SectionSurvival": "Damage & Survival",
-      "SectionSaves": "Saving Throws & Dice",
+      "SectionSaves": "Saving Throws & d20",
       "DamageTypes": "Damage Types",
       "UnknownType": "Untyped",
       "LuckCol": "20 / 1",
@@ -1317,12 +2916,103 @@
       "Time": "Time",
       "Character": "Character",
       "CritSave": "Crit Success",
-      "CritFail": "Crit Fail"
+      "CritFail": "Crit Fail",
+      "Accuracy": "Accuracy",
+      "Assists": "Kill Assists",
+      "AvgD20": "Avg d20",
+      "BarelyHit": "Barely Hit",
+      "BestCritStreak": "Best Crit Streak",
+      "BestHitStreak": "Best Hit Streak",
+      "BonusActions": "Bonus Actions",
+      "BossKills": "Boss Kills",
+      "BuffsGiven": "Buffs Given",
+      "Clutch": "Clutch Exact",
+      "CombatTelemetry": "Combat Telemetry",
+      "CombatTurns": "Combat Turns",
+      "ConcBroken": "Concentration Broken",
+      "ConditionsActions": "Conditions & Actions",
+      "ConditionsInflicted": "Conditions Inflicted",
+      "ConditionsReceived": "Conditions Received",
+      "ConfirmPurgeCharContent": "Delete all recorded statistics for {name}?",
+      "ConfirmPurgeCharTitle": "Clear Character Statistics",
+      "ConfirmPurgeNonPartyContent": "Delete recorded statistics for all non-party actors (NPCs, summons, unlinked tokens, and excluded actors)? Party PC stats will be kept.",
+      "ConfirmPurgeNonPartyTitle": "Purge Non-Party Statistics",
+      "Consumables": "Consumables",
+      "DistanceMoved": "Combat Movement",
+      "Dodged": "Dodged",
+      "ExcludeFromParty": "Exclude from Party",
+      "Features": "Features",
+      "Finishers": "Finishers",
+      "FirstBloods": "First Bloods",
+      "FriendlyFire": "Friendly Fire",
+      "IncludeInParty": "Include in Party",
+      "Initiative": "Initiative",
+      "MaxHit": "Biggest Hit",
+      "MaxTaken": "Biggest Hit Taken",
+      "Mitigated": "Damage Mitigated",
+      "MultiKills": "Multi-Kill Turns",
+      "NearFails": "Missed by 1",
+      "NearMisses": "Near Misses",
+      "Overheal": "Overhealing",
+      "Overkill": "Overkill Damage",
+      "PartyFilter": {
+        "AllOwned": "All Player Characters",
+        "AssignedOnly": "Assigned PCs Only",
+        "Auto": "Party (Auto)",
+        "Hint": "Controls which actors qualify as party members across statistics, openings, and endings",
+        "Name": "Party Filter",
+        "PrimaryParty": "Primary Party Only"
+      },
+      "SessionIdleHours": {
+        "Name": "Session Idle Auto-Reset",
+        "Hint": "Automatically moves current session statistics to All Time after the selected period without rolls or combat activity; crossing midnight during play will not reset the session",
+        "Manual": "Disabled (manual only)",
+        "Hours6": "6 hours of inactivity",
+        "Hours8": "8 hours of inactivity",
+        "Hours12": "12 hours of inactivity",
+        "Hours24": "24 hours of inactivity"
+      },
+      "Potions": "Potions",
+      "PurgeChar": "Delete Character Statistics",
+      "PurgeNonParty": "Purge Non-Party Statistics",
+      "PurgeNonPartyDone": "Purged statistics for {count} non-party actors",
+      "Reactions": "Reactions",
+      "Rests": "Rests (Short / Long)",
+      "Revives": "Revives from 0 HP",
+      "Scrolls": "Scrolls",
+      "SecondsShort": "s",
+      "TempHpGiven": "Temp HP Granted",
+      "TempHpReceived": "Temp HP Received",
+      "LevelShort": "Lv",
+      "SynergyDrama": "Team Impact and Drama",
+      "ClutchAdvGiven": "Clutch Advantage",
+      "ClutchAdvCrits": "Advantage Crits",
+      "BonusRollsSaved": "Bonus-Saved Rolls",
+      "BonusHitsGiven": "Bonus-Saved Hits",
+      "BonusSavesGiven": "Bonus-Saved Saves",
+      "DisadvBlocksGiven": "Blocked Attacks",
+      "TempHpAbsorbed": "Temp HP Absorbed",
+      "TempHpSaves": "Temp HP Saves",
+      "TopPartner": "Top Partner",
+      "DoubleNat20": "Double Nat 20",
+      "DoubleNat1": "Double Nat 1",
+      "StolenCrits": "Stolen Crits",
+      "DisadvCrits": "Crits Through Disadvantage",
+      "AdvTurnedMissToHit": "Advantage Conversions",
+      "DisadvTurnedHitToMiss": "Disadvantage Denials",
+      "SurvivedOnBrink": "Survived on the Brink",
+      "MinHpShort": "min",
+      "HpShort": "HP",
+      "SurvivedTwoDeathFails": "Survived Two Death Fails",
+      "DeathCritComeback": "Nat 20 Death Comeback",
+      "Vendettas": "Personal Vendettas",
+      "Nemesis": "Nemesis",
+      "PersonalRecords": "Personal Records"
     },
     "SmoothCamera": {
       "Title": "Smooth Camera",
       "Label": "Configure",
-      "MenuHint": "Configure smooth camera panning and zooming on the canvas",
+      "MenuHint": "Configure smooth camera panning, zooming, and active token tracking",
       "SectionGeneral": "General",
       "SectionSpeed": "Camera Speed",
       "Enable": "Smooth Camera",
@@ -1332,6 +3022,14 @@
       "Enabled": {
         "Name": "Smooth Camera",
         "Hint": "Smooth camera panning and zooming"
+      },
+      "FollowToken": {
+        "Name": "Follow Active Token",
+        "Hint": "Smoothly glide the camera along with the controlled token while it moves"
+      },
+      "FollowSpeed": {
+        "Name": "Follow Speed",
+        "Hint": "How closely the camera tracks the moving token"
       }
     },
     "SmoothScroll": {
@@ -1640,6 +3338,10 @@
         "label": "Critical Hits",
         "hint": "Special animation on critical hits"
       },
+      "closeDodge": {
+        "label": "Slow-Motion Close Dodge",
+        "hint": "Cinematic slow-motion dodge when an attack misses an unshielded target by 1 or 2"
+      },
       "general": {
         "legend": "General"
       },
@@ -1687,20 +3389,7 @@
       },
       "autoFinisher": {
         "label": "Auto-Finishers",
-        "hint": "Play a damage-typed finisher when an NPC drops to 0 HP. Requires midi-qol"
-      },
-      "autoFinisherMode": {
-        "label": "Finishers on 0 HP",
-        "hint": "Behavior when an NPC drops to 0 HP (works with midi-qol and core D&D 5e)",
-        "options": {
-          "off": "Disabled",
-          "prompt": "Offer to player",
-          "auto": "Automatic (by damage type)"
-        }
-      },
-      "autoFinisherPromptGM": {
-        "label": "Offer to GM as well",
-        "hint": "Show the finisher prompt to the GM when an NPC kills a target or no active player owns the attacker"
+        "hint": "Automatically play a matching finisher when an NPC drops to 0 HP (works with midi-qol and core D&D 5e)"
       }
     },
     "tokenMovement": {
@@ -1711,6 +3400,14 @@
       "SectionMovement": "Token Movement",
       "WalkLabel": "Movement",
       "WalkHint": "Step bounce and sway when moving on the ground",
+      "CrawlLabel": "Crawling",
+      "CrawlHint": "Low ground crawl when using the Crawl movement type or while Prone",
+      "SwimLabel": "Swimming",
+      "SwimHint": "Buoyant water bobbing and fluid swim strokes when using the Swim movement type",
+      "ClimbLabel": "Climbing",
+      "ClimbHint": "Alternating hand-over-hand pulls when using the Climb movement type",
+      "BurrowLabel": "Burrowing",
+      "BurrowHint": "Heavy digging pushes with flying earth clods and dust when using the Burrow movement type",
       "JumpLabel": "Jump",
       "JumpHint": "Arc jump with crouch and landing cushion",
       "FlyLabel": "Flight & Hover",
@@ -1767,38 +3464,10 @@
       "actorsNotFound": "Actors not found for the given UUIDs",
       "wrongToken": "This effect belongs to another token"
     },
-    "finisherPrompt": {
-      "title": "Target Down!",
-      "subtitle": "Choose a finisher for {name}",
-      "recommended": "Matched",
-      "weaponMatched": "Weapon Fit",
-      "random": "Random",
-      "skip": "Skip",
-      "skipAll": "Skip All",
-      "pauseHint": "Hover to pause the timer"
-    },
     "tileSlicer": {
       "toolTitle": "Slice Tiles",
       "gmOnly": "Only the GM can slice tiles",
       "hintDrag": "Drag LMB across a tile to slice it in two (Shift to snap 15°, RMB or Esc to exit)"
-    },
-    "SoftFog": {
-      "Title": "Fog & Lighting",
-      "MenuName": "Fog & Lighting",
-      "MenuLabel": "Configure",
-      "MenuHint": "Configure soft fog of war and animated door lighting",
-      "SectionFog": "Soft Fog of War",
-      "SectionGeneral": "General",
-      "SectionAppearance": "Edge Feathering",
-      "Enabled": {
-        "Name": "Enable Soft Fog",
-        "Hint": "Smoothly blends the edge of unexplored darkness inward into revealed areas without exposing anything behind walls"
-      },
-      "Radius": {
-        "Name": "Feather Width (% of Grid)",
-        "Hint": "Width of the soft transition relative to the scene grid size"
-      },
-      "Save": "Save"
     },
     "DoorLighting": {
       "SectionTitle": "Door Lighting",
@@ -1811,13 +3480,23 @@
         "Hint": "Swinging and open door leaves cast geometric light shadows from nearby wall sconces. When off, light streams smoothly through the widening doorway gap without casting dark shadow wedges in front of the door while leaves still block sight and movement"
       }
     },
+    "DoorPeek": {
+      "Enabled": {
+        "Name": "Smooth Scroll Door Opening",
+        "Hint": "Slowly crack open or close animated doors with the mouse wheel over a door control (hold Alt for fine control). Light and vision pass through narrow gaps while movement remains blocked until opened wider"
+      },
+      "RequireAlt": {
+        "Name": "Require Alt for Door Scrolling",
+        "Hint": "Prevents scrolling over a door control from intercepting map zoom unless the Alt key is held"
+      }
+    },
     "ImmersiveVision": {
-      "Title": "Lighting, Fog & Vision",
-      "MenuName": "Lighting, Fog & Vision",
+      "Title": "Lighting & Vision",
+      "MenuName": "Lighting & Vision",
       "MenuLabel": "Configure",
-      "MenuHint": "Soft fog of war, animated doors, photometric lighting, peripheral vision, creature profiles, and outdoor light spill",
+      "MenuHint": "Photometric lighting, animated doors, peripheral vision, creature profiles, and outdoor light spill",
+      "Save": "Save",
       "TabLights": "Lights",
-      "TabFog": "Fog",
       "TabVision": "Vision",
       "TabOutdoor": "Outdoor",
       "SectionLights": "Soft Lighting and Photometric Curve",
@@ -1977,6 +3656,13 @@
       "CharOtherLevel": "Other Level",
       "FogBrushTool": "Boundless Fog Brush",
       "FogBrushHint": "Fog Brush. Left-click to reveal, Shift + Left-click to hide, Alt + Wheel to resize, Esc to exit."
+    },
+    "TimeDilation": {
+      "ToolTitle": "Time Dilation",
+      "ScaleSettingName": "Time Dilation Speed",
+      "ScaleSettingHint": "Global animation speed multiplier when Time Dilation mode is toggled (0.25 = 4x slower, 0 = full freeze).",
+      "KeybindingName": "Toggle Time Dilation",
+      "KeybindingHint": "Toggles global real-time animation slow-motion for all connected clients."
     }
   }
 }

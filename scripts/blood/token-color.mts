@@ -15,7 +15,7 @@ import { parseColor } from './colors.mjs';
 
 /** Showstopper's built-in creature physiology palette: creature type → #rrggbbaa
  *  (dnd5e / pf2e taxonomy). */
-const CREATURE_ICHOR_PALETTE: Record<string, string> = {
+const BUILTIN_CREATURE_ICHOR_PALETTE: Readonly<Record<string, string>> = Object.freeze({
   aberration: '#9e22ccd8',
   beast: '#a10e14dc',
   celestial: '#5ec2e6d4',
@@ -30,7 +30,42 @@ const CREATURE_ICHOR_PALETTE: Record<string, string> = {
   ooze: '#e68619d6',
   plant: '#236914d9',
   undead: '#3d0b0fd9'
-};
+});
+
+const CREATURE_ICHOR_PALETTE: Record<string, string> = { ...BUILTIN_CREATURE_ICHOR_PALETTE };
+
+/** Register or override a creature-type blood color (`type` case-insensitive, `hex` '#rrggbb[aa]'). */
+export function registerCreatureBloodColor(type: string, hex: string): string {
+  if (!type || typeof type !== 'string' || !type.trim()) {
+    throw new Error(`${MODULE_ID} | registerCreatureBloodColor: non-empty string type is required`);
+  }
+  const parsed = parseColor(hex);
+  if (!parsed) {
+    throw new Error(`${MODULE_ID} | registerCreatureBloodColor('${type}'): invalid color '${hex}'`);
+  }
+  const key = type.trim().toLowerCase();
+  CREATURE_ICHOR_PALETTE[key] = hex.trim();
+  return CREATURE_ICHOR_PALETTE[key];
+}
+
+/** Remove a custom creature-type blood color (restores the built-in default if overriding one). */
+export function unregisterCreatureBloodColor(type: string): boolean {
+  if (!type || typeof type !== 'string') return false;
+  const key = type.trim().toLowerCase();
+  if (!(key in CREATURE_ICHOR_PALETTE)) return false;
+  if (key in BUILTIN_CREATURE_ICHOR_PALETTE) {
+    if (CREATURE_ICHOR_PALETTE[key] === BUILTIN_CREATURE_ICHOR_PALETTE[key]) return false;
+    CREATURE_ICHOR_PALETTE[key] = BUILTIN_CREATURE_ICHOR_PALETTE[key];
+    return true;
+  }
+  delete CREATURE_ICHOR_PALETTE[key];
+  return true;
+}
+
+/** Return a shallow copy of the active creature-type blood color palette. */
+export function getCreatureBloodColors(): Record<string, string> {
+  return { ...CREATURE_ICHOR_PALETTE };
+}
 
 function _get(key, fallback) {
   try { return game.settings.get(MODULE_ID, key) ?? fallback; } catch { return fallback; }

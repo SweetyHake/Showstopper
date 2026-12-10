@@ -97,7 +97,7 @@
                         {{#if row.nat1}}<span class="ss-st-pill ss-st-pill--nat1">{{row.nat1}}</span>{{/if}}
                       </span>
                     {{else}}
-                      <span class="ss-st-muted">&mdash;</span>
+                      <span class="ss-st-muted">-</span>
                     {{/if}}
                   </td>
                 </tr>
@@ -179,6 +179,25 @@
                     <i class="fa-solid fa-comment-dots" aria-hidden="true"></i>
                     <span>{{localize "showstopper.Stats.ExportChat"}}</span>
                   </button>
+                  {{#if detail.isGM}}
+                    <button type="button"
+                            class="ss-st-btn ss-st-btn--icon"
+                            data-action="togglePartyOverride"
+                            data-char="{{detail.id}}"
+                            data-mode="{{detail.partyToggleNext}}"
+                            data-tooltip="{{detail.partyToggleLabel}}"
+                            aria-label="{{detail.partyToggleLabel}}">
+                      <i class="{{detail.partyToggleIcon}}" aria-hidden="true"></i>
+                    </button>
+                    <button type="button"
+                            class="ss-st-btn ss-st-btn--icon ss-st-btn--danger"
+                            data-action="purgeChar"
+                            data-char="{{detail.id}}"
+                            data-tooltip="showstopper.Stats.PurgeChar"
+                            aria-label="{{localize 'showstopper.Stats.PurgeChar'}}">
+                      <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
+                    </button>
+                  {{/if}}
                 </div>
               </header>
 
@@ -360,6 +379,47 @@
                           {{/each}}
                         </tbody>
                       </table>
+                    </section>
+                  {{/if}}
+                  {{#if detail.combatFacts.length}}
+                    <section class="ss-st-card">
+                      <h4 class="ss-st-card__title"><i class="fa-solid fa-swords" aria-hidden="true"></i> {{localize "showstopper.Stats.CombatTelemetry"}}</h4>
+                      <dl class="ss-st-kv-list ss-st-kv-list--card">
+                        {{#each detail.combatFacts as |f|}}
+                          <div class="ss-st-kv">
+                            <dt>{{f.label}}</dt>
+                            <dd>{{f.value}}</dd>
+                          </div>
+                        {{/each}}
+                      </dl>
+                    </section>
+                  {{/if}}
+
+                  {{#if detail.activityFacts.length}}
+                    <section class="ss-st-card">
+                      <h4 class="ss-st-card__title"><i class="fa-solid fa-sparkles" aria-hidden="true"></i> {{localize "showstopper.Stats.ConditionsActions"}}</h4>
+                      <dl class="ss-st-kv-list ss-st-kv-list--card">
+                        {{#each detail.activityFacts as |f|}}
+                          <div class="ss-st-kv">
+                            <dt>{{f.label}}</dt>
+                            <dd>{{f.value}}</dd>
+                          </div>
+                        {{/each}}
+                      </dl>
+                    </section>
+                  {{/if}}
+
+                  {{#if detail.synergyDramaFacts.length}}
+                    <section class="ss-st-card ss-st-card--synergy">
+                      <h4 class="ss-st-card__title"><i class="fa-solid fa-handshake-angle" aria-hidden="true"></i> {{localize "showstopper.Stats.SynergyDrama"}}</h4>
+                      <dl class="ss-st-kv-list ss-st-kv-list--card">
+                        {{#each detail.synergyDramaFacts as |f|}}
+                          <div class="ss-st-kv">
+                            <dt>{{f.label}}</dt>
+                            <dd class="{{f.toneClass}} ss-st-kv__val-ellipsis" {{#if f.tooltip}}data-tooltip="{{f.tooltip}}"{{/if}}>{{f.value}}</dd>
+                          </div>
+                        {{/each}}
+                      </dl>
                     </section>
                   {{/if}}
                 </div>

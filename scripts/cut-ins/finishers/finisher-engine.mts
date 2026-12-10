@@ -13,8 +13,12 @@
  *   ctx.slash()        — swept strike trail
  *   ctx.bolts()        — lightning chains
  *   ctx.screenFlash()  — fullscreen flash (DOM)
- *   ctx.shake()        — camera shake (via pivot, compatible with animatePan)
- *   ctx.zoomCamera()   — brief camera zoom-in and return
+ *   ctx.shake()        — camera shake (layered cleanly into the unified camera controller)
+ *   ctx.zoomCamera()   — smooth camera zoom-in and return
+ *   ctx.focusShift()   — attacker -> target whip-pan / focus shift (degrades to zoomCamera without attacker)
+ *   ctx.dollyCamera()  — smooth dolly-in / pull-back on an active camera session
+ *   ctx.cameraPunch()  — impact punch-zoom + Dutch angle + directional kick with elastic settle
+ *   ctx.vignettePulse()— brief climax darkening pulse on the dynamic cinema vignette
  *   ctx.dashStrike()   — attacker lunge toward the victim with a strike
  *                        ("token 1 finishes token 2" interaction; requires attackerId)
  *   ctx.tween()/wait()/after() — tween engine on the shared clock
@@ -27,6 +31,7 @@
  */
 
 import { CanvasEffect } from '../../core/effect-manager.mjs';
+import { stopAllFinisherSounds } from './finisher-audio.mjs';
 import { buildCloneBody, upgradeCloneBody, tokenTextureScale, ringScaleCorrection, isRingToken } from '../../general/token-ring.mjs';
 import { MODULE_ID } from '../../config.mjs';
 import { Rng } from '../../blood/rng.mjs';
@@ -411,8 +416,88 @@ export function _computeVisualBounds(token, baseGrid) {
  * "home" position and normalized texture coordinates (u/v) — handy for building
  * waves and diagonals. ghost() provides a full-size silhouette for flashes.
  */
+const RING_ONLY_ART_PATH = 'modules/showstopper/assets/ring-blank.png';
+
+/**
+ * Synchronously bakes the live token mesh (including its native Foundry Dynamic
+ * Token Ring, pop-out subject, mask, colors, flip, rotation, and active blood
+ * overlay) into a 2x RenderTexture + 2D canvas so the ring is physically bound
+ * to the token and participates in every slice, shatter, burn, glitch, and
+ * scatter choreography instead of sitting frozen on the floor.
+ */
+function _bakeLiveMeshComposite(token) {
+  try {
+    if (!token || token.isVisible === false) return null;
+    if (!isRingToken(token.document)) return null;
+    const mesh = token.mesh;
+    if (!mesh?.texture?.valid) return null;
+    const renderer = (globalThis as any).canvas?.app?.renderer;
+    if (typeof renderer?.render !== 'function') return null;
+    if (typeof PIXI?.RenderTexture?.create !== 'function' || typeof PIXI?.Matrix !== 'function') return null;
+
+    const sx = Number(mesh.scale?.x) || 1;
+    const sy = Number(mesh.scale?.y) || 1;
+    const rot = Number(mesh.rotation) || 0;
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const b = typeof mesh.getLocalBounds === 'function' ? mesh.getLocalBounds() : null;
+    let maxAbsX = (Number(token.w) || 100) * 0.55;
+    let maxAbsY = (Number(token.h) || 100) * 0.55;
+    if (b && Number.isFinite(b.width) && Number.isFinite(b.height) && b.width > 0 && b.height > 0) {
+      const xs = [b.x, b.x + b.width];
+      const ys = [b.y, b.y + b.height];
+      for (const lx of xs) {
+        for (const ly of ys) {
+          const px = lx * sx;
+          const py = ly * sy;
+          const rx = Math.abs(px * cos - py * sin);
+          const ry = Math.abs(px * sin + py * cos);
+          if (rx > maxAbsX) maxAbsX = rx;
+          if (ry > maxAbsY) maxAbsY = ry;
+        }
+      }
+    }
+    const halfW = Math.min(1024, Math.max(8, Math.ceil(maxAbsX) + 6));
+    const halfH = Math.min(1024, Math.max(8, Math.ceil(maxAbsY) + 6));
+    const W = halfW * 2;
+    const H = halfH * 2;
+    const resolution = Math.max(W, H) > 768 ? 1.5 : 2;
+    const rt = PIXI.RenderTexture.create({ width: W, height: H, resolution });
+
+    const savedVis = mesh.visible;
+    const savedRend = mesh.renderable;
+    const savedAlpha = mesh.alpha;
+    const mx = Number(mesh.x) || 0;
+    const my = Number(mesh.y) || 0;
+    try {
+      mesh.visible = true;
+      mesh.renderable = true;
+      mesh.alpha = 1;
+      const tr = new PIXI.Matrix().translate(halfW - mx, halfH - my);
+      renderer.render(mesh, { renderTexture: rt, clear: true, transform: tr });
+    } finally {
+      mesh.visible = savedVis;
+      mesh.renderable = savedRend;
+      mesh.alpha = savedAlpha;
+    }
+
+    let canvas2d = null;
+    try {
+      canvas2d = renderer.extract?.canvas?.(rt) ?? null;
+    } catch { canvas2d = null; }
+
+    return {
+      tex: rt,
+      canvas: canvas2d,
+      rect: { x: mx - halfW, y: my - halfH, width: W, height: H }
+    };
+  } catch {
+    return null;
+  }
+}
+
 class TokenCapture {
-  declare runner; declare valid; declare token; declare tiles; declare container; declare cols; declare rows; declare rect; declare _mirroredBase; declare ringTile; declare center;
+  declare runner; declare valid; declare token; declare tiles; declare container; declare cols; declare rows; declare rect; declare _mirroredBase; declare ringTile; declare center; declare compositeCanvas;
   constructor(runner, { cols = null, rows = null } = {}) {
     const token = runner.token;
     const mesh = token?.mesh;
@@ -420,11 +505,26 @@ class TokenCapture {
     this.valid = false;
     this.token = token;
     this.tiles = [];
+    this.compositeCanvas = null;
 
     // scene visibility: a token invisible to this client (vision/fog) is not
     // "killed" via a clone — surrounding effects still play, without revealing the body
     if (token.isVisible === false) return;
     if (!mesh?.texture) return;
+
+    const comp = runner._composite;
+    if (comp?.tex && comp?.rect) {
+      this._build(comp.tex, comp.rect, cols, rows, { preBaked: true });
+      this.compositeCanvas = comp.canvas ?? null;
+      this.container = new PIXI.Container();
+      this.container.alpha = (token.document?.alpha ?? 1) * (mesh.alpha ?? 1);
+      for (const t of this.tiles) this.container.addChild(t.sprite);
+      this.ringTile = null;
+      runner.layer.addChild(this.container);
+      this.valid = true;
+      return;
+    }
+
     const base = mesh.texture;
     // Tiles are sliced across the ART bounds (subjectRect): for a ring token this is
     // the subject without ring-band expansion. The visible body boundary (for effect
@@ -473,11 +573,16 @@ class TokenCapture {
             // parent itself is positioned). Without copying position, the upgraded
             // body landed at scene (0,0) and the ring "disappeared".
             upgraded.position.set(ringBody.position.x, ringBody.position.y);
+            upgraded.visible = ringBody.visible;
+            upgraded.renderable = ringBody.renderable;
             const targetAlpha = ringBody.alpha;
             // swap crossfade: both bodies coexist for 150ms — placeholder fades out
             // while real art fades in (alpha sum ~ constant, zero flicker during
-            // quiet phases); placeholder is destroyed in .then() once complete
-            upgraded.alpha = 0;
+            // quiet phases); placeholder is destroyed in .then() once complete.
+            // When the ring is currently hidden (e.g. FallFinisher mid-air), swap
+            // immediately without crossfade so it never pops visible early.
+            const shouldCrossfade = targetAlpha > 0 && ringBody.visible !== false;
+            upgraded.alpha = shouldCrossfade ? 0 : targetAlpha;
             upgraded.rotation = ringBody.rotation;
             if (upgraded._subjectSprite) {
               upgraded._subjectSprite.renderable = false;
@@ -494,15 +599,15 @@ class TokenCapture {
             upgraded.tint = ringBody.tint;
             parent.addChildAt(upgraded, idx);
             if (ringTile) ringTile.sprite = upgraded;
-            if (targetAlpha > 0) {
+            if (shouldCrossfade) {
               let baseAlpha = targetAlpha;
               let lastUpAlpha = 0;
               this.runner.tween({ k: 0 }, { k: 1 }, {
                 duration: 150, ease: Ease.outQuad,
-                onUpdate: k => {
+                onUpdate: (_k, e) => {
                   if (!upgraded.destroyed) {
                     if (Math.abs(upgraded.alpha - lastUpAlpha) > 1e-4) baseAlpha = upgraded.alpha;
-                    lastUpAlpha = baseAlpha * k;
+                    lastUpAlpha = baseAlpha * e;
                     upgraded.alpha = lastUpAlpha;
                   }
                   if (!ringBody.destroyed) {
@@ -510,7 +615,7 @@ class TokenCapture {
                       ringBody.position.set(upgraded.position.x, upgraded.position.y);
                       ringBody.rotation = upgraded.rotation;
                     }
-                    ringBody.alpha = baseAlpha * (1 - k);
+                    ringBody.alpha = baseAlpha * (1 - e);
                   }
                 }
               }).then(() => {
@@ -540,7 +645,7 @@ class TokenCapture {
     this.valid = true;
   }
 
-  _build(base, rect, cols, rows) {
+  _build(base, rect, cols, rows, { preBaked = false } = {}) {
     const grid = this.runner.grid || 100;
     const c = cols ?? Math.min(16, Math.max(6, Math.round(rect.width / (grid * 0.16))));
     const r = rows ?? Math.min(16, Math.max(6, Math.round(rect.height / (grid * 0.16))));
@@ -548,14 +653,15 @@ class TokenCapture {
     // token mirroring: PRE-MIRROR THE SOURCE once — reordering frames
     // (below, legacy fallback) flips only THEIR ORDER while pixels inside each
     // cell remain unflipped, reassembling a scrambled mosaic (a sword crossing
-    // cell boundaries broke into offset pieces)
-    const flipU = (this.token.document?.texture?.scaleX ?? 1) < 0;
-    const flipV = (this.token.document?.texture?.scaleY ?? 1) < 0;
+    // cell boundaries broke into offset pieces). Pre-baked live mesh composites
+    // already include flip, ring, mask, and rotation.
+    const flipU = preBaked ? false : (this.token.document?.texture?.scaleX ?? 1) < 0;
+    const flipV = preBaked ? false : (this.token.document?.texture?.scaleY ?? 1) < 0;
     let srcBase = base;
-    let fx0 = base.frame?.x ?? 0;
-    let fy0 = base.frame?.y ?? 0;
-    let srcW = base.frame?.width ?? base.width;
-    let srcH = base.frame?.height ?? base.height;
+    let fx0 = preBaked ? 0 : (base.frame?.x ?? 0);
+    let fy0 = preBaked ? 0 : (base.frame?.y ?? 0);
+    let srcW = preBaked ? base.width : (base.frame?.width ?? base.width);
+    let srcH = preBaked ? base.height : (base.frame?.height ?? base.height);
     if (flipU || flipV) {
       try {
         const src = base.baseTexture?.resource?.source;
@@ -686,20 +792,72 @@ class TokenCapture {
   /**
    * Full-size copy of the token (for a "silhouette flash"). tint sets color,
    * 0xffffff produces a white silhouette; blend 'add' makes it additive/glowing.
+   * `circular: true` bakes a soft circular alpha mask in Canvas2D so square
+   * Dynamic Ring portraits never show hard rectangular corners.
    */
-  ghost({ tint = 0xffffff, alpha = 0.9, blend = 'add' } = {}) {
+  ghost({ tint = 0xffffff, alpha = 0.9, blend = 'add', circular = false } = {}) {
     const mesh = this.token?.mesh;
     if (!mesh?.texture || !this.rect) return null;
-    const s = new PIXI.Sprite(mesh.texture);
+    const td = this.token?.document?.texture ?? {};
+    const flipX = (td.scaleX ?? 1) < 0;
+    const flipY = (td.scaleY ?? 1) < 0;
+
+    let useTex = mesh.texture;
+    let bakedFlipped = false;
+    if (circular) {
+      try {
+        const srcTex = mesh.texture;
+        const src = srcTex?.baseTexture?.resource?.source;
+        const sw = src?.naturalWidth ?? src?.videoWidth ?? src?.width ?? 0;
+        const sh = src?.naturalHeight ?? src?.videoHeight ?? src?.height ?? 0;
+        if (src && sw >= 4 && sh >= 4 && typeof document !== 'undefined') {
+          const fr = srcTex.frame ?? { x: 0, y: 0, width: sw, height: sh };
+          const res = Number(srcTex.baseTexture?.resolution) || 1;
+          const sx = Math.max(0, Math.min(sw - 1, (fr.x || 0) * res));
+          const sy = Math.max(0, Math.min(sh - 1, (fr.y || 0) * res));
+          const sfW = Math.max(1, Math.min(sw - sx, (fr.width || sw) * res));
+          const sfH = Math.max(1, Math.min(sh - sy, (fr.height || sh) * res));
+          const W = Math.max(32, Math.min(256, Math.round(this.rect.width * 1.5)));
+          const H = Math.max(32, Math.min(256, Math.round(this.rect.height * 1.5)));
+          const cv = document.createElement('canvas');
+          cv.width = W;
+          cv.height = H;
+          const g2 = cv.getContext('2d');
+          if (g2) {
+            g2.save();
+            g2.translate(W / 2, H / 2);
+            if (flipX || flipY) g2.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+            g2.drawImage(src, sx, sy, sfW, sfH, -W / 2, -H / 2, W, H);
+            g2.restore();
+            g2.globalCompositeOperation = 'destination-in';
+            const rad = Math.min(W, H) * 0.5;
+            const grd = g2.createRadialGradient(W / 2, H / 2, rad * 0.66, W / 2, H / 2, rad * 0.98);
+            grd.addColorStop(0, 'rgba(255,255,255,1)');
+            grd.addColorStop(0.75, 'rgba(255,255,255,0.72)');
+            grd.addColorStop(1, 'rgba(255,255,255,0)');
+            g2.fillStyle = grd;
+            g2.fillRect(0, 0, W, H);
+            const maskedTex = PIXI.Texture.from(cv);
+            this.runner._addCleanup(() => { try { maskedTex.destroy(true); } catch { /* noop */ } });
+            useTex = maskedTex;
+            bakedFlipped = true;
+          }
+        }
+      } catch { /* fallback to unmasked mesh texture */ }
+    }
+
+    const gRect = (circular || this.compositeCanvas) ? (this.runner.subjectRect ?? this.rect) : this.rect;
+    const s = new PIXI.Sprite(useTex);
     s.anchor.set(0.5);
     s.position.set(this.center.x, this.center.y);
-    s.width = this.rect.width;
-    s.height = this.rect.height;
+    s.width = gRect.width;
+    s.height = gRect.height;
     // mirrored art: capture tiles are flipped via flipU/flipV, whereas a sprite
     // without signed scale would face the wrong way relative to the mosaic body
-    const td = this.token?.document?.texture ?? {};
-    if ((td.scaleX ?? 1) < 0) s.scale.x = -Math.abs(s.scale.x);
-    if ((td.scaleY ?? 1) < 0) s.scale.y = -Math.abs(s.scale.y);
+    if (!bakedFlipped) {
+      if (flipX) s.scale.x = -Math.abs(s.scale.x);
+      if (flipY) s.scale.y = -Math.abs(s.scale.y);
+    }
     s.tint = tint;
     s.alpha = alpha;
     s.blendMode = blend === 'add' ? ADD_BLEND : NORMAL_BLEND;
@@ -721,6 +879,14 @@ class TokenCapture {
 
 let _runnerSeq = 0;
 
+function isPhotosensitiveMode(): boolean {
+  try {
+    return canvas?.photosensitiveMode === true || game?.settings?.get?.('core', 'photosensitiveMode') === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Hidden-token registry: token.id -> { parts, owners }. Only the FIRST owner
  * records the initial visibility state; overlapping runners (double-click,
@@ -731,18 +897,710 @@ let _runnerSeq = 0;
  */
 const _hiddenTokens = new Map();
 
-// Shared camera across concurrent runners: "cinema" depth saves the initial
-// camera on 0->1 and restores on 1->0 (the last runner out restores the scene).
-// See zoomCamera/_returnCamera.
-let _cameraDepth = 0;
-let _cameraSaved = null;
+// Live FinisherRunner instances (used when handing off pre-existing direct shake deltas
+// into the unified cinema camera controller without a 1-frame pivot snap).
+const _liveRunners = new Set<any>();
+
+const DEG_TO_RAD = Math.PI / 180;
+
+/**
+ * Unified 60/144/240fps cinema camera controller shared across all concurrent finishers.
+ *
+ * Replaces raw `canvas.animatePan` calls so base pan/zoom/dolly, focus-shift whip-pans,
+ * impact punch-zoom, Dutch angle (`stage.rotation`), directional impact kick, and smooth
+ * trauma shake compose in a single pass with zero conflict and exact refcounted restoration.
+ */
+class FinisherCameraController {
+  declare depth: number;
+  declare saved: { x: number; y: number; s: number; rotation: number; cam3d: any } | null;
+  declare baseX: number;
+  declare baseY: number;
+  declare baseScale: number;
+  declare _panTween: {
+    fromX: number; fromY: number; fromS: number;
+    toX: number; toY: number; toS: number;
+    elapsed: number; duration: number;
+    ease: (p: number) => number;
+    resolve: () => void;
+    isReturn: boolean;
+  } | null;
+  declare _impulses: Array<{
+    runner: any;
+    zoomMul: number;
+    tiltRad: number;
+    kickX: number;
+    kickY: number;
+    attackMs: number;
+    holdMs: number;
+    releaseMs: number;
+    elastic: number;
+    elapsed: number;
+  }>;
+  declare _runnerShakes: Map<any, { x: number; y: number }>;
+  declare _attached: boolean;
+  declare _tickFn: (ticker: any) => void;
+
+  constructor() {
+    this.depth = 0;
+    this.saved = null;
+    this.baseX = 0;
+    this.baseY = 0;
+    this.baseScale = 1;
+    this._panTween = null;
+    this._impulses = [];
+    this._runnerShakes = new Map();
+    this._attached = false;
+    this._tickFn = (ticker: any) => this._onTicker(ticker);
+  }
+
+  get isActive(): boolean {
+    return this.saved !== null;
+  }
+
+  _ensureTicker(): void {
+    if (this._attached) return;
+    const ticker = canvas?.app?.ticker;
+    if (!ticker) return;
+    this._attached = true;
+    ticker.add(this._tickFn);
+  }
+
+  _detachTicker(): void {
+    if (!this._attached) return;
+    this._attached = false;
+    try { canvas?.app?.ticker?.remove?.(this._tickFn); } catch { /* noop */ }
+  }
+
+  _cancelExternalCamera(): void {
+    try {
+      (globalThis as any).showstopper?.smoothCamera?.cancelAll?.();
+    } catch { /* noop */ }
+    try {
+      (globalThis as any).foundry?.canvas?.animation?.CanvasAnimation?.terminateAnimation?.('canvas.animatePan');
+    } catch { /* noop */ }
+  }
+
+  /** Capture the true pre-finisher camera on 0->1, or inherit `saved` if interrupting a return. */
+  acquire(): boolean {
+    const stage = canvas?.stage;
+    if (!stage) return false;
+
+    if (!this.saved) {
+      this._cancelExternalCamera();
+      let preShakeX = 0;
+      let preShakeY = 0;
+      for (const r of _liveRunners) {
+        if (r?._shake && (r._shake.lastX !== 0 || r._shake.lastY !== 0)) {
+          preShakeX += r._shake.lastX;
+          preShakeY += r._shake.lastY;
+          this._runnerShakes.set(r, { x: r._shake.lastX, y: r._shake.lastY });
+        }
+      }
+      const origX = (Number(stage.pivot?.x) || 0) - preShakeX;
+      const origY = (Number(stage.pivot?.y) || 0) - preShakeY;
+      const origS = Number(stage.scale?.x) || 1;
+      const origRot = Number(stage.rotation) || 0;
+      this.saved = {
+        x: origX,
+        y: origY,
+        s: origS > 0 ? origS : 1,
+        rotation: origRot,
+        cam3d: is3DCanvasActive() ? save3DCameraState() : null
+      };
+      this.baseX = this.saved.x;
+      this.baseY = this.saved.y;
+      this.baseScale = this.saved.s;
+    } else if (this._panTween?.isReturn) {
+      const prev = this._panTween;
+      this._panTween = null;
+      prev.resolve();
+    }
+
+    this.depth++;
+    this._ensureTicker();
+    return true;
+  }
+
+  /** Smoothly interpolate base pan & logarithmic zoom on the unified ticker. */
+  panTo({
+    x = this.baseX,
+    y = this.baseY,
+    scale = this.baseScale,
+    duration = 400,
+    ease = Ease.inOutCubic,
+    isReturn = false
+  }: {
+    x?: number;
+    y?: number;
+    scale?: number;
+    duration?: number;
+    ease?: (p: number) => number;
+    isReturn?: boolean;
+  } = {}): Promise<void> {
+    if (!this.saved || !canvas?.stage) return Promise.resolve();
+    this._ensureTicker();
+    if (this._panTween) {
+      const prev = this._panTween;
+      this._panTween = null;
+      prev.resolve();
+    }
+    const dur = Math.max(0, Number(duration) || 0);
+    const toX = Number.isFinite(x) ? x : this.baseX;
+    const toY = Number.isFinite(y) ? y : this.baseY;
+    const maxZ = Number((globalThis as any).CONFIG?.Canvas?.maxZoom) || 3;
+    const minZ = Math.max(0.05, Math.min(0.25, this.saved?.s || 0.25, Number((canvas as any)?.dimensions?.minScale) || 0.25));
+    const rawS = Number.isFinite(scale) && scale > 0 ? scale : this.baseScale;
+    const toS = Math.max(minZ, Math.min(maxZ, rawS));
+
+    if (dur <= 0) {
+      this.baseX = toX;
+      this.baseY = toY;
+      this.baseScale = toS;
+      if (isReturn) this._finishReturn();
+      else this._applyFrame();
+      return Promise.resolve();
+    }
+
+    return new Promise<void>(resolve => {
+      this._panTween = {
+        fromX: this.baseX,
+        fromY: this.baseY,
+        fromS: this.baseScale,
+        toX,
+        toY,
+        toS,
+        elapsed: 0,
+        duration: dur,
+        ease: typeof ease === 'function' ? ease : Ease.inOutCubic,
+        resolve,
+        isReturn
+      };
+    });
+  }
+
+  /** Layer a punch-zoom, Dutch-angle tilt, and directional impact kick with elastic settle. */
+  addImpulse(runner: any, {
+    zoom = 0.16,
+    tiltDeg = 2.0,
+    kick = 18,
+    dir = { x: 1, y: 0 },
+    attackMs = 50,
+    holdMs = 95,
+    releaseMs = 360,
+    elastic = 0.14
+  }: any = {}): void {
+    if (!this.saved || !canvas?.stage || isPhotosensitiveMode()) return;
+    const zoomMul = Math.max(-0.28, Math.min(0.28, Number(zoom) || 0));
+    const clampedDeg = Math.max(-3.5, Math.min(3.5, Number(tiltDeg) || 0));
+    const tiltRad = clampedDeg * DEG_TO_RAD;
+    const dLen = Math.hypot(dir?.x ?? 0, dir?.y ?? 0) || 1;
+    const dx = (dir?.x ?? 1) / dLen;
+    const dy = (dir?.y ?? 0) / dLen;
+    const scaleDiv = Math.max(0.5, this.baseScale || 1);
+    const kickPx = Math.max(-48, Math.min(48, Number(kick) || 0)) / scaleDiv;
+    this._impulses.push({
+      runner,
+      zoomMul,
+      tiltRad,
+      kickX: dx * kickPx,
+      kickY: dy * kickPx,
+      attackMs: Math.max(16, Number(attackMs) || 50),
+      holdMs: Math.max(0, Number(holdMs) || 0),
+      releaseMs: Math.max(60, Number(releaseMs) || 320),
+      elastic: Math.max(0, Math.min(0.4, Number(elastic) || 0)),
+      elapsed: 0
+    });
+    this._ensureTicker();
+  }
+
+  setRunnerShake(runner: any, x: number, y: number): void {
+    if (x === 0 && y === 0) {
+      this._runnerShakes.delete(runner);
+    } else {
+      this._runnerShakes.set(runner, { x, y });
+    }
+    if (this.saved) this._applyFrame();
+  }
+
+  hasRunnerImpulses(runner: any): boolean {
+    for (const imp of this._impulses) {
+      if (imp.runner === runner) return true;
+    }
+    return false;
+  }
+
+  clearRunner(runner: any, { dropImpulses = false }: { dropImpulses?: boolean } = {}): void {
+    this._runnerShakes.delete(runner);
+    for (let i = this._impulses.length - 1; i >= 0; i--) {
+      const imp = this._impulses[i];
+      if (imp.runner !== runner) continue;
+      if (dropImpulses) {
+        this._impulses.splice(i, 1);
+      } else {
+        // Release reference to disposed runner and settle any lingering tail gently
+        imp.runner = null;
+        if (imp.elapsed < imp.attackMs + imp.holdMs) {
+          imp.holdMs = Math.max(0, imp.elapsed - imp.attackMs);
+        }
+        const rem = imp.attackMs + imp.holdMs + imp.releaseMs - imp.elapsed;
+        if (rem > 160) {
+          imp.releaseMs = Math.max(60, imp.elapsed - imp.attackMs - imp.holdMs + 160);
+        }
+      }
+    }
+    if (dropImpulses && this.saved && this.depth > 0) {
+      this._applyFrame();
+    }
+  }
+
+  async release(returnMs = 650): Promise<void> {
+    this.depth = Math.max(0, this.depth - 1);
+    if (this.depth > 0) return;
+    const saved = this.saved;
+    if (!saved || !canvas?.stage) {
+      this._finishReturn();
+      return;
+    }
+    if (is3DCanvasActive() && saved.cam3d) {
+      try {
+        await restore3DCameraState(saved.cam3d, returnMs);
+      } finally {
+        if (this.depth === 0 && this.saved === saved) {
+          this.saved = null;
+          this._impulses.length = 0;
+          this._runnerShakes.clear();
+          this._detachTicker();
+        }
+      }
+      return;
+    }
+    await this.panTo({
+      x: saved.x,
+      y: saved.y,
+      scale: saved.s,
+      duration: Math.max(0, Number(returnMs) || 0),
+      ease: Ease.inOutCubic,
+      isReturn: true
+    });
+  }
+
+  _finishReturn(): void {
+    if (this.depth > 0) return;
+    const saved = this.saved;
+    if (this._panTween) {
+      const tw = this._panTween;
+      this._panTween = null;
+      tw.resolve();
+    }
+    this._impulses.length = 0;
+    this._runnerShakes.clear();
+    for (const r of _liveRunners) {
+      if (r?._shake) {
+        r._shake.lastX = 0;
+        r._shake.lastY = 0;
+      }
+    }
+    if (saved && canvas?.stage && !is3DCanvasActive()) {
+      this._writeStage(saved.x, saved.y, saved.s, saved.rotation);
+    }
+    this.saved = null;
+    this._detachTicker();
+  }
+
+  resetOnTeardown(): void {
+    this.depth = 0;
+    if (this._panTween) {
+      const tw = this._panTween;
+      this._panTween = null;
+      tw.resolve();
+    }
+    this._impulses.length = 0;
+    this._runnerShakes.clear();
+    for (const r of _liveRunners) {
+      if (r?._shake) {
+        r._shake.lastX = 0;
+        r._shake.lastY = 0;
+      }
+    }
+    this.saved = null;
+    this._detachTicker();
+  }
+
+  _onTicker(ticker: any): void {
+    const rawVal = typeof ticker === "object" && ticker !== null && Number.isFinite(ticker.deltaMS)
+      ? ticker.deltaMS
+      : canvas?.app?.ticker?.deltaMS;
+    const rawDms = Math.min(100, Number.isFinite(rawVal) ? rawVal : 16);
+    this.step(rawDms);
+  }
+
+  /** Advance base pan/zoom and layered impulses by `rawDms` real milliseconds. */
+  step(rawDms: number): void {
+    if (!this.saved || !canvas?.stage) {
+      this._detachTicker();
+      return;
+    }
+    const dms = Math.max(0, Math.min(100, Number(rawDms) || 0));
+
+    let finishedReturn = false;
+    if (this._panTween) {
+      const tw = this._panTween;
+      tw.elapsed += dms;
+      const k = tw.duration <= 0 ? 1 : Math.min(1, tw.elapsed / tw.duration);
+      const e = tw.ease(k);
+      this.baseX = tw.fromX + (tw.toX - tw.fromX) * e;
+      this.baseY = tw.fromY + (tw.toY - tw.fromY) * e;
+      if (tw.fromS > 0 && tw.toS > 0) {
+        this.baseScale = tw.fromS * Math.pow(tw.toS / tw.fromS, e);
+      } else {
+        this.baseScale = tw.fromS + (tw.toS - tw.fromS) * e;
+      }
+      if (k >= 1) {
+        this._panTween = null;
+        if (tw.isReturn && this.depth === 0) finishedReturn = true;
+        tw.resolve();
+      }
+    }
+
+    for (let i = this._impulses.length - 1; i >= 0; i--) {
+      const imp = this._impulses[i];
+      const hs = imp.runner && !imp.runner._stopped ? imp.runner._hitstop : null;
+      // Let attack reach full punch/tilt immediately on impact, then hold peak across hitstop
+      const stepMs = (hs && imp.elapsed >= imp.attackMs) ? dms * hs.timeScale : dms;
+      imp.elapsed += stepMs;
+      if (imp.elapsed >= imp.attackMs + imp.holdMs + imp.releaseMs) {
+        this._impulses.splice(i, 1);
+      }
+    }
+
+    if (finishedReturn) {
+      this._finishReturn();
+      return;
+    }
+    this._applyFrame();
+  }
+
+  _impulseWeight(imp: any): number {
+    const t = imp.elapsed;
+    if (t <= 0) return 0;
+    if (t < imp.attackMs) return Ease.outCubic(t / imp.attackMs);
+    const afterAttack = t - imp.attackMs;
+    if (afterAttack <= imp.holdMs) return 1;
+    const u = Math.min(1, (afterAttack - imp.holdMs) / imp.releaseMs);
+    if (u >= 1) return 0;
+    if (imp.elastic > 0) {
+      const decay = Math.pow(1 - u, 2.15);
+      const wave = Math.cos(u * Math.PI * (1 + imp.elastic * 1.4));
+      return decay * wave;
+    }
+    return 1 - Ease.inOutCubic(u);
+  }
+
+  _applyFrame(): void {
+    if (!this.saved || !canvas?.stage || is3DCanvasActive()) return;
+    let zoomSum = 0;
+    let tiltSum = 0;
+    let kickX = 0;
+    let kickY = 0;
+    if (!isPhotosensitiveMode()) {
+      for (const imp of this._impulses) {
+        const w = this._impulseWeight(imp);
+        zoomSum += imp.zoomMul * w;
+        tiltSum += imp.tiltRad * w;
+        kickX += imp.kickX * w;
+        kickY += imp.kickY * w;
+      }
+    }
+    let shakeX = 0;
+    let shakeY = 0;
+    for (const s of this._runnerShakes.values()) {
+      shakeX += s.x;
+      shakeY += s.y;
+    }
+    const clampedZoom = Math.max(-0.35, Math.min(0.35, zoomSum));
+    const clampedTilt = Math.max(-0.07, Math.min(0.07, tiltSum));
+    const maxZ = Number((globalThis as any).CONFIG?.Canvas?.maxZoom) || 3;
+    const minZ = Math.max(0.05, Math.min(0.25, this.saved.s || 0.25, Number((canvas as any)?.dimensions?.minScale) || 0.25));
+    const finalScale = Math.max(minZ, Math.min(maxZ, this.baseScale * (1 + clampedZoom)));
+    const finalX = this.baseX + kickX + shakeX;
+    const finalY = this.baseY + kickY + shakeY;
+    const finalRot = (this.saved.rotation || 0) + clampedTilt;
+    this._writeStage(finalX, finalY, finalScale, finalRot);
+  }
+
+  _writeStage(x: number, y: number, scale: number, rotation: number): void {
+    const stage = canvas?.stage;
+    if (!stage) return;
+    // Prevent SmoothCamera drag/wheel ticker from fighting the cinema camera if triggered mid-finisher
+    try {
+      const sc = (globalThis as any).showstopper?.smoothCamera;
+      sc?.cancelPan?.();
+      sc?.cancelZoom?.();
+    } catch { /* noop */ }
+    if (typeof (canvas as any)?.pan === 'function') {
+      try {
+        (canvas as any).pan({ x, y, scale, __sstInternal: true });
+      } catch {
+        stage.pivot?.set?.(x, y);
+        stage.scale?.set?.(scale, scale);
+      }
+    } else {
+      stage.pivot?.set?.(x, y);
+      stage.scale?.set?.(scale, scale);
+    }
+    try { stage.rotation = rotation; } catch { /* readonly stub */ }
+  }
+}
+
+/**
+ * Shared cinema atmosphere controller: manages the soft dynamic edge vignette
+ * (20..30% edge darkening peaking on impact) and slim letterbox bars (7..8% via
+ * `showstopper.cinematicBars`) with independent refcount safety across concurrent finishers.
+ */
+class FinisherAtmosphereController {
+  declare vignetteDepth: number;
+  declare barsDepth: number;
+  declare uiDepth: number;
+  declare _activeBarHeight: number;
+  declare vignetteEl: any;
+  declare baseOpacity: number;
+  declare _pulseTimer: any;
+  declare _removeTimer: any;
+  declare _uiRevealTimer: any;
+
+  constructor() {
+    this.vignetteDepth = 0;
+    this.barsDepth = 0;
+    this.uiDepth = 0;
+    this._activeBarHeight = 0;
+    this.vignetteEl = null;
+    this.baseOpacity = 0.22;
+    this._pulseTimer = null;
+    this._removeTimer = null;
+    this._uiRevealTimer = null;
+  }
+
+  get depth(): number {
+    return Math.max(this.vignetteDepth, this.barsDepth, this.uiDepth);
+  }
+
+  acquire({
+    duration = 3000,
+    barHeight = 12.81,
+    bars = true,
+    vignette = true,
+    hideUi = false,
+    elevated = true,
+    aspect = null
+  }: {
+    duration?: number;
+    barHeight?: number;
+    bars?: boolean;
+    vignette?: boolean;
+    hideUi?: boolean;
+    elevated?: boolean;
+    aspect?: number | null;
+  } = {}): void {
+    if (vignette) {
+      if (this._removeTimer) {
+        clearTimeout(this._removeTimer);
+        this._removeTimer = null;
+      }
+      this.vignetteDepth++;
+
+      if (typeof document !== 'undefined' && document?.body) {
+        let el = this.vignetteEl;
+        let created = false;
+        if (!el) {
+          el = document.createElement('div');
+          el.className = 'ss-finisher-vignette';
+          el.style.position = 'fixed';
+          el.style.inset = '0';
+          el.style.pointerEvents = 'none';
+          el.style.zIndex = '9993';
+          el.style.background = 'radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 46%, rgba(0, 0, 0, 0.38) 78%, rgba(0, 0, 0, 0.88) 100%)';
+          el.style.opacity = '0';
+          el.style.transition = 'opacity 420ms cubic-bezier(0.22, 1, 0.36, 1)';
+          document.body.appendChild(el);
+          this.vignetteEl = el;
+          created = true;
+        }
+        if (created) {
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              if (this.vignetteDepth > 0 && this.vignetteEl === el && !this._pulseTimer) {
+                el.style.opacity = String(this.baseOpacity);
+              }
+            });
+          } else if (!this._pulseTimer) {
+            el.style.opacity = String(this.baseOpacity);
+          }
+        } else if (!this._pulseTimer) {
+          el.style.transition = 'opacity 220ms ease-out';
+          el.style.opacity = String(this.baseOpacity);
+        }
+      }
+    }
+
+    if (bars) {
+      this.barsDepth++;
+      try {
+        const cb = (globalThis as any).showstopper?.cinematicBars;
+        if (cb) {
+          const parsedH = Number(barHeight);
+          const reqH = Number.isFinite(parsedH) ? Math.max(0, parsedH) : 12.81;
+          const effHeight = Math.max(this._activeBarHeight, reqH);
+          this._activeBarHeight = effHeight;
+          // Generous safety timeout so bars never auto-hide mid-finisher (cold/force/soul/fall + hitstop + particle tail);
+          // normal teardown always hides promptly via `release() -> hideLocal()`.
+          const dur = Math.max(4000, (Number(duration) || 3000) + 3500);
+          const barOpts = { elevated: Boolean(elevated), aspect: aspect ?? null };
+          if (typeof cb.showLocal === 'function') cb.showLocal(dur, effHeight, barOpts);
+          else cb.show?.(dur, effHeight, barOpts);
+        }
+      } catch { /* cinematicBars optional */ }
+    }
+
+    if (hideUi) {
+      if (this._uiRevealTimer) {
+        clearTimeout(this._uiRevealTimer);
+        this._uiRevealTimer = null;
+      }
+      this.uiDepth++;
+      try {
+        const cl = typeof document !== 'undefined' ? document?.body?.classList : null;
+        if (cl) {
+          cl.remove('ss-finisher-reveal-ui');
+          cl.add('ss-finisher-hide-ui');
+        }
+      } catch { /* noop */ }
+    }
+  }
+
+  pulseVignette(peak = 0.34, holdMs = 150, releaseMs = 420): void {
+    const el = this.vignetteEl;
+    if (!el || this.vignetteDepth <= 0) return;
+    if (this._pulseTimer) {
+      clearTimeout(this._pulseTimer);
+      this._pulseTimer = null;
+    }
+    const clampedPeak = Math.max(this.baseOpacity, Math.min(0.4, Number(peak) || 0.34));
+    el.style.transition = 'opacity 90ms ease-out';
+    el.style.opacity = String(clampedPeak);
+    const delay = Math.max(60, Number(holdMs) || 150);
+    const rel = Math.max(160, Number(releaseMs) || 420);
+    this._pulseTimer = setTimeout(() => {
+      this._pulseTimer = null;
+      if (this.vignetteDepth > 0 && this.vignetteEl === el) {
+        el.style.transition = `opacity ${rel}ms ease-out`;
+        el.style.opacity = String(this.baseOpacity);
+      }
+    }, delay);
+    this._pulseTimer?.unref?.();
+  }
+
+  release({ bars = true, vignette = true, hideUi = false } = {}): void {
+    if (bars && this.barsDepth > 0) {
+      this.barsDepth--;
+      if (this.barsDepth === 0) {
+        this._activeBarHeight = 0;
+        try { (globalThis as any).showstopper?.cinematicBars?.hideLocal?.(); } catch { /* noop */ }
+      }
+    }
+    if (hideUi && this.uiDepth > 0) {
+      this.uiDepth--;
+      if (this.uiDepth === 0) {
+        try {
+          const cl = typeof document !== 'undefined' ? document?.body?.classList : null;
+          if (cl) {
+            cl.add('ss-finisher-reveal-ui');
+            cl.remove('ss-finisher-hide-ui');
+            if (this._uiRevealTimer) clearTimeout(this._uiRevealTimer);
+            this._uiRevealTimer = setTimeout(() => {
+              this._uiRevealTimer = null;
+              if (this.uiDepth === 0) {
+                try { document?.body?.classList?.remove('ss-finisher-reveal-ui'); } catch { /* noop */ }
+              }
+            }, 460);
+            this._uiRevealTimer?.unref?.();
+          }
+        } catch { /* noop */ }
+      }
+    }
+    if (vignette && this.vignetteDepth > 0) {
+      this.vignetteDepth--;
+      if (this.vignetteDepth === 0) {
+        if (this._pulseTimer) {
+          clearTimeout(this._pulseTimer);
+          this._pulseTimer = null;
+        }
+        const el = this.vignetteEl;
+        if (el) {
+          el.style.transition = 'opacity 420ms cubic-bezier(0.22, 1, 0.36, 1)';
+          el.style.opacity = '0';
+          if (this._removeTimer) clearTimeout(this._removeTimer);
+          this._removeTimer = setTimeout(() => {
+            this._removeTimer = null;
+            if (this.vignetteDepth === 0 && this.vignetteEl === el) {
+              try { el.remove(); } catch { /* noop */ }
+              this.vignetteEl = null;
+            }
+          }, 460);
+          this._removeTimer?.unref?.();
+        }
+      }
+    }
+  }
+
+  resetOnTeardown(): void {
+    const hadBars = this.barsDepth > 0;
+    this.vignetteDepth = 0;
+    this.barsDepth = 0;
+    this.uiDepth = 0;
+    this._activeBarHeight = 0;
+    if (this._pulseTimer) {
+      clearTimeout(this._pulseTimer);
+      this._pulseTimer = null;
+    }
+    if (this._removeTimer) {
+      clearTimeout(this._removeTimer);
+      this._removeTimer = null;
+    }
+    if (this._uiRevealTimer) {
+      clearTimeout(this._uiRevealTimer);
+      this._uiRevealTimer = null;
+    }
+    try {
+      const cl = typeof document !== 'undefined' ? document?.body?.classList : null;
+      cl?.remove('ss-finisher-hide-ui', 'ss-finisher-reveal-ui');
+    } catch { /* noop */ }
+    if (hadBars) {
+      try { (globalThis as any).showstopper?.cinematicBars?.hideLocal?.(); } catch { /* noop */ }
+    }
+    if (this.vignetteEl) {
+      try { this.vignetteEl.remove(); } catch { /* noop */ }
+      this.vignetteEl = null;
+    }
+  }
+}
+
+const _cinemaCam = new FinisherCameraController();
+const _cinemaAtmo = new FinisherAtmosphereController();
+
+try {
+  Hooks?.on?.('canvasTearDown', () => {
+    _cinemaCam.resetOnTeardown();
+    _cinemaAtmo.resetOnTeardown();
+  });
+} catch { /* Hooks unavailable during module import */ }
+
 // One-time warnings for non-numeric `from` values in tweens (key: Class.prop).
 const _tweenWarned = new Set();
 // Reusable scratch array for _enforceHidden (runs every frame — zero allocations).
 const _enforceScratch = [];
 
 export class FinisherRunner {
-  declare id; declare effectId; declare token; declare options; declare seed; declare _rng; declare _gmRng; declare baseGrid; declare visualRect; declare subjectRect; declare radius; declare scaleK; declare grid; declare fpSize; declare bounds; declare center; declare attacker; declare attackerCenter; declare dirFromAttacker; declare clock; declare _stopped; declare _disposed; declare _tweens; declare _timers; declare _systems; declare _transients; declare _tickerFns; declare _cleanups; declare _domNodes; declare _shake; declare _cameraSaved; declare _keepHidden; declare _hiddenTokensById; declare layer; declare uiLayer; declare fx; declare _tickFn; declare _cameraClaims; declare _captures;
+  declare id; declare effectId; declare token; declare options; declare seed; declare _rng; declare _gmRng; declare baseGrid; declare visualRect; declare subjectRect; declare radius; declare scaleK; declare grid; declare fpSize; declare bounds; declare center; declare attacker; declare attackerCenter; declare dirFromAttacker; declare clock; declare _stopped; declare _halted; declare _disposed; declare _tweens; declare _timers; declare _systems; declare _transients; declare _tickerFns; declare _rawTickerFns; declare _cleanups; declare _domNodes; declare _shake; declare _hitstop; declare _timeRamp; declare _impactFrame; declare _cameraSaved; declare _cameraReturnMs; declare _cameraPunchClaim; declare _cameraSeq; declare _cinemaAtmoClaimed; declare _cinemaAtmoFlags; declare _keepHidden; declare _hiddenTokensById; declare _composite; declare layer; declare uiLayer; declare fx; declare _tickFn; declare _cameraClaims; declare _captures;
   /** @param {{ effectId: string, token: object, options: object, seed?: number }} init */
   constructor({ effectId, token, options = {}, seed = null }: any) {
     this.id = `finisher-${effectId}-${++_runnerSeq}`;
@@ -811,23 +1669,41 @@ export class FinisherRunner {
 
     this.clock = 0;
     this._stopped = false;
+    this._halted = false;
     this._disposed = false;
     this._tweens = new Set();
     this._timers = new Set();
     this._systems = new Set();
     this._transients = new Set();
     this._tickerFns = new Set();
+    this._rawTickerFns = new Set();
     this._cleanups = [];
     this._domNodes = [];
     this._shake = null;
+    this._hitstop = null;
+    this._timeRamp = null;
+    this._impactFrame = null;
     this._cameraSaved = null;
+    this._cameraClaims = 0;
+    this._cameraPunchClaim = false;
+    this._cameraSeq = 0;
+    this._cameraReturnMs = 550;
+    this._cinemaAtmoClaimed = false;
+    this._cinemaAtmoFlags = null;
     this._keepHidden = options.keepHidden === true;
+    _liveRunners.add(this);
     // tokens hidden by THIS runner (victim + attacker if lunging):
     // _hiddenTokens is the shared registry, while this per-runner map drives
     // per-frame enforcement and restoration in _dispose
     this._hiddenTokensById = new Map();
 
-    this._hideTokenVisuals(token);
+    // Bake live ringed token mesh (ring + pop-out subject + blood overlay) BEFORE hiding visuals
+    // or running any choreography that calls applyRingOnly, so the ring stays bound to the token.
+    this._composite = _bakeLiveMeshComposite(token);
+
+    if (!options.deferHide) {
+      this._hideTokenVisuals(token);
+    }
 
     this.layer = new PIXI.Container();
     this.layer.sortableChildren = true;
@@ -942,10 +1818,11 @@ export class FinisherRunner {
     const st = { spr: t.sprite, from: from ?? t.sprite?.tint };
     return this.tween(st, {}, {
       duration, delay, ease,
-      onUpdate: (k) => {
+      onUpdate: (_k, e) => {
         if (t.sprite !== st.spr) { st.spr = t.sprite; st.from = from ?? t.sprite?.tint; }
         if (!Number.isFinite(st.from)) st.from = 0xFFFFFF;
-        if (st.spr && !st.spr.destroyed) st.spr.tint = lerpColor(st.from, toColor, k);
+        const clamped = Math.max(0, Math.min(1, e));
+        if (st.spr && !st.spr.destroyed) st.spr.tint = lerpColor(st.from, toColor, clamped);
       }
     });
   }
@@ -999,6 +1876,7 @@ export class FinisherRunner {
   flash({ x = this.center.x, y = this.center.y, radius = this.grid * 2.5, duration = 450,
     color = 0xffffff, peak = 0.95 } = {}) {
     if (this._stopped) return null;
+    const effPeak = isPhotosensitiveMode() ? Math.min(0.28, peak * 0.35) : peak;
     const s = new PIXI.Sprite(ParticleTextures.soft());
     s.anchor.set(0.5);
     s.blendMode = ADD_BLEND;
@@ -1008,7 +1886,7 @@ export class FinisherRunner {
     this.layer.addChild(s);
     this._addTransient(s);
     const st = { r: radius * 0.4, a: 0 };
-    this.tween(st, { r: radius, a: peak }, {
+    this.tween(st, { r: radius, a: effPeak }, {
       duration: Math.max(40, duration * 0.25), ease: Ease.outQuad,
       onUpdate: () => { s.width = s.height = st.r * 2; s.alpha = st.a; }
     }).then(() => this.tween(st, { a: 0, r: radius * 1.25 }, {
@@ -1129,7 +2007,11 @@ export class FinisherRunner {
         const i0 = Math.max(0, Math.min(N - 1, Math.floor(tail * N)));
         const i1 = Math.max(i0 + 1, Math.min(N, Math.ceil(head * N)));
         const span = Math.max(1, i1 - i0);
-        const fade = state.p > 0.68 ? Math.max(0, 1 - (state.p - 0.68) / 0.32) : 1;
+        let fade = 1;
+        if (state.p > 0.68) {
+          const f = Math.min(1, (state.p - 0.68) / 0.32);
+          fade = 1 - f * f * (3 - 2 * f);
+        }
         if (fade <= 0.01) return;
         const drawBlade = (halfW, col, alpha) => {
           const poly = [];
@@ -1297,11 +2179,11 @@ export class FinisherRunner {
       const y1 = wrap.y;
       await this.tween({ k: 0 }, { k: 1 }, {
         duration: exitMs, ease: Ease.inCubic,
-        onUpdate: k => {
+        onUpdate: (_k, e) => {
           if (!wrap.destroyed) {
-            wrap.alpha = 1 - k;
-            wrap.scale.set(1 + 0.06 * k);
-            wrap.y = y1 - 16 * k;
+            wrap.alpha = 1 - e;
+            wrap.scale.set(1 + 0.06 * e);
+            wrap.y = y1 - 16 * e;
           }
         }
       });
@@ -1312,7 +2194,9 @@ export class FinisherRunner {
 
   /** Fullscreen flash (DOM overlay above the canvas, below UI chrome). */
   screenFlash({ color = '#ffffff', duration = 320, peak = 0.55 } = {}) {
-    if (this._stopped) return null;
+    if (this._stopped || isPhotosensitiveMode()) return null;
+    const intScale = Math.max(0.5, Math.min(1.5, Number(this.options?.intensity) || 1));
+    const effPeak = Math.min(0.85, peak * intScale);
     const div = document.createElement('div');
     div.className = 'ss-finisher-screenflash';
     div.style.background = color;
@@ -1323,123 +2207,965 @@ export class FinisherRunner {
     document.body.appendChild(div);
     this._domNodes.push(div);
     requestAnimationFrame(() => {
-      if (!this._stopped) div.style.opacity = String(peak);
+      if (!this._stopped) div.style.opacity = String(effPeak);
     });
-    this.after(attackMs + 20, () => {
-      div.style.transition = `opacity ${fadeMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
-      div.style.opacity = '0';
+    // Drive fade-out & DOM cleanup on REAL time (_rawTickerFns) so post-hitstop
+    // slow-mo ramp-out never traps the screen in a prolonged peak-brightness flash.
+    const fadeStartAt = attackMs + 20;
+    const removeAt = attackMs + fadeMs + 90;
+    let elapsed = 0;
+    let fading = false;
+    const wrapped = this._addRawTickerFn((rawDms: number) => {
+      elapsed += rawDms;
+      if (!fading && elapsed >= fadeStartAt) {
+        fading = true;
+        div.style.transition = `opacity ${fadeMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        div.style.opacity = '0';
+      }
+      if (elapsed >= removeAt) {
+        this._removeRawTickerFn(wrapped);
+        this._removeDom(div);
+      }
     });
-    this.after(attackMs + fadeMs + 90, () => this._removeDom(div));
     return div;
   }
 
   /** Camera shake via stage pivot (does not conflict with concurrent animatePan). */
   shake({ duration = 500, strength = 14 } = {}) {
-    if (this._stopped) return;
+    if (this._stopped || isPhotosensitiveMode()) return;
+    const intScale = Math.max(0.5, Math.min(1.5, Number(this.options?.intensity) || 1));
+    const effStrength = Math.max(0, (Number(strength) || 0) * intScale);
     if (is3DCanvasActive()) {
-      shake3DCamera(strength, duration);
+      shake3DCamera(effStrength, duration);
     }
-    // clear any PREVIOUS shake offset before replacing the slot: the new shake
-    // starts with its own lastX/lastY = 0, so an uncompensated remainder from the
-    // old shake would stay baked into pivot until the next pan
-    if (this._shake) this._applyShakeOffset(0, 0);
-    const sh = { t: 0, duration, strength, lastX: 0, lastY: 0, until: this.clock + duration };
+    const dur = Math.max(1, Number(duration) || 1);
+    const prev = this._shake;
+    if (effStrength <= 0) {
+      if (prev) {
+        this._applyShakeOffset(0, 0);
+        this._shake = null;
+      }
+      return;
+    }
+    // Carry over the live quantized pivot offset when superseding an active shake
+    // so overlapping shakes transition smoothly instead of snapping back to (0, 0) for 1 frame.
+    const prevX = prev ? prev.lastX : 0;
+    const prevY = prev ? prev.lastY : 0;
+    const initAngle = prev
+      ? prev.angle + Math.PI + (Math.random() - 0.5) * (Math.PI * 0.68)
+      : Math.random() * Math.PI * 2;
+    const initMag = 0.65 + Math.random() * 0.35;
+    const sh = {
+      t: 0,
+      duration: dur,
+      strength: effStrength,
+      lastX: prevX,
+      lastY: prevY,
+      // Smooth interpolated trauma-shake: keyframes advance every ~32ms across opposite
+      // hemispheres and interpolate with cubic smoothstep so 60/120/144/240Hz stay silky
+      stepMs: 32,
+      stepT: 0,
+      fromX: prevX / effStrength,
+      fromY: prevY / effStrength,
+      toX: Math.cos(initAngle) * initMag,
+      toY: Math.sin(initAngle) * initMag,
+      angle: initAngle
+    };
     this._shake = sh;
-    this.after(duration + 60, () => {
-      // A superseded shake's cleanup must not cancel the active one: the slot may
-      // have been overwritten by a newer shake (dashStrike <-> first choreography
-      // shake overlap, thunder waves, singularity rumble <-> blast). The stale
-      // timer would otherwise kill a live shake mid-flight and leave a stuck pivot offset.
-      if (this._shake !== sh) return;
-      this._applyShakeOffset(0, 0);
-      this._shake = null;
-    });
   }
 
   _applyShakeOffset(x, y) {
-    const stage = canvas?.stage;
     const sh = this._shake;
-    if (!stage?.pivot || !sh) return;
-    stage.pivot.x += x - sh.lastX;
-    stage.pivot.y += y - sh.lastY;
-    sh.lastX = x; sh.lastY = y;
+    if (!sh) return;
+    // Snap offsets to 1/16 px (exact binary float) so repeated delta writes leave zero IEEE-754 drift
+    const qx = x === 0 ? 0 : Math.round(x * 16) / 16;
+    const qy = y === 0 ? 0 : Math.round(y * 16) / 16;
+    if (_cinemaCam.isActive) {
+      if (qx !== sh.lastX || qy !== sh.lastY) {
+        sh.lastX = qx;
+        sh.lastY = qy;
+        _cinemaCam.setRunnerShake(this, qx, qy);
+      }
+      return;
+    }
+    const stage = canvas?.stage;
+    if (!stage?.pivot) return;
+    const dx = qx - sh.lastX;
+    const dy = qy - sh.lastY;
+    if (dx !== 0 || dy !== 0) {
+      stage.pivot.x += dx;
+      stage.pivot.y += dy;
+      sh.lastX = qx;
+      sh.lastY = qy;
+    }
   }
 
-  /** Zoom camera onto the token and return. Respects options.camera === false. */
-  async zoomCamera({ scale = 1.7, ms = 600, holdMs = 0, returnMs = 800 } = {}) {
-    if (this.options.camera === false || this._stopped) return;
-    const stage = canvas?.stage;
-    if (!stage) return;
-    // Camera is a shared resource across concurrent runners (multiple tokens
-    // animating at once): save the origin only on depth 0->1. A per-runner slot
-    // during overlap would capture the ALREADY zoomed camera of the second zoom
-    // and return the scene "into the first zoom".
-    // Only record saved state when NONE exists: during another runner's return
-    // window (depth already 0 while pan is still moving and `saved` is alive),
-    // a new claimant must inherit the PRE-zoom origin — snapshotting the mid-pan
-    // pivot would park its own return halfway through the pull-back.
-    if (!_cameraSaved) {
-      _cameraSaved = {
-        x: stage.pivot.x,
-        y: stage.pivot.y,
-        s: stage.scale.x,
-        cam3d: is3DCanvasActive() ? save3DCameraState() : null
+  /**
+   * Fighting-game hitlag / hitstop: freezes (or heavily slows via `timeScale`) the
+   * runner's simulation clock, tweens, timers, particles, and camera shake for `ms`
+   * real-time milliseconds while applying time-based micro-shudder to `target`
+   * (defaults to `this.layer`). On release, vibration resets strictly to zero and
+   * simulation time smoothly ramps back to 1.0 over `rampOut` real milliseconds
+   * (silky bullet-time release instead of a harsh 1-frame snap).
+   *
+   * Uses a deterministic time-phase shudder (never touches `_rng`, preserving
+   * cross-client seed determinism and identical cadence across 60/120/144/240Hz).
+   * Respects `core.photosensitiveMode` (suppresses micro-shudder while keeping the
+   * dramatic freeze beat).
+   */
+  hitstop(ms = 75, {
+    timeScale = 0.03,
+    jitter = 6,
+    dir = null,
+    target = null,
+    rampOut = null
+  }: {
+    timeScale?: number;
+    jitter?: number;
+    dir?: { x: number; y: number } | null;
+    target?: any;
+    rampOut?: number | null;
+  } = {}) {
+    const dur = Math.max(0, Number(ms) || 0);
+    if (this._stopped || dur <= 0) return Promise.resolve();
+    if (this._hitstop) this._finishHitstop();
+    this._timeRamp = null;
+
+    const intScale = Math.max(0.5, Math.min(1.5, Number(this.options?.intensity) || 1));
+    const d = dir && Number.isFinite(dir.x) && Number.isFinite(dir.y)
+      ? dir
+      : (this.dirFromAttacker ?? { x: 1, y: 0 });
+    const dLen = Math.hypot(d.x, d.y) || 1;
+    const dx = d.x / dLen;
+    const dy = d.y / dLen;
+    const effJitter = isPhotosensitiveMode() ? 0 : Math.max(0, Number(jitter) || 0) * intScale;
+    const effScale = Math.max(0, Math.min(1, Number(timeScale) || 0));
+    const defaultRamp = dur >= 60
+      ? Math.round(Math.min(220, Math.max(110, dur * 1.45)))
+      : Math.round(dur * 0.9);
+    const effRamp = rampOut === null || rampOut === undefined
+      ? defaultRamp
+      : Math.max(0, Number(rampOut) || 0);
+
+    return new Promise<void>(resolve => {
+      if (this._stopped) { resolve(); return; }
+      this._hitstop = {
+        elapsed: 0,
+        duration: dur,
+        timeScale: effScale,
+        rampOut: effRamp,
+        jitter: effJitter,
+        dx,
+        dy,
+        px: -dy,
+        py: dx,
+        frame: 0,
+        target: target ?? this.layer,
+        lastX: 0,
+        lastY: 0,
+        resolve
+      };
+    });
+  }
+
+  _applyHitstopOffset(hs, x, y) {
+    const tgt = hs?.target;
+    if (!tgt || tgt.destroyed) return;
+    try {
+      // Snap offsets to 1/16 px (exact binary float) so repeated delta writes leave zero IEEE-754 drift
+      const qx = x === 0 ? 0 : Math.round(x * 16) / 16;
+      const qy = y === 0 ? 0 : Math.round(y * 16) / 16;
+      const dx = qx - hs.lastX;
+      const dy = qy - hs.lastY;
+      if (dx !== 0 || dy !== 0) {
+        tgt.x += dx;
+        tgt.y += dy;
+        hs.lastX = qx;
+        hs.lastY = qy;
+      }
+    } catch { /* target may have been torn down */ }
+  }
+
+  _finishHitstop() {
+    const hs = this._hitstop;
+    if (!hs) return;
+    this._hitstop = null;
+    this._applyHitstopOffset(hs, 0, 0);
+    if (!this._stopped && hs.rampOut > 0 && hs.timeScale < 0.98) {
+      this._timeRamp = {
+        elapsed: 0,
+        duration: hs.rampOut,
+        from: Math.max(0.18, hs.timeScale)
       };
     }
-    _cameraDepth++;
-    // count claims PER RUNNER: a boolean latch broke blackhole's double zoom
-    // (the FIRST zoom's tail found the flag cleared by the second and silently
-    // skipped its decrement — leaving depth stuck at 1 for the rest of the session)
-    this._cameraClaims = (this._cameraClaims ?? 0) + 1;
-    const target = Math.max(_cameraSaved.s, scale);
-    // Choreographies often call zoomCamera() without await — animatePan rejections
-    // must be swallowed on entry as well (matching the tail and _dispose).
+    hs.resolve();
+  }
+
+  _finishImpactFrame(entry = this._impactFrame) {
+    if (!entry || entry.cleaned) return;
+    entry.cleaned = true;
+    if (this._impactFrame === entry) this._impactFrame = null;
+    if (entry.wrapped) this._removeRawTickerFn(entry.wrapped);
+    // Detach filter BEFORE destroying it so the sprite never holds a dangling filter ref
+    if (entry.silSpr && !entry.silSpr.destroyed) {
+      try { entry.silSpr.filters = null; } catch { /* noop */ }
+    }
+    if (entry.whiteFilter) {
+      try { entry.whiteFilter.destroy?.(); } catch { /* noop */ }
+      entry.whiteFilter = null;
+    }
+    if (entry.root) this._removeTransient(entry.root);
+  }
+
+  /**
+   * Anime / fighting-game high-contrast impact frames rendered in the unlit scene
+   * `uiLayer` (above lighting & Sequencer VFX, below Foundry UI chrome). Advances on
+   * real frame time (`_rawTickerFns`) so it flips crisply from bright ink-silhouette
+   * to dark negative flash WHILE `hitstop()` holds the world frozen.
+   *
+   * Styles: `'slash'` (diagonal blade cut), `'cross'` (X-cleave), `'pierce'`
+   * (through-shot / impale cone), `'smash'` (radial starburst impact).
+   * Strictly suppressed when `core.photosensitiveMode` is enabled or the victim token
+   * is not visible to this client (never leaks fog-of-war position/silhouette in uiLayer).
+   * Uses an isolated local RNG derived from `this.seed` so it never perturbs `this._rng`.
+   */
+  impactFrame({
+    x = this.center.x,
+    y = this.center.y,
+    angle = Math.atan2(this.dirFromAttacker.y, this.dirFromAttacker.x),
+    style = 'slash',
+    duration = 80,
+    accent = 0xffffff,
+    darkBg = 0x05060a,
+    lightBg = 0xf8fafc,
+    invert = true,
+    rays = 18,
+    scale = 1,
+    silhouette = true
+  }: {
+    x?: number;
+    y?: number;
+    angle?: number;
+    style?: 'slash' | 'cross' | 'pierce' | 'smash';
+    duration?: number;
+    accent?: number;
+    darkBg?: number;
+    lightBg?: number;
+    invert?: boolean;
+    rays?: number;
+    scale?: number;
+    silhouette?: boolean;
+  } = {}) {
+    const dur = Math.max(0, Number(duration) || 0);
+    if (this._stopped || dur <= 0 || isPhotosensitiveMode()) return null;
+    // Never render unlit impact frame or silhouette above fog of war for an invisible token
+    if (this.token?.isVisible === false) return null;
+    if (!this.uiLayer || this.uiLayer.destroyed) return null;
+
+    // Replace any still-active impact frame cleanly instead of stacking two overlays
+    if (this._impactFrame) this._finishImpactFrame(this._impactFrame);
+
+    const root = new PIXI.Container();
+    root.zIndex = 90;
+    this.uiLayer.addChild(root);
+    this._addTransient(root);
+
+    const intScale = Math.max(0.5, Math.min(1.5, Number(this.options?.intensity) || 1));
+
+    // Cover the entire visible viewport around the current camera pivot AND impact center
+    // so off-center tokens (e.g. camera: false) never show clipped backdrop edges
+    const stageScale = Math.max(0.15, Math.abs(Number(canvas?.stage?.scale?.x) || 1));
+    const sw = (canvas?.screenDimensions?.[0] ?? 1920) / stageScale;
+    const sh = (canvas?.screenDimensions?.[1] ?? 1080) / stageScale;
+    const pivX = Number(canvas?.stage?.pivot?.x);
+    const pivY = Number(canvas?.stage?.pivot?.y);
+    const viewCx = Number.isFinite(pivX) && (pivX !== 0 || pivY !== 0) ? pivX : x;
+    const viewCy = Number.isFinite(pivY) && (pivX !== 0 || pivY !== 0) ? pivY : y;
+    const bgHalfW = Math.max(this.grid * 6, sw * 0.78);
+    const bgHalfH = Math.max(this.grid * 6, sh * 0.78);
+    const bgMinX = Math.min(viewCx - bgHalfW, x - this.grid * 4);
+    const bgMaxX = Math.max(viewCx + bgHalfW, x + this.grid * 4);
+    const bgMinY = Math.min(viewCy - bgHalfH, y - this.grid * 4);
+    const bgMaxY = Math.max(viewCy + bgHalfH, y + this.grid * 4);
+    const raySpan = Math.max(
+      this.grid * 6,
+      Math.hypot(sw, sh) * 0.78 + Math.hypot(viewCx - x, viewCy - y)
+    );
+
+    // Isolated seeded RNG so impact frames never perturb shared choreography `_rng`
+    const lRng = new Rng(((this.seed ^ 0x517cc1b7) ^ Math.round(x * 13 + y * 29 + angle * 997)) >>> 0);
+    const rayCount = Math.max(6, Math.min(36, Math.round(rays * (0.7 + intScale * 0.3))));
+    const raySpecs = Array.from({ length: rayCount }, (_, i) => {
+      const baseA = (i / rayCount) * Math.PI * 2 + lRng.range(-0.1, 0.1);
+      return {
+        a: baseA,
+        rIn: this.grid * lRng.range(0.45, 1.12) * scale,
+        rOut: raySpan * 1.15,
+        halfAng: lRng.range(0.012, 0.036),
+        isAccent: i % 4 === 0
+      };
+    });
+    const smashSpikes = style === 'smash'
+      ? Array.from({ length: 16 }, (_, i) => ({
+          a: (i / 16) * Math.PI * 2 + lRng.range(-0.06, 0.06),
+          r: this.grid * (i % 2 === 0 ? lRng.range(1.45, 2.05) : lRng.range(0.45, 0.72)) * scale
+        }))
+      : null;
+
+    const bgGfx = new PIXI.Graphics();
+    root.addChild(bgGfx);
+
+    // Optional high-contrast victim silhouette (black on light frame, blinding white on dark frame)
+    let silSpr: any = null;
+    let silBaseX = x;
+    let silBaseY = y;
+    let silBaseW = 0;
+    let silBaseH = 0;
+    let whiteFilter: any = null;
+    if (silhouette) {
+      const comp = this._composite;
+      const useComp = Boolean(comp?.tex && comp?.rect);
+      const tex = useComp ? comp.tex : this.token?.mesh?.texture;
+      const rect = useComp ? comp.rect : (this.subjectRect ?? this.visualRect);
+      if (tex && rect) {
+        silSpr = new PIXI.Sprite(tex);
+        silSpr.anchor.set(0.5);
+        silBaseX = rect.x + rect.width / 2;
+        silBaseY = rect.y + rect.height / 2;
+        silBaseW = rect.width * 1.04;
+        silBaseH = rect.height * 1.04;
+        silSpr.position.set(silBaseX, silBaseY);
+        silSpr.width = silBaseW;
+        silSpr.height = silBaseH;
+        if (!useComp) {
+          const td = this.token?.document?.texture ?? {};
+          if ((td.scaleX ?? 1) < 0) silSpr.scale.x = -Math.abs(silSpr.scale.x);
+          if ((td.scaleY ?? 1) < 0) silSpr.scale.y = -Math.abs(silSpr.scale.y);
+          const mRot = Number(this.token?.mesh?.rotation) || 0;
+          if (mRot) silSpr.rotation = mRot;
+        }
+        root.addChild(silSpr);
+        try {
+          const CMF = (PIXI as any).ColorMatrixFilter ?? (PIXI as any).filters?.ColorMatrixFilter;
+          if (typeof CMF === 'function') {
+            whiteFilter = new CMF();
+            whiteFilter.matrix = [
+              0, 0, 0, 0, 1,
+              0, 0, 0, 0, 1,
+              0, 0, 0, 0, 1,
+              0, 0, 0, 1, 0
+            ];
+          }
+        } catch { whiteFilter = null; }
+      }
+    }
+
+    const fgGfx = new PIXI.Graphics();
+    root.addChild(fgGfx);
+
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const nx = -sinA;
+    const ny = cosA;
+
+    const drawTaperedBlade = (g: any, cx: number, cy: number, dx: number, dy: number, lenBack: number, lenFwd: number, halfW: number, col: number, alpha: number) => {
+      const px = -dy, py = dx;
+      g.lineStyle(0);
+      g.beginFill(col, alpha);
+      g.drawPolygon([
+        cx - dx * lenBack, cy - dy * lenBack,
+        cx + px * halfW, cy + py * halfW,
+        cx + dx * lenFwd, cy + dy * lenFwd,
+        cx - px * halfW, cy - py * halfW
+      ]);
+      g.endFill();
+    };
+
+    const syncSilOffset = () => {
+      if (!silSpr || silSpr.destroyed) return;
+      const hs = this._hitstop;
+      const ox = hs ? (hs.lastX || 0) : 0;
+      const oy = hs ? (hs.lastY || 0) : 0;
+      silSpr.position.set(silBaseX + ox, silBaseY + oy);
+    };
+
+    const renderPhase = (darkPhase: boolean) => {
+      if (bgGfx.destroyed || fgGfx.destroyed) return;
+      const bgCol = darkPhase ? darkBg : lightBg;
+      // High-opacity matte backdrop prevents ghosting against the vibrating colored layer underneath
+      const bgAlpha = darkPhase
+        ? Math.min(0.95, 0.84 + (intScale - 0.5) * 0.11)
+        : Math.min(0.90, 0.78 + (intScale - 0.5) * 0.12);
+      const inkCol = darkPhase ? lightBg : darkBg;
+      const coreCol = darkPhase ? 0xffffff : darkBg;
+      // Adaptive contrast for both phases:
+      // - Bright phase 1: pull high-luminance accents (pale gold, steel, neon cyan/green) toward darkBg
+      // - Dark phase 2: lift very dark accents (dark ichor / shadow tints) toward lightBg
+      const luma = (col: number) => (((col >> 16) & 255) * 0.299 + ((col >> 8) & 255) * 0.587 + (col & 255) * 0.114) / 255;
+      const accentLuma = luma(accent);
+      const bgLuma = luma(bgCol);
+      let accentCol = accent;
+      if (!darkPhase && bgLuma - accentLuma < 0.42) {
+        accentCol = lerpColor(accent, darkBg, 0.52);
+      } else if (darkPhase && accentLuma - bgLuma < 0.22) {
+        accentCol = lerpColor(accent, lightBg, 0.48);
+      }
+
+      // Full-viewport backdrop polygon (drawPolygon keeps compatibility with smoke FakeGraphics)
+      bgGfx.clear();
+      bgGfx.lineStyle(0);
+      bgGfx.beginFill(bgCol, bgAlpha);
+      bgGfx.drawPolygon([
+        bgMinX, bgMinY,
+        bgMaxX, bgMinY,
+        bgMaxX, bgMaxY,
+        bgMinX, bgMaxY
+      ]);
+      bgGfx.endFill();
+
+      // Radial manga speed-lines converging onto impact center
+      for (const r of raySpecs) {
+        const col = r.isAccent ? accentCol : inkCol;
+        const a1 = r.a - r.halfAng;
+        const a2 = r.a + r.halfAng;
+        bgGfx.beginFill(col, r.isAccent ? 0.92 : (darkPhase ? 0.78 : 0.72));
+        bgGfx.drawPolygon([
+          x + Math.cos(r.a) * r.rIn, y + Math.sin(r.a) * r.rIn,
+          x + Math.cos(a1) * r.rOut, y + Math.sin(a1) * r.rOut,
+          x + Math.cos(a2) * r.rOut, y + Math.sin(a2) * r.rOut
+        ]);
+        bgGfx.endFill();
+      }
+
+      // Victim silhouette polarity flip + subtle Sakuga squash & stretch along impact vector
+      if (silSpr && !silSpr.destroyed) {
+        const sgnX = silSpr.scale.x < 0 ? -1 : 1;
+        const sgnY = silSpr.scale.y < 0 ? -1 : 1;
+        if (darkPhase) {
+          silSpr.tint = 0xffffff;
+          silSpr.blendMode = whiteFilter ? NORMAL_BLEND : ADD_BLEND;
+          if (whiteFilter) silSpr.filters = [whiteFilter];
+          silSpr.alpha = 0.98;
+          if (silBaseW > 0 && silBaseH > 0) {
+            // Compress slightly along attack axis and bulge perpendicular (classic Sakurai/sakuga pressure)
+            const c2 = cosA * cosA;
+            const s2 = sinA * sinA;
+            const sxK = 1 - 0.065 * c2 + 0.075 * s2;
+            const syK = 1 - 0.065 * s2 + 0.075 * c2;
+            silSpr.width = silBaseW * sxK;
+            silSpr.height = silBaseH * syK;
+            if (sgnX < 0) silSpr.scale.x = -Math.abs(silSpr.scale.x);
+            if (sgnY < 0) silSpr.scale.y = -Math.abs(silSpr.scale.y);
+          }
+        } else {
+          if (whiteFilter) silSpr.filters = null;
+          silSpr.blendMode = NORMAL_BLEND;
+          silSpr.tint = darkBg;
+          silSpr.alpha = 0.96;
+          if (silBaseW > 0 && silBaseH > 0) {
+            silSpr.width = silBaseW;
+            silSpr.height = silBaseH;
+            if (sgnX < 0) silSpr.scale.x = -Math.abs(silSpr.scale.x);
+            if (sgnY < 0) silSpr.scale.y = -Math.abs(silSpr.scale.y);
+          }
+        }
+        syncSilOffset();
+      }
+
+      // Foreground strike motif
+      fgGfx.clear();
+      const g = this.grid * scale;
+      if (style === 'slash') {
+        drawTaperedBlade(fgGfx, x, y, cosA, sinA, g * 2.4, g * 2.6, g * 0.16, accentCol, 0.92);
+        drawTaperedBlade(fgGfx, x, y, cosA, sinA, g * 2.2, g * 2.4, g * 0.065, coreCol, 0.98);
+        // Perpendicular impact cross-glint
+        drawTaperedBlade(fgGfx, x, y, nx, ny, g * 0.65, g * 0.65, g * 0.05, inkCol, 0.9);
+        fgGfx.lineStyle(Math.max(2, g * 0.032), inkCol, 0.85);
+        fgGfx.drawCircle(x, y, g * 0.56);
+      } else if (style === 'cross') {
+        const a2 = angle + Math.PI / 2;
+        const c2 = Math.cos(a2), s2 = Math.sin(a2);
+        drawTaperedBlade(fgGfx, x, y, cosA, sinA, g * 2.3, g * 2.3, g * 0.15, accentCol, 0.92);
+        drawTaperedBlade(fgGfx, x, y, c2, s2, g * 2.2, g * 2.2, g * 0.14, accentCol, 0.9);
+        drawTaperedBlade(fgGfx, x, y, cosA, sinA, g * 2.1, g * 2.1, g * 0.06, coreCol, 0.98);
+        drawTaperedBlade(fgGfx, x, y, c2, s2, g * 2.0, g * 2.0, g * 0.055, coreCol, 0.98);
+        fgGfx.lineStyle(Math.max(2, g * 0.03), inkCol, 0.82);
+        fgGfx.drawCircle(x, y, g * 0.68);
+      } else if (style === 'pierce') {
+        // High-velocity through-shot vector + widening exit cone
+        drawTaperedBlade(fgGfx, x, y, cosA, sinA, g * 2.1, g * 3.1, g * 0.14, accentCol, 0.94);
+        drawTaperedBlade(fgGfx, x, y, cosA, sinA, g * 1.9, g * 2.9, g * 0.055, coreCol, 0.98);
+        // Exit shock cone wedge
+        fgGfx.lineStyle(0);
+        fgGfx.beginFill(inkCol, 0.88);
+        const coneL = g * 1.55;
+        const coneW = g * 0.52;
+        fgGfx.drawPolygon([
+          x + cosA * g * 0.12, y + sinA * g * 0.12,
+          x + cosA * coneL + nx * coneW, y + sinA * coneL + ny * coneW,
+          x + cosA * coneL * 0.62, y + sinA * coneL * 0.62,
+          x + cosA * coneL - nx * coneW, y + sinA * coneL - ny * coneW
+        ]);
+        fgGfx.endFill();
+        fgGfx.lineStyle(Math.max(2.2, g * 0.034), inkCol, 0.88);
+        fgGfx.drawCircle(x, y, g * 0.44);
+      } else {
+        // 'smash': jagged starburst polygon + double impact ring
+        if (smashSpikes) {
+          const poly: number[] = [];
+          for (const sp of smashSpikes) {
+            poly.push(x + Math.cos(sp.a) * sp.r, y + Math.sin(sp.a) * sp.r);
+          }
+          fgGfx.lineStyle(0);
+          fgGfx.beginFill(accentCol, 0.34);
+          fgGfx.drawPolygon(poly);
+          fgGfx.endFill();
+          fgGfx.lineStyle(Math.max(2.5, g * 0.04), inkCol, 0.92);
+          fgGfx.drawPolygon(poly);
+        }
+        fgGfx.lineStyle(Math.max(2.2, g * 0.034), coreCol, 0.92);
+        fgGfx.drawCircle(x, y, g * 0.72);
+        fgGfx.lineStyle(Math.max(1.4, g * 0.02), accentCol, 0.85);
+        fgGfx.drawCircle(x, y, g * 1.18);
+      }
+    };
+
+    const entry: any = { root, silSpr, whiteFilter, wrapped: null, cleaned: false };
+    this._impactFrame = entry;
+
+    // Frame 1: bright page + black silhouette (if invert), then flips to dark ink + white silhouette
+    let elapsed = 0;
+    let curDark = !invert;
+    let phase2Shown = !invert;
+    renderPhase(curDark);
+
+    const step = (rawDms: number) => {
+      if (this._stopped || root.destroyed) {
+        this._finishImpactFrame(entry);
+        return;
+      }
+      elapsed += rawDms;
+      if (invert && !curDark && elapsed >= dur * 0.38) {
+        curDark = true;
+        phase2Shown = true;
+        renderPhase(true);
+        // Even if a single hitch frame overshot `dur`, guarantee at least one rendered dark phase frame
+        return;
+      }
+      if (elapsed >= dur && phase2Shown) {
+        this._finishImpactFrame(entry);
+        return;
+      }
+      syncSilOffset();
+    };
+    entry.wrapped = this._addRawTickerFn(step);
+    return root;
+  }
+
+  /** Enable cinema atmosphere (soft vignette + dynamic 2.39:1 letterbox bars + optional UI fade) for this runner's lifecycle. */
+  startCinematicAtmosphere({
+    duration = 3000,
+    barHeight = 12.81,
+    bars = true,
+    vignette = true,
+    hideUi = false,
+    elevated = true,
+    aspect = null
+  }: {
+    duration?: number;
+    barHeight?: number;
+    bars?: boolean;
+    vignette?: boolean;
+    hideUi?: boolean;
+    elevated?: boolean;
+    aspect?: number | null;
+  } = {}) {
+    if (this._stopped || this._cinemaAtmoClaimed) return;
+    if (!bars && !vignette && !hideUi) return;
+    this._cinemaAtmoClaimed = true;
+    this._cinemaAtmoFlags = { bars: Boolean(bars), vignette: Boolean(vignette), hideUi: Boolean(hideUi) };
+    _cinemaAtmo.acquire({
+      duration,
+      barHeight,
+      bars: this._cinemaAtmoFlags.bars,
+      vignette: this._cinemaAtmoFlags.vignette,
+      hideUi: this._cinemaAtmoFlags.hideUi,
+      elevated,
+      aspect
+    });
+  }
+
+  /** Hides the victim token right as choreography starts (no-op if already hidden in constructor). */
+  engageVictim(): void {
+    if (this._stopped || !this.token || this.token.destroyed) return;
+    if (this._hiddenTokensById.has(this.token.id)) return;
+    if (!this._composite) {
+      this._composite = _bakeLiveMeshComposite(this.token);
+    }
+    this._hideTokenVisuals(this.token);
+  }
+
+  /**
+   * Smooth cinematic pre-roll before the finisher strikes:
+   * gives every client (including remote players looking elsewhere on a large map)
+   * time for their camera to glide onto the fight while the UI fades out and the
+   * 2.39:1 letterbox bars settle cleanly into place.
+   */
+  async playLeadIn({
+    camera = true,
+    durationMs = null
+  }: {
+    camera?: boolean;
+    durationMs?: number | null;
+  } = {}): Promise<void> {
+    if (this._stopped) return;
+    const useCam = Boolean(camera && this.options.camera !== false && canvas?.stage);
+
+    // Frame the fight cleanly: blend toward attacker when nearby, otherwise target center
+    let focusX = this.center.x;
+    let focusY = this.center.y;
+    if (this.attackerCenter) {
+      const pairDist = Math.hypot(this.center.x - this.attackerCenter.x, this.center.y - this.attackerCenter.y);
+      if (pairDist <= this.grid * 7.5) {
+        focusX = this.attackerCenter.x * 0.42 + this.center.x * 0.58;
+        focusY = this.attackerCenter.y * 0.42 + this.center.y * 0.58;
+      }
+    }
+
+    let leadMs: number;
+    if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
+      leadMs = Math.max(0, Math.round(durationMs));
+    } else if (useCam) {
+      const curX = Number(canvas?.stage?.pivot?.x);
+      const curY = Number(canvas?.stage?.pivot?.y);
+      const distPx = (Number.isFinite(curX) && Number.isFinite(curY))
+        ? Math.hypot(curX - focusX, curY - focusY)
+        : 0;
+      const distCells = distPx / Math.max(1, this.baseGrid);
+      // 540ms baseline so UI fade (340ms) + 2.39:1 bars (480ms) finish cleanly,
+      // scaling smoothly up to 1080ms when panning from across a large battlemap.
+      const travelExtra = distCells > 1.2 ? Math.min(540, Math.round((distCells - 1.2) * 45)) : 0;
+      leadMs = 540 + travelExtra;
+    } else {
+      leadMs = 480;
+    }
+    if (leadMs <= 0) return;
+
+    if (useCam && this._claimPersistentCamera(720)) {
+      const savedS = _cinemaCam.saved?.s ?? 1;
+      const entryScale = Math.max(savedS, 1.12);
+      if (is3DCanvasActive()) {
+        const toks = this.attacker ? [this.attacker, this.token] : [this.token];
+        await Promise.all([
+          focus3DCameraOnTokens(toks, { durationMs: leadMs, zoomScale: entryScale }).catch(() => {}),
+          this.wait(leadMs)
+        ]);
+      } else {
+        await Promise.all([
+          _cinemaCam.panTo({
+            x: focusX,
+            y: focusY,
+            scale: entryScale,
+            duration: leadMs,
+            ease: Ease.inOutCubic
+          }).catch(() => {}),
+          this.wait(leadMs)
+        ]);
+      }
+    } else {
+      await this.wait(leadMs);
+    }
+  }
+
+  /** Deepen the dynamic cinema vignette briefly on climax moments (20..30% edge darkening). */
+  vignettePulse({ peak = 0.34, holdMs = 150, releaseMs = 420 } = {}) {
+    if (this._stopped || !this._cinemaAtmoFlags?.vignette || isPhotosensitiveMode()) return;
+    _cinemaAtmo.pulseVignette(peak, holdMs, releaseMs);
+  }
+
+  /** Acquire a persistent camera claim (promoting any standalone punch claim so punch expiry cannot cut off pan/dolly). */
+  _claimPersistentCamera(returnMs?: number): boolean {
+    if (this._cameraPunchClaim) {
+      this._cameraPunchClaim = false;
+      this._cameraClaims = (this._cameraClaims ?? 0) + 1;
+    } else {
+      if (!_cinemaCam.acquire()) return false;
+      this._cameraClaims = (this._cameraClaims ?? 0) + 1;
+    }
+    if (Number.isFinite(returnMs)) this._cameraReturnMs = Number(returnMs);
+    return true;
+  }
+
+  /** Zoom camera onto the token (or explicit coordinates) and return cleanly. Respects options.camera === false. */
+  async zoomCamera({
+    scale = 1.7,
+    ms = 600,
+    holdMs = 0,
+    returnMs = 800,
+    x = null,
+    y = null,
+    ease = Ease.inOutCubic
+  }: {
+    scale?: number;
+    ms?: number;
+    holdMs?: number;
+    returnMs?: number;
+    x?: number | null;
+    y?: number | null;
+    ease?: (p: number) => number;
+  } = {}) {
+    if (this.options.camera === false || this._stopped) return;
+    if (!this._claimPersistentCamera(returnMs)) return;
+    this._cameraSeq++;
+
+    const saved = _cinemaCam.saved;
+    const targetScale = Math.max(saved?.s ?? 1, scale);
+    const tx = Number.isFinite(x) ? Number(x) : this.center.x;
+    const ty = Number.isFinite(y) ? Number(y) : this.center.y;
+
     if (is3DCanvasActive()) {
       await focus3DCameraOnTokens([this.token], { durationMs: ms, zoomScale: scale }).catch(() => {});
     } else {
-      await canvas.animatePan({ x: this.center.x, y: this.center.y, scale: target, duration: ms }).catch(() => {});
+      await _cinemaCam.panTo({ x: tx, y: ty, scale: targetScale, duration: ms, ease }).catch(() => {});
     }
-    if (holdMs) await this.wait(holdMs);
-    // Climax shake must not be wiped out by the return pan: animatePan writes
-    // pivot every frame AFTER our ticker and erases shake deltas. Wait out any
-    // active shake (up to a cap) before pulling back.
-    if (this._shake) {
-      const remain = Math.min(800, Math.max(0, this._shake.until - this.clock));
+    if (holdMs && !this._stopped) await this.wait(holdMs);
+    // Let peak shake settle briefly before pulling back (shake still blends smoothly during return)
+    if (this._shake && !this._stopped) {
+      const remain = Math.min(350, Math.max(0, this._shake.duration - this._shake.t));
       if (remain > 0) await this.wait(remain);
     }
-    // A forced stop may have already released the claim (_dispose returned the
-    // camera along the halted path and zeroed the counter) — without checking,
-    // the tail would decrement depth TWICE: pulling the camera away mid-climax
-    // of a concurrent runner and causing a third claimant to snapshot the moving camera.
     if (this._cameraClaims > 0) {
       this._cameraClaims--;
-      // swallow animatePan rejection here too (as in _dispose): choreographies
-      // may invoke zoomCamera() without await, so an unguarded tail caused unhandled rejections
-      await this._returnCamera(returnMs).catch(() => {});
+      await _cinemaCam.release(returnMs).catch(() => {});
     }
   }
 
-  async _returnCamera(ms = 800) {
-    _cameraDepth = Math.max(0, _cameraDepth - 1);
-    if (_cameraDepth > 0) return; // another zoom is still active — its return will restore the scene
-    const saved = _cameraSaved;
-    // `_stopped` is NOT a reason to skip camera return here: besides canvasTearDown,
-    // it is set by the watchdog (>25s hung choreography) and stopForToken from a
-    // parallel mesh-reset — in those cases the scene is still alive and the zoom
-    // would stay stuck forever. Skip return only when the canvas itself is gone.
-    // Clear `saved` AFTER the pan finishes: while the return pan is in flight
-    // (depth already 0), any new claimant reuses `saved` as the true origin
-    // instead of snapshotting an intermediate pan position.
-    try {
-      if (!saved || !canvas?.stage) return;
-      if (is3DCanvasActive() && saved.cam3d) {
-        await restore3DCameraState(saved.cam3d, ms);
-      } else {
-        await canvas.animatePan({ x: saved.x, y: saved.y, scale: saved.s, duration: ms });
-      }
-    } finally {
-      if (_cameraDepth === 0 && _cameraSaved === saved) _cameraSaved = null;
+  /**
+   * Attacker -> target focus shift / whip-pan choreography.
+   * Opens briefly on the attacker (with lead room toward the victim), whips onto the victim,
+   * holds through the kill beat, and returns cleanly. Degrades to `zoomCamera` when no
+   * attacker is present or in `photosensitiveMode`.
+   */
+  async focusShift({
+    from = this.attackerCenter,
+    to = this.center,
+    fromScale = 1.34,
+    toScale = 1.5,
+    focusMs = 150,
+    holdFromMs = 60,
+    panMs = 220,
+    holdMs = 2200,
+    returnMs = 700,
+    ease = Ease.inOutCubic
+  }: {
+    from?: { x: number; y: number } | null;
+    to?: { x: number; y: number };
+    fromScale?: number;
+    toScale?: number;
+    focusMs?: number;
+    holdFromMs?: number;
+    panMs?: number;
+    holdMs?: number;
+    returnMs?: number;
+    ease?: (p: number) => number;
+  } = {}) {
+    if (this.options.camera === false || this._stopped) return;
+    const targetPt = to ?? this.center;
+    const dist = from ? Math.hypot(targetPt.x - from.x, targetPt.y - from.y) : 0;
+    // Without a distinct attacker (or in photosensitiveMode), perform a clean single zoom onto the target
+    if (!from || dist < this.grid * 0.45 || isPhotosensitiveMode()) {
+      return this.zoomCamera({
+        scale: toScale,
+        ms: Math.max(160, Math.round(focusMs + panMs * 0.65)),
+        holdMs,
+        returnMs,
+        x: targetPt.x,
+        y: targetPt.y,
+        ease
+      });
     }
+    if (!this._claimPersistentCamera(returnMs)) return;
+    const seq = ++this._cameraSeq;
+
+    const saved = _cinemaCam.saved;
+    const sFrom = Math.max(saved?.s ?? 1, fromScale);
+    const sTo = Math.max(saved?.s ?? 1, toScale);
+    // Subtle lead room toward the victim so the trajectory reads immediately on arrival
+    const leadX = from.x + (targetPt.x - from.x) * 0.14;
+    const leadY = from.y + (targetPt.y - from.y) * 0.14;
+
+    if (is3DCanvasActive()) {
+      if (this.attacker) {
+        await focus3DCameraOnTokens([this.attacker], { durationMs: focusMs, zoomScale: fromScale }).catch(() => {});
+      }
+      if (holdFromMs > 0 && !this._stopped && this._cameraSeq === seq) await this.wait(holdFromMs);
+      if (!this._stopped && this._cameraSeq === seq) {
+        await focus3DCameraOnTokens([this.token], { durationMs: panMs, zoomScale: toScale }).catch(() => {});
+      }
+    } else {
+      await _cinemaCam.panTo({ x: leadX, y: leadY, scale: sFrom, duration: focusMs, ease: Ease.outCubic }).catch(() => {});
+      if (holdFromMs > 0 && !this._stopped && this._cameraSeq === seq) await this.wait(holdFromMs);
+      // Do not clobber a newer camera move (e.g. `dollyCamera`) issued while Beat A/holdFrom was finishing
+      if (!this._stopped && this._cameraSeq === seq) {
+        await _cinemaCam.panTo({ x: targetPt.x, y: targetPt.y, scale: sTo, duration: panMs, ease }).catch(() => {});
+      }
+    }
+
+    if (holdMs > 0 && !this._stopped) await this.wait(holdMs);
+    if (this._shake && !this._stopped) {
+      const remain = Math.min(350, Math.max(0, this._shake.duration - this._shake.t));
+      if (remain > 0) await this.wait(remain);
+    }
+    if (this._cameraClaims > 0) {
+      this._cameraClaims--;
+      await _cinemaCam.release(returnMs).catch(() => {});
+    }
+  }
+
+  /**
+   * Smooth dolly-in or sharp pull-back on the active camera session (e.g. Black Hole / Singularity
+   * inward creep followed by an explosive pull-back). Acquires a session automatically if none is active.
+   */
+  async dollyCamera({
+    scale = null,
+    x = null,
+    y = null,
+    ms = 600,
+    ease = Ease.inOutSine,
+    minBoost = 1
+  }: {
+    scale?: number | null;
+    x?: number | null;
+    y?: number | null;
+    ms?: number;
+    ease?: (p: number) => number;
+    minBoost?: number;
+  } = {}) {
+    if (this.options.camera === false || this._stopped) return;
+    if (!this._cameraClaims) {
+      if (!this._claimPersistentCamera(this._cameraReturnMs)) return;
+    }
+    this._cameraSeq++;
+    const savedS = _cinemaCam.saved?.s ?? 1;
+    const tx = Number.isFinite(x) ? Number(x) : this.center.x;
+    const ty = Number.isFinite(y) ? Number(y) : this.center.y;
+    let ts = _cinemaCam.baseScale;
+    if (Number.isFinite(scale) && Number(scale) > 0) {
+      const wanted = Number(scale);
+      if (minBoost > 1) {
+        ts = Math.max(savedS * minBoost, wanted);
+      } else {
+        ts = Math.max(savedS, wanted);
+      }
+    }
+    if (is3DCanvasActive()) {
+      await focus3DCameraOnTokens([this.token], { durationMs: ms, zoomScale: ts }).catch(() => {});
+    } else {
+      await _cinemaCam.panTo({ x: tx, y: ty, scale: ts, duration: ms, ease }).catch(() => {});
+    }
+  }
+
+  /**
+   * Impact camera punch: layered punch-zoom (+12..20% or negative snap-out), subtle Dutch angle
+   * (`stage.rotation` 1.5°..2.8°), and a directional micro-kick along the strike vector with
+   * elastic return. Also deepens the cinema vignette when active.
+   * Respects `options.camera === false` and `core.photosensitiveMode`.
+   */
+  cameraPunch({
+    zoom = 0.16,
+    tiltDeg = 2.0,
+    kick = 18,
+    dir = null,
+    attackMs = 45,
+    holdMs = 100,
+    releaseMs = 380,
+    elastic = 0.14
+  }: {
+    zoom?: number;
+    tiltDeg?: number;
+    kick?: number;
+    dir?: { x: number; y: number } | null;
+    attackMs?: number;
+    holdMs?: number;
+    releaseMs?: number;
+    elastic?: number;
+  } = {}) {
+    if (this._stopped) return;
+    if (this._cinemaAtmoFlags?.vignette && !isPhotosensitiveMode()) {
+      const peak = Math.min(0.36, 0.25 + Math.min(0.11, Math.abs(Number(zoom) || 0.16) * 0.55));
+      _cinemaAtmo.pulseVignette(peak, (Number(attackMs) || 45) + (Number(holdMs) || 100), Number(releaseMs) || 380);
+    }
+    if (this.options.camera === false || isPhotosensitiveMode()) return;
+    if (is3DCanvasActive()) {
+      const k = Math.abs(Number(kick) || 0) * 0.55;
+      if (k > 0) shake3DCamera(k, (Number(attackMs) || 45) + (Number(releaseMs) || 340));
+      return;
+    }
+
+    const intScale = Math.max(0.5, Math.min(1.5, Number(this.options?.intensity) || 1));
+    const camInt = 0.75 + 0.25 * intScale;
+    const effDir = dir && Number.isFinite(dir.x) && Number.isFinite(dir.y)
+      ? dir
+      : (this.dirFromAttacker ?? { x: 1, y: 0 });
+
+    const needPunchClaim = !this._cameraClaims && !this._cameraPunchClaim;
+    if (needPunchClaim) {
+      if (!_cinemaCam.acquire()) return;
+      this._cameraPunchClaim = true;
+    }
+    const effAttack = Math.max(16, Number(attackMs) || 45);
+    const effHold = Math.max(0, Number(holdMs) || 0);
+    const effRelease = Math.max(60, Number(releaseMs) || 360);
+    _cinemaCam.addImpulse(this, {
+      zoom: (Number(zoom) || 0) * camInt,
+      tiltDeg: (Number(tiltDeg) || 0) * camInt,
+      kick: (Number(kick) || 0) * camInt,
+      dir: effDir,
+      attackMs: effAttack,
+      holdMs: effHold,
+      releaseMs: effRelease,
+      elastic
+    });
+
+    if (needPunchClaim) {
+      let elapsed = 0;
+      const minTotal = effAttack + effHold + effRelease;
+      const wrapped = this._addRawTickerFn((rawDms: number) => {
+        if (!this._cameraPunchClaim) {
+          // Promoted to a persistent claim (zoomCamera/focusShift/dollyCamera) — stand down
+          this._removeRawTickerFn(wrapped);
+          return;
+        }
+        elapsed += rawDms;
+        if (elapsed >= minTotal && !_cinemaCam.hasRunnerImpulses(this)) {
+          this._removeRawTickerFn(wrapped);
+          if (this._cameraPunchClaim && !this._cameraClaims) {
+            this._cameraPunchClaim = false;
+            _cinemaCam.release(0).catch(() => {});
+          }
+        }
+      });
+    }
+  }
+
+  /** Step the unified cinema camera controller manually (for deterministic headless unit tests). */
+  static _tickCamera(dms = 16) {
+    _cinemaCam.step(dms);
+  }
+
+  /** Inspect unified camera & atmosphere controller state (internal / test diagnostics). */
+  static _getCinemaState() {
+    return {
+      cameraDepth: _cinemaCam.depth,
+      cameraActive: _cinemaCam.isActive,
+      cameraAttached: _cinemaCam._attached,
+      cameraImpulses: _cinemaCam._impulses.length,
+      atmoDepth: _cinemaAtmo.depth,
+      atmoBarsDepth: _cinemaAtmo.barsDepth,
+      atmoVignetteDepth: _cinemaAtmo.vignetteDepth,
+      atmoUiDepth: _cinemaAtmo.uiDepth,
+      atmoVignette: _cinemaAtmo.vignetteEl
+    };
   }
 
   /**
@@ -1465,19 +3191,169 @@ export class FinisherRunner {
    * @param {{ms?: number, duration?: number, color?: number, strength?: number}} opts
    * @returns {Promise<boolean>} whether the lunge was played
    */
-  async dashStrike({ ms = null, duration = null, color = 0xffffff, strength = 8 }: any = {}) {
+/**
+ * Lightweight wall-clamping helper for `FinisherRunner.dashStrike` (Free package).
+ * Stops attacker wind-up/lunge `padRadius` px before any movement-blocking wall
+ * (ignoring ethereal walls and open doors). No-op when `canvas.walls` is absent.
+ */
+  _clampDashToWalls(
+    from: { x: number; y: number },
+    to: { x: number; y: number },
+    padRadius: number
+  ): { x: number; y: number } {
+  if (!from || !to) return to;
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dist = Math.hypot(dx, dy);
+  if (!Number.isFinite(dist) || dist < 1e-3) return to;
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const pad = Math.max(0, Number(padRadius) || 0);
+  const minCos = 0.35;
+  const probePad = pad / minCos;
+  const probeTo = { x: to.x + ux * probePad, y: to.y + uy * probePad };
+
+  let bestHitDist = Infinity;
+  let bestNx = -ux;
+  let bestNy = -uy;
+
+  try {
+    const walls = (globalThis as any).canvas?.walls?.placeables;
+    if (Array.isArray(walls) && walls.length) {
+      const lvl = (globalThis as any).canvas?.level ?? null;
+      const moveNone = (globalThis as any).CONST?.WALL_MOVEMENT_TYPES?.NONE ?? 0;
+      const doorOpen = (globalThis as any).CONST?.WALL_DOOR_STATES?.OPEN ?? 1;
+      const rdx = probeTo.x - from.x;
+      const rdy = probeTo.y - from.y;
+      const probeLen = dist + probePad;
+      for (const w of walls) {
+        const doc = w?.document ?? w;
+        if (!doc || doc.disabled) continue;
+        if (doc.move === moveNone || doc.move === 0) continue;
+        if ((Number(doc.door) || 0) > 0 && Number(doc.ds) === doorOpen) continue;
+        if (lvl && typeof doc.includedInLevel === 'function') {
+          try { if (!doc.includedInLevel(lvl)) continue; } catch { /* ignore */ }
+        }
+        const c = doc.c;
+        if (!Array.isArray(c) || c.length < 4) continue;
+        const dir = Number(doc.dir) || 0;
+        if (dir === 1 || dir === 2) {
+          const orient = (c[1] - from.y) * (c[2] - from.x) - (c[0] - from.x) * (c[3] - from.y);
+          if (dir === 1 && orient <= 0) continue;
+          if (dir === 2 && orient >= 0) continue;
+        }
+        const ex = c[2] - c[0];
+        const ey = c[3] - c[1];
+        const den = rdx * ey - rdy * ex;
+        if (Math.abs(den) < 1e-9) continue;
+        const t = ((c[0] - from.x) * ey - (c[1] - from.y) * ex) / den;
+        const u = ((c[0] - from.x) * rdy - (c[1] - from.y) * rdx) / den;
+        if (t <= 1e-4 || t > 1 || u < 0 || u > 1) continue;
+        const hd = t * probeLen;
+        if (hd < bestHitDist) {
+          bestHitDist = hd;
+          const eLen = Math.hypot(ex, ey) || 1;
+          let nx = -ey / eLen;
+          let ny = ex / eLen;
+          if (nx * (-ux) + ny * (-uy) < 0) { nx = -nx; ny = -ny; }
+          bestNx = nx;
+          bestNy = ny;
+        }
+      }
+    }
+  } catch { /* ignore */ }
+
+  try {
+    const backend = (globalThis as any).CONFIG?.Canvas?.polygonBackends?.move;
+    if (backend && typeof backend.testCollision === 'function') {
+      const lvl = (globalThis as any).canvas?.level ?? null;
+      const testOpts: any = { type: 'move', mode: 'closest' };
+      if (lvl) testOpts.level = lvl;
+      const hit = backend.testCollision(from, probeTo, testOpts);
+      if (hit && Number.isFinite(hit.x) && Number.isFinite(hit.y)) {
+        const hd = Math.hypot(hit.x - from.x, hit.y - from.y);
+        if (hd < bestHitDist) bestHitDist = hd;
+      }
+    }
+  } catch { /* ignore */ }
+
+  if (!Number.isFinite(bestHitDist)) return to;
+  const cosInc = Math.max(minCos, Math.abs(ux * bestNx + uy * bestNy));
+  if (bestHitDist >= dist && (bestHitDist - dist) * cosInc >= pad - 0.5) return to;
+  const stopDist = Math.max(0, Math.min(dist, bestHitDist - pad / cosInc));
+  return { x: from.x + ux * stopDist, y: from.y + uy * stopDist };
+}
+
+  async dashStrike({
+    ms = null,
+    duration = null,
+    color = 0xffffff,
+    strength = 8,
+    windupMs = 135,
+    returnMs = 360,
+    arc = 0,
+    jumpHeight = null,
+    returnHop = true,
+    dust = true
+  }: any = {}) {
     const atk = this.attacker;
     if (!atk || this._stopped || !this.attackerCenter) return false;
     const mesh = globalThis.showstopper?.meshAnim;
     const d = this.dirFromAttacker;
+    const p = { x: -d.y, y: d.x };
     // strike standoff distance (`stand`) — measured from the victim's VISIBLE body boundary (`this.radius`)
     const rect = _computeSubjectRect(atk, this.baseGrid);
     const ar = Math.max(rect.width, rect.height) / 2;
     const from = { x: this.attackerCenter.x, y: this.attackerCenter.y };
+    const wallPad = Math.max(ar * 0.55, this.grid * 0.25);
     const stand = this.radius + ar * 0.25; // strike standoff distance from the victim's center
-    const to = { x: this.center.x - d.x * stand, y: this.center.y - d.y * stand };
+    const rawTo = { x: this.center.x - d.x * stand, y: this.center.y - d.y * stand };
+    const to = this._clampDashToWalls(from, rawTo, wallPad);
+    const windupRaw = { x: from.x - d.x * this.grid * 0.2, y: from.y - d.y * this.grid * 0.2 };
+    const windupTo = this._clampDashToWalls(from, windupRaw, wallPad);
+    const windDx = windupTo.x - from.x;
+    const windDy = windupTo.y - from.y;
     const dist = Math.hypot(to.x - from.x, to.y - from.y);
-    const dashMs = ms ?? duration ?? Math.max(200, Math.min(400, 120 + dist * 0.08));
+    const effWindupMs = Math.max(60, Number(windupMs) || 135);
+    const dashMs = Math.max(95, Number(ms ?? duration) || Math.max(210, Math.min(400, 140 + dist * 0.1)));
+    const effReturnMs = Math.max(180, Number(returnMs) || 360);
+    const leanSign = d.x >= 0 ? 1 : -1;
+    const hopPx = jumpHeight != null
+      ? Math.max(0, Number(jumpHeight) || 0)
+      : Math.min(26, Math.max(8, dist * 0.08));
+
+    // Validate optional lateral arc midpoint against walls so curved dashes never clip walls
+    let arcX = 0;
+    let arcY = 0;
+    const rawArc = Number(arc) || 0;
+    if (Math.abs(rawArc) > 2) {
+      const chordMid = { x: (from.x + to.x) * 0.5, y: (from.y + to.y) * 0.5 };
+      const candMid = { x: chordMid.x + p.x * rawArc, y: chordMid.y + p.y * rawArc };
+      const clampedMid = this._clampDashToWalls(chordMid, candMid, wallPad);
+      arcX = clampedMid.x - chordMid.x;
+      arcY = clampedMid.y - chordMid.y;
+    }
+
+    // Subtle ground launch & brake dust using supported `smoke`/`soft` textures
+    const emitFootDust = (pt: { x: number; y: number }, backVec: { x: number; y: number }, count: number, scale = 1) => {
+      if (!dust || this._stopped) return;
+      const baseA = Math.atan2(backVec.y, backVec.x);
+      this.particles({
+        x: pt.x,
+        y: pt.y + this.grid * 0.18,
+        burst: count,
+        texture: 'smoke',
+        color: [0xd6d3d1, 0xa8a29e, 0xe7e5e4],
+        speed: [this.grid * 0.22 * scale, this.grid * 0.72 * scale],
+        angle: [baseA - 0.85, baseA + 0.85],
+        drag: 0.9,
+        size: [this.grid * 0.16 * scale, this.grid * 0.34 * scale],
+        sizeEnd: 1.55,
+        life: [220, 420],
+        alpha: [0.38, 0],
+        zIndex: 18
+      });
+    };
 
     // Kinematic lunge wake in the finisher layer: visually bridges the attacker's
     // wind-up and thrust to the victim even across long distances
@@ -1493,41 +3369,74 @@ export class FinisherRunner {
     this.layer.addChild(wake);
     this._addTransient(wake);
     this.tween({ k: 0 }, { k: 1 }, {
-      duration: 120 + dashMs, ease: Ease.inQuad,
+      duration: effWindupMs + dashMs, ease: Ease.linear,
       onUpdate: k => {
         if (wake.destroyed) return;
-        const wPhase = k < 0.25 ? -(k / 0.25) * 0.12 : (k - 0.25) / 0.75;
-        wake.x = from.x + (to.x - from.x) * Math.max(0, wPhase);
-        wake.y = from.y + (to.y - from.y) * Math.max(0, wPhase);
-        wake.height = this.grid * (0.45 + Math.max(0, wPhase) * 1.1);
+        const split = effWindupMs / (effWindupMs + dashMs);
+        const wPhase = k < split ? -(k / split) * 0.12 : Ease.inOutCubic((k - split) / Math.max(0.01, 1 - split));
+        const clampedP = Math.max(0, wPhase);
+        const sinArc = Math.sin(Math.PI * clampedP);
+        wake.x = from.x + (to.x - from.x) * clampedP + arcX * sinArc;
+        wake.y = from.y + (to.y - from.y) * clampedP + arcY * sinArc - hopPx * sinArc * 0.5;
+        wake.height = this.grid * (0.45 + clampedP * 1.1);
         wake.alpha = Math.sin(k * Math.PI) * 0.55;
       }
     }).then(() => this._removeTransient(wake));
 
+    let returnSettled = false;
     if (!mesh) {
       // mesh-animator unavailable (submodule not loaded) — wait out wind-up + lunge
       // timing and still play the contact flash/shake below
-      await this.wait(120 + dashMs);
+      emitFootDust(from, { x: -d.x, y: -d.y }, 5, 0.9);
+      await this.wait(effWindupMs + dashMs);
       if (this._stopped) return true;
+      emitFootDust(to, d, 6, 1.0);
     } else {
-      // an interrupted lunge must not leave the token offset: dispose runs an
-      // instant reset (a no-op on the normal path where the token is already home)
-      this._addCleanup(() => { try { mesh.reset(atk, 0, { local: true }).catch(() => {}); } catch { /* empty */ } });
+      // An interrupted lunge must not leave the token offset: dispose runs an
+      // instant reset ONLY if the smooth return did not already settle (or on halt).
+      this._addCleanup(() => {
+        if (!returnSettled || this._halted) {
+          try { mesh.reset(atk, 0, { local: true }).catch(() => {}); } catch { /* empty */ }
+        }
+      });
 
       const local = { local: true };
 
-      // wind-up away from the victim — matching the wind-up in HIT_VARIANTS of normal attacks.
-      // IMPORTANT: mesh-animator `props` are a delta ADDED over the animation duration
-      // (not an absolute target from home): wind-up shifts by -0.18 grid, so the lunge
-      // COMPENSATES for it to reach a net displacement of exactly (to - from)
-      await mesh.animate(atk, { x: -d.x * this.grid * 0.18, y: -d.y * this.grid * 0.18 },
-        { duration: 120, easing: "easeOut", ...local });
+      // 1) Coiled anticipation wind-up away from the victim with crouch squash & back-lean
+      await mesh.animate(atk, {
+        x: windDx,
+        y: windDy,
+        scaleX: 0.07,
+        scaleY: -0.09,
+        angle: -leanSign * 6
+      }, { duration: effWindupMs, easing: 'easeOutQuad', ...local });
       if (this._stopped) return true;
 
-      // accelerating lunge to the edge of the victim's visible body
-      await mesh.animate(atk, { x: to.x - from.x + d.x * this.grid * 0.18, y: to.y - from.y + d.y * this.grid * 0.18 },
-        { duration: dashMs, easing: "easeIn", ...local });
+      emitFootDust(windupTo, { x: -d.x, y: -d.y }, 6, 1.0);
+
+      // 2) Inertial accelerating lunge to the edge of the victim's visible body (wall-clamped)
+      // Unwinds wind-up crouch/angle smoothly into forward stretch & lean mid-flight
+      await mesh.animate(atk, {
+        x: to.x - from.x - windDx,
+        y: to.y - from.y - windDy,
+        scaleX: -0.07,
+        scaleY: 0.09,
+        angle: leanSign * 6
+      }, {
+        duration: dashMs,
+        easing: 'easeInOutCubic',
+        arcX,
+        arcY,
+        jumpHeight: hopPx,
+        jumpScale: hopPx > 4 ? 0.06 : 0,
+        peakScaleX: 0.1,
+        peakScaleY: -0.07,
+        peakAngle: leanSign * 11,
+        ...local
+      });
       if (this._stopped) return true;
+
+      emitFootDust(to, d, 7, 1.1);
     }
 
     // impact: contact point at the victim's edge; choreography kill beat follows right after
@@ -1540,8 +3449,8 @@ export class FinisherRunner {
       const joltAmp = this.grid * 0.04;
       await this.tween({ k: 0 }, { k: 1 }, {
         duration: 140, ease: Ease.outQuad,
-        onUpdate: k => {
-          const s = Math.sin(k * Math.PI) * joltAmp;
+        onUpdate: (_k, e) => {
+          const s = Math.sin(e * Math.PI) * joltAmp;
           for (const c of caps) {
             for (const t of c.tiles) {
               if (!t.sprite || t.sprite.destroyed) continue;
@@ -1563,12 +3472,20 @@ export class FinisherRunner {
     }
     if (this._stopped) return true;
 
-    // return home — SAME AS NORMAL ATTACKS (attack.mjs: mesh.reset(token, 400)):
-    // reset smoothly eases the mesh's ACCUMULATED offset back to zero. Calling
-    // animate({x:0,y:0}) here would be a no-op because animator props are a delta
-    // OVER the animation duration, leaving the token stranded beside the victim.
-    // Unawaited: the kill beat is already playing while the animator queue finishes
-    mesh?.reset(atk, 260, { local: true }).catch(() => {});
+    // 3) Smooth inertial back-hop return home (unawaited so kill beat starts immediately
+    // while the attacker hops/glides back naturally; never snaps!)
+    if (mesh) {
+      const retHop = returnHop ? Math.min(34, Math.max(12, dist * 0.14)) : 0;
+      void mesh.reset(atk, effReturnMs, {
+        easing: 'easeInOutCubic',
+        jumpHeight: retHop,
+        jumpScale: retHop > 0 ? 0.07 : 0,
+        peakAngle: -leanSign * 6,
+        local: true
+      }).finally(() => {
+        returnSettled = true;
+      }).catch(() => {});
+    }
     return true;
   }
 
@@ -1608,36 +3525,74 @@ export class FinisherRunner {
         // 1-frame jump back to the live portrait. Smoothly crossfade the intact
         // silhouette over the fading clone across 360ms for a seamless handoff.
         if (this.options?.preview && !this._stopped) {
-          let ringReform = null;
           const fadeFull = !!cap.hold;
-          if (fadeFull) {
-            try {
-              ringReform = buildCloneBody(this.token.document, this.baseGrid);
-              if (ringReform) {
-                ringReform.position.set(this.center.x, this.center.y);
-                if (ringReform._subjectSprite) {
-                  ringReform._subjectSprite.renderable = false;
-                  ringReform._subjectSprite.visible = false;
-                }
-                ringReform.alpha = 0;
-                this.layer.addChild(ringReform);
-                this._addTransient(ringReform);
+          if (fadeFull && this._composite?.tex && !this.layer.destroyed) {
+            const reform = new PIXI.Sprite(this._composite.tex);
+            reform.anchor.set(0.5);
+            reform.position.set(
+              this._composite.rect.x + this._composite.rect.width / 2,
+              this._composite.rect.y + this._composite.rect.height / 2
+            );
+            reform.width = this._composite.rect.width;
+            reform.height = this._composite.rect.height;
+            reform.alpha = 0;
+            this.layer.addChild(reform);
+            this._addTransient(reform);
+            const startA = cap.container.alpha;
+            await this.tween({ k: 0 }, { k: 1 }, {
+              duration: 360, ease: Ease.inOutQuad,
+              onUpdate: (_k, e) => {
+                if (!reform.destroyed) reform.alpha = e;
+                if (!cap.container.destroyed) cap.container.alpha = startA * (1 - e);
               }
-            } catch { ringReform = null; }
-          }
-          const reform = cap.ghost({ tint: 0xffffff, alpha: 0, blend: 'normal' });
-          const startA = cap.container.alpha;
-          await this.tween({ k: 0 }, { k: 1 }, {
-            duration: 360, ease: Ease.inOutQuad,
-            onUpdate: k => {
-              if (ringReform && !ringReform.destroyed) ringReform.alpha = k;
-              if (reform && !reform.destroyed) reform.alpha = k;
-              if (fadeFull && !cap.container.destroyed) cap.container.alpha = startA * (1 - k);
+            });
+            this._removeTransient(reform);
+          } else {
+            let ringReform = null;
+            if (fadeFull) {
+              try {
+                ringReform = buildCloneBody(this.token.document, this.baseGrid);
+                if (ringReform) {
+                  ringReform.position.set(this.center.x, this.center.y);
+                  if (ringReform._subjectSprite) {
+                    ringReform._subjectSprite.renderable = false;
+                    ringReform._subjectSprite.visible = false;
+                  }
+                  ringReform.alpha = 0;
+                  this.layer.addChild(ringReform);
+                  this._addTransient(ringReform);
+                }
+              } catch { ringReform = null; }
             }
-          });
-          if (ringReform) this._removeTransient(ringReform);
-          if (reform) this._removeTransient(reform);
+            const reform = cap.ghost({ tint: 0xffffff, alpha: 0, blend: 'normal' });
+            const startA = cap.container.alpha;
+            await this.tween({ k: 0 }, { k: 1 }, {
+              duration: 360, ease: Ease.inOutQuad,
+              onUpdate: (_k, e) => {
+                if (ringReform && !ringReform.destroyed) ringReform.alpha = e;
+                if (reform && !reform.destroyed) reform.alpha = e;
+                if (fadeFull && !cap.container.destroyed) cap.container.alpha = startA * (1 - e);
+              }
+            });
+            if (ringReform) this._removeTransient(ringReform);
+            if (reform) this._removeTransient(reform);
+          }
         }
+        continue;
+      }
+      // Skip empty 450ms fade when all visible renderable leaves (even inside nested containers) are gone
+      const hasVisibleLeaf = (node: any): boolean => {
+        if (!node || node.destroyed || node.visible === false || node.renderable === false) return false;
+        if ((node.alpha ?? 1) <= 0.01) return false;
+        const isLeaf = Boolean(node.texture || typeof node.clear === 'function' || typeof node.text === 'string');
+        if (isLeaf) return true;
+        return (node.children ?? []).some(hasVisibleLeaf);
+      };
+      const hasVisibleChild = cap.container.visible !== false
+        && cap.container.alpha > 0.01
+        && (cap.container.children ?? []).some(hasVisibleLeaf);
+      if (!hasVisibleChild) {
+        cap.container.alpha = 0;
         continue;
       }
       const st = { a: cap.container.alpha };
@@ -1645,6 +3600,43 @@ export class FinisherRunner {
         duration: 450, ease: Ease.outQuad,
         onUpdate: () => { if (!cap.container.destroyed) cap.container.alpha = st.a; }
       });
+    }
+    // Seamless aftermath handoff when the ring was baked into the token (`_composite`) and
+    // destroyed together with the body: smoothly materialize the persistent ring-only marker
+    // (when keeping the token on scene) or gently restore the token in preview mode before `_dispose`.
+    const anyCapHeld = (this._captures ?? []).some(c => c?.hold || c?.ringTile?.hold);
+    if (!this._stopped && !anyCapHeld && this._composite) {
+      const isNowRingOnly = this.token?.document?.ring?.subject?.texture === RING_ONLY_ART_PATH;
+      if (!this.options?.preview && !this.options?.removeAfter && this.options?.hideAfter === false && !this.token?.document?.hidden && isNowRingOnly && isRingToken(this.token?.document)) {
+        try {
+          let marker = await upgradeCloneBody(this.token.document, this.baseGrid).catch(() => null);
+          if (!marker) marker = buildCloneBody(this.token.document, this.baseGrid);
+          if (marker && !this._stopped && !this.layer.destroyed) {
+            marker.position.set(this.center.x, this.center.y);
+            if (marker._subjectSprite) {
+              marker._subjectSprite.renderable = false;
+              marker._subjectSprite.visible = false;
+            }
+            marker.alpha = 0;
+            this.layer.addChild(marker);
+            await this.tween(marker, { alpha: 1 }, { duration: 280, ease: Ease.outCubic });
+          }
+        } catch { /* seamless marker fade-in optional */ }
+      } else if (this.options?.preview && this._composite.tex && !this.layer.destroyed) {
+        try {
+          const reform = new PIXI.Sprite(this._composite.tex);
+          reform.anchor.set(0.5);
+          reform.position.set(
+            this._composite.rect.x + this._composite.rect.width / 2,
+            this._composite.rect.y + this._composite.rect.height / 2
+          );
+          reform.width = this._composite.rect.width;
+          reform.height = this._composite.rect.height;
+          reform.alpha = 0;
+          this.layer.addChild(reform);
+          await this.tween(reform, { alpha: 1 }, { duration: 260, ease: Ease.inOutQuad });
+        } catch { /* preview reform optional */ }
+      }
     }
     const t0 = this.clock;
     while (!this._stopped && this.clock - t0 < 2500) {
@@ -1664,7 +3656,7 @@ export class FinisherRunner {
   _removeTransient(node) {
     this._transients.delete(node);
     if (node?.destroyed) return;
-    try { node.destroy(); } catch { try { node.removeFromParent(); } catch { /* empty */ } }
+    try { node.destroy({ children: true }); } catch { try { node.removeFromParent(); } catch { /* empty */ } }
   }
   _addTickerFn(fn) {
     // Forward `dms`: bolts() runs on REAL ticker milliseconds — without passing
@@ -1675,6 +3667,12 @@ export class FinisherRunner {
     return wrapped;
   }
   _removeTickerFn(wrapped) { this._tickerFns.delete(wrapped); }
+  _addRawTickerFn(fn) {
+    const wrapped = (rawDms) => { if (!this._stopped) fn(rawDms); };
+    this._rawTickerFns.add(wrapped);
+    return wrapped;
+  }
+  _removeRawTickerFn(wrapped) { this._rawTickerFns.delete(wrapped); }
   _addCleanup(fn) { this._cleanups.push(fn); }
 
   /* ----------------------- token hiding ----------------------- */
@@ -1875,11 +3873,54 @@ export class FinisherRunner {
 
   _tick(ticker) {
     if (this._stopped) return;
-    const dms = Math.min(100, ticker?.deltaMS ?? canvas.app.ticker.deltaMS);
-    this.clock += dms;
+    const rawDms = Math.min(100, ticker?.deltaMS ?? canvas.app.ticker.deltaMS);
 
     // keep hidden tokens muted throughout the animation despite external refreshes
     this._enforceHidden();
+
+    // Active hitstop: freeze/slow simulation clock while vibrating target on a smooth time phase.
+    // Updated BEFORE _rawTickerFns so impactFrame reads the live hitstop offset in the same frame.
+    // After hitstop completes, _timeRamp smoothly accelerates timeScale back to 1.0 (bullet-time release).
+    let dms = rawDms;
+    const hs = this._hitstop;
+    if (hs) {
+      hs.elapsed += rawDms;
+      hs.frame++;
+      dms = rawDms * hs.timeScale;
+      if (hs.elapsed >= hs.duration) {
+        this._finishHitstop();
+      } else if (hs.jitter > 0 && !isPhotosensitiveMode()) {
+        const decay = 1 - (hs.elapsed / hs.duration) * 0.45;
+        const amp = hs.jitter * decay;
+        // Time-based dual-frequency vibration (30 Hz primary along strike axis, ~20 Hz perpendicular):
+        // full-amplitude at 60 Hz without Nyquist beating and silky across 120 / 144 / 240 Hz displays.
+        const mainWave = Math.cos(hs.elapsed * 0.1885);
+        const perpWave = Math.sin(hs.elapsed * 0.125 + 0.65) * 0.45;
+        this._applyHitstopOffset(
+          hs,
+          (hs.dx * mainWave + hs.px * perpWave) * amp,
+          (hs.dy * mainWave + hs.py * perpWave) * amp
+        );
+      }
+    } else if (this._timeRamp) {
+      const tr = this._timeRamp;
+      tr.elapsed += rawDms;
+      if (tr.elapsed >= tr.duration) {
+        this._timeRamp = null;
+      } else {
+        const p = tr.elapsed / tr.duration;
+        dms = rawDms * (tr.from + (1 - tr.from) * Ease.inOutQuad(p));
+      }
+    }
+
+    // Real-time callbacks (e.g., impact frames) advance on unscaled deltaMS even during hitstop
+    if (this._rawTickerFns.size) {
+      for (const fn of [...this._rawTickerFns]) {
+        try { fn(rawDms); } catch (e) { console.error('showstopper | finisher raw ticker fn failed', e); }
+      }
+    }
+
+    this.clock += dms;
 
     // timers (iterate Set directly: deleting the current/visited element is safe,
     // and resolve defers continuations to microtasks — cloning to an array every
@@ -1916,7 +3957,7 @@ export class FinisherRunner {
             if (Number.isFinite(v)) tw.target[key] = v;
           }
         }
-        if (tw.onUpdate) tw.onUpdate(k);
+        if (tw.onUpdate) tw.onUpdate(k, e);
       } catch (err) {
         // Tween target was destroyed mid-flight (e.g. ring placeholder swapped
         // for real art during async upgrade in TokenCapture — writing x/y on a
@@ -1941,15 +3982,38 @@ export class FinisherRunner {
       try { sys._update(dms); } catch (e) { console.error('showstopper | finisher particle system failed', e); }
     }
 
-    // camera shake
+    // camera shake (paused cleanly during active hitstop so the frozen impact frame stays locked)
     const sh = this._shake;
     if (sh) {
-      sh.t += dms;
-      const decay = Math.max(0, 1 - sh.t / sh.duration);
-      this._applyShakeOffset(
-        (Math.random() - 0.5) * 2 * sh.strength * decay,
-        (Math.random() - 0.5) * 2 * sh.strength * decay
-      );
+      if (this._hitstop) {
+        if (sh.lastX !== 0 || sh.lastY !== 0) this._applyShakeOffset(0, 0);
+      } else {
+        sh.t += dms;
+        if (sh.t >= sh.duration) {
+          this._applyShakeOffset(0, 0);
+          this._shake = null;
+        } else {
+          sh.stepT += rawDms;
+          while (sh.stepT >= sh.stepMs) {
+            sh.stepT -= sh.stepMs;
+            sh.fromX = sh.toX;
+            sh.fromY = sh.toY;
+            sh.angle += Math.PI + (Math.random() - 0.5) * (Math.PI * 0.68);
+            const mag = 0.65 + Math.random() * 0.35;
+            sh.toX = Math.cos(sh.angle) * mag;
+            sh.toY = Math.sin(sh.angle) * mag;
+          }
+          const u = Math.min(1, sh.stepT / sh.stepMs);
+          const s = u * u * (3 - 2 * u);
+          const linDecay = Math.max(0, 1 - sh.t / sh.duration);
+          const decay = linDecay * linDecay;
+          const amp = sh.strength * decay;
+          this._applyShakeOffset(
+            (sh.fromX + (sh.toX - sh.fromX) * s) * amp,
+            (sh.fromY + (sh.toY - sh.fromY) * s) * amp
+          );
+        }
+      }
     }
 
     // custom ticker callbacks (bolts, etc.); one failure must not bring down
@@ -1959,10 +4023,15 @@ export class FinisherRunner {
     }
   }
 
-  /** Soft stop: resolve pending timers/tweens, restore camera/tokens, and detach ticker. */
+  /** Soft stop: resolve pending timers/tweens, silence active audio, restore camera/tokens, and detach ticker. */
   _halt() {
     if (this._stopped) return;
     this._stopped = true;
+    this._halted = true;
+    try { stopAllFinisherSounds(); } catch { /* noop */ }
+    this._timeRamp = null;
+    if (this._hitstop) this._finishHitstop();
+    if (this._impactFrame) this._finishImpactFrame();
     for (const t of this._timers) { t.done = true; t.resolve(); }
     this._timers.clear();
     for (const tw of this._tweens) { tw.fired = true; tw.resolve(); }
@@ -1973,6 +4042,15 @@ export class FinisherRunner {
   _dispose() {
     this._stopped = true;
     this._disposed = true;
+    this._timeRamp = null;
+    if (this._hitstop) this._finishHitstop();
+    if (this._impactFrame) this._finishImpactFrame();
+    // Resolve any pending waits/tweens (e.g. fire-and-forget focusShift/zoomCamera whose holdMs outlived play())
+    for (const t of this._timers) { t.done = true; t.resolve(); }
+    this._timers.clear();
+    for (const tw of this._tweens) { tw.fired = true; tw.resolve(); }
+    this._tweens.clear();
+    this._rawTickerFns.clear();
     try { canvas?.app?.ticker?.remove(this._tickFn); } catch { /* empty */ }
     // restore all tokens hidden by this runner: victim respects keepHidden,
     // while any other token (attacker after lunge) is force-restored
@@ -1990,7 +4068,7 @@ export class FinisherRunner {
     }
     this._systems.clear();
     for (const node of [...this._transients]) {
-      try { node.destroy(); } catch { try { node.removeFromParent(); } catch { /* empty */ } }
+      try { node.destroy({ children: true }); } catch { try { node.removeFromParent(); } catch { /* empty */ } }
     }
     this._transients.clear();
     try {
@@ -2006,18 +4084,34 @@ export class FinisherRunner {
     for (const cap of this._captures ?? []) {
       try { cap.destroy?.(); } catch { /* empty */ }
     }
-    // return camera if stopped mid-zoom: release claims through the shared
-    // refcount so the last runner out restores the scene
-    while (this._cameraClaims > 0) {
-      this._cameraClaims--;
-      // _returnCamera is async: try/catch only catches synchronous throws, so
-      // animatePan rejections must be caught explicitly to avoid unhandled rejections
-      try { this._returnCamera(350).catch(() => {}); } catch { /* empty */ }
+    if (this._composite) {
+      try { this._composite.tex?.destroy?.(true); } catch { /* empty */ }
+      this._composite = null;
     }
-    // clear any residual shake offset
+    // clear any residual shake offset BEFORE releasing camera claims
     if (this._shake) {
       this._applyShakeOffset(0, 0);
       this._shake = null;
+    }
+    _cinemaCam.clearRunner(this, { dropImpulses: this._halted });
+    _liveRunners.delete(this);
+    // release cinema atmosphere (vignette + letterbox bars) via independent refcounts
+    if (this._cinemaAtmoClaimed) {
+      const flags = this._cinemaAtmoFlags ?? { bars: true, vignette: true };
+      this._cinemaAtmoClaimed = false;
+      this._cinemaAtmoFlags = null;
+      _cinemaAtmo.release(flags);
+    }
+    // return camera if stopped or finished with active claims: release through the shared
+    // refcount so the last runner out smoothly restores the scene
+    if (this._cameraPunchClaim) {
+      this._cameraPunchClaim = false;
+      try { _cinemaCam.release(0).catch(() => {}); } catch { /* empty */ }
+    }
+    const retMs = Math.max(0, Number(this._cameraReturnMs) || 350);
+    while (this._cameraClaims > 0) {
+      this._cameraClaims--;
+      try { _cinemaCam.release(retMs).catch(() => {}); } catch { /* empty */ }
     }
   }
 }

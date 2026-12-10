@@ -88,22 +88,21 @@ export async function resizeImageTo1024(src, options: any = {}) {
         resolve(src);
         return;
       }
-      
-      const scale = Math.max(targetSize / w, targetSize / h);
-      const sw = targetSize / scale;
-      const sh = targetSize / scale;
-      const sx = (w - sw) / 2;
-      const sy = 0;
-      
+
+      // Preserve the portrait's original aspect ratio instead of cropping into a 1:1 square
+      const scale = Math.min(targetSize / w, targetSize / h);
+      const outW = Math.max(1, Math.round(w * scale));
+      const outH = Math.max(1, Math.round(h * scale));
+
       const canvas = document.createElement('canvas');
-      canvas.width = targetSize;
-      canvas.height = targetSize;
-      
+      canvas.width = outW;
+      canvas.height = outH;
+
       const ctx = canvas.getContext('2d');
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      
-      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetSize, targetSize);
+
+      ctx.drawImage(img, 0, 0, w, h, 0, 0, outW, outH);
       
       try {
         resolve(canvas.toDataURL('image/webp', 0.9));

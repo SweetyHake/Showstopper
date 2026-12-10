@@ -10,6 +10,7 @@
  *         id: 'my-finisher',            // required; works without '-finisher' suffix too
  *         icon: 'fa-solid fa-skull',
  *         damageType: 'radiant',         // optional: bind to a damage type
+ *         sequential: false,             // optional: true for reactive magic finishers chaining after AA/Sequencer
  *         synth: 'fire',                 // procedural sound flavor from finisher-audio
  *         sequencer: [{ file, delay }],  // JB2A garnish via Sequencer
  *         playback: { duration: 3000, camera: true },
@@ -28,14 +29,13 @@ import { effectRegistry } from '../registry.mjs';
 import { resolveLocalizableText } from '../base-effect.mjs';
 import { FinisherEffect } from './finisher-effect.mjs';
 import { FinisherRunner, Ease, lerpColor, ParticleTextures } from './finisher-engine.mjs';
-import { FINISHER_SOUND_FLAVORS } from './finisher-audio.mjs';
-import { registerTokenShaders, SHADER_EFFECTS, SHADER_EFFECT_IDS, resolveTokenShaderEffect, syncToken as syncShaderToken, syncAllTokenShaders, prewarmTokenShaders } from './token-shaders.mjs';
+import { FINISHER_SOUND_FLAVORS, playFinisherSound, registerFinisherSound, unregisterFinisherSound, getFinisherSoundFlavors, stopAllFinisherSounds } from './finisher-audio.mjs';
+import { clearCorpse, syncTokenCorpseHoles, detachTokenCorpseHoles, getTokenCorpseDimensions, getCorpseHolesFilterClass, registerCorpseHolesHooks } from './corpse-holes.mjs';
 import { MODULE_ID } from '../../config.mjs';
 
-export const finisherEffects: any[] = [];
+registerCorpseHolesHooks();
 
-// Persistent token and dynamic ring shaders (Frozen, Petrified, Burning, etc.) — hooks registered once
-registerTokenShaders();
+export const finisherEffects: any[] = [];
 
 /** Wraps a declarative finisher definition in a FinisherEffect subclass. */
 export function defineFinisher(def) {
@@ -60,6 +60,7 @@ export function defineFinisher(def) {
   // the token as usual) and synth delays on dashStrike choreographies would be ignored
   if (def.weaponTypes !== undefined) DefinedFinisher.weaponTypes = def.weaponTypes;
   if (typeof def.matchesWeapon === 'function') DefinedFinisher.matchesWeapon = def.matchesWeapon;
+  if (def.sequential !== undefined) DefinedFinisher.sequential = Boolean(def.sequential);
   if (def.aftermath) (DefinedFinisher as any).aftermath = def.aftermath;
   if (typeof def.synthDelay === 'number') (DefinedFinisher as any).synthDelay = def.synthDelay;
   if (typeof def.play === 'function') DefinedFinisher.play = def.play;
@@ -151,6 +152,12 @@ export function buildFinishersAPI() {
     getAll: getAllFinishers,
     getByDamageType: getFinishersByDamageType,
     getByWeapon: getFinishersByWeapon,
+    isRunning: (tokenId?: string) => FinisherEffect.isRunning(tokenId ?? null),
+    clearCorpse,
+    syncCorpseHoles: syncTokenCorpseHoles,
+    detachCorpseHoles: detachTokenCorpseHoles,
+    getTokenCorpseDimensions,
+    getCorpseHolesFilterClass,
 
     /** Play a finisher by id. */
     play(id, targets = null, options = {}) {
@@ -176,20 +183,27 @@ export function buildFinishersAPI() {
       return cls.execute({ tokenIds, options });
     },
 
-    /** List of available procedural sound flavors. */
-    get soundFlavors() { return FINISHER_SOUND_FLAVORS; },
+    /** Play by weapon descriptor (picks the first matching finisher). */
+    playForWeapon(weapon, targets = null, options = {}) {
+      const cls = getFinishersByWeapon(weapon)[0];
+      if (!cls) {
+        console.warn(`${MODULE_ID} | finishers.playForWeapon: no finisher matched weapon`);
+        return Promise.resolve();
+      }
+      const tokenIds = targets?.map(t => t?.id ?? t).filter(Boolean);
+      return cls.execute({ tokenIds, options });
+    },
 
-    /** Public API for token shader states (Frozen, Petrified, Burning, etc.). */
-    shaders: {
-      effects: SHADER_EFFECTS,
-      ids: SHADER_EFFECT_IDS,
-      resolve: resolveTokenShaderEffect,
-      sync: syncShaderToken,
-      syncAll: syncAllTokenShaders,
-      prewarm: prewarmTokenShaders,
-      apply: (token, effectId, opts) => FinisherEffect.applyShaderEffect(token, effectId, opts),
-      clear: (token) => FinisherEffect.clearShaderEffect(token),
-      toggle: (token, effectId) => FinisherEffect.toggleShaderEffect(token, effectId)
+    /** List of available procedural sound flavors. */
+    get soundFlavors() { return getFinisherSoundFlavors(); },
+
+    /** Procedural finisher audio registry & playback. */
+    sounds: {
+      get flavors() { return getFinisherSoundFlavors(); },
+      play: playFinisherSound,
+      register: registerFinisherSound,
+      unregister: unregisterFinisherSound,
+      stopAll: stopAllFinisherSounds
     }
   };
 }

@@ -7,13 +7,13 @@ const WORLD_DEFAULTS = {
     lightsEnabled: true,
     lightSoftEdge: 65,
     lightPhotometric: 65,
-    visionSoftEdge: 45,
+    visionSoftEdge: 55,
     peripheralEnabled: true,
-    peripheralStart: 60,
+    peripheralStart: 65,
     peripheralRange: 10,
-    peripheralBlur: 40,
-    peripheralDesat: 55,
-    peripheralDim: 25,
+    peripheralBlur: 0,
+    peripheralDesat: 40,
+    peripheralDim: 20,
     profilesEnabled: true,
     profilesAuto: true
 };
@@ -269,8 +269,7 @@ function patchAdaptiveLightingShaders() {
         photo = mix(photo, max(photo, softOuter), 0.48 * coreBoost);
         targetFall = mix(softOuter, photo, ssPhotoStrength * 0.75);
       }
-      float ssBlend = clamp(max(ssSoftEdge, ssPhotoStrength), 0.0, 1.0);
-      depth *= mix(ssVanillaFall, targetFall, ssBlend);
+      depth *= targetFall;
     } else {
       depth *= ssVanillaFall;
     }
@@ -470,15 +469,15 @@ float getLuma(vec3 c) {
 vec3 sampleRingBlur(vec2 uv, float pxRadius) {
   vec2 o = uTexel * pxRadius;
   vec2 d = o * 0.70710678;
-  vec3 acc = texture2D(uSampler, uv).rgb * 0.24;
-  acc += texture2D(uSampler, clamp(uv + vec2( o.x,  0.0), uUvMin, uUvMax)).rgb * 0.105;
-  acc += texture2D(uSampler, clamp(uv + vec2(-o.x,  0.0), uUvMin, uUvMax)).rgb * 0.105;
-  acc += texture2D(uSampler, clamp(uv + vec2( 0.0,  o.y), uUvMin, uUvMax)).rgb * 0.105;
-  acc += texture2D(uSampler, clamp(uv + vec2( 0.0, -o.y), uUvMin, uUvMax)).rgb * 0.105;
-  acc += texture2D(uSampler, clamp(uv + vec2( d.x,  d.y), uUvMin, uUvMax)).rgb * 0.085;
-  acc += texture2D(uSampler, clamp(uv + vec2(-d.x,  d.y), uUvMin, uUvMax)).rgb * 0.085;
-  acc += texture2D(uSampler, clamp(uv + vec2( d.x, -d.y), uUvMin, uUvMax)).rgb * 0.085;
-  acc += texture2D(uSampler, clamp(uv + vec2(-d.x, -d.y), uUvMin, uUvMax)).rgb * 0.085;
+  vec3 acc = texture2D(uSampler, uv).rgb * 0.32;
+  acc += texture2D(uSampler, clamp(uv + vec2( o.x,  0.0), uUvMin, uUvMax)).rgb * 0.095;
+  acc += texture2D(uSampler, clamp(uv + vec2(-o.x,  0.0), uUvMin, uUvMax)).rgb * 0.095;
+  acc += texture2D(uSampler, clamp(uv + vec2( 0.0,  o.y), uUvMin, uUvMax)).rgb * 0.095;
+  acc += texture2D(uSampler, clamp(uv + vec2( 0.0, -o.y), uUvMin, uUvMax)).rgb * 0.095;
+  acc += texture2D(uSampler, clamp(uv + vec2( d.x,  d.y), uUvMin, uUvMax)).rgb * 0.075;
+  acc += texture2D(uSampler, clamp(uv + vec2(-d.x,  d.y), uUvMin, uUvMax)).rgb * 0.075;
+  acc += texture2D(uSampler, clamp(uv + vec2( d.x, -d.y), uUvMin, uUvMax)).rgb * 0.075;
+  acc += texture2D(uSampler, clamp(uv + vec2(-d.x, -d.y), uUvMin, uUvMax)).rgb * 0.075;
   return acc;
 }
 
@@ -500,8 +499,8 @@ void main() {
     float p = smoothstep(uPeriphStart, 1.06, minNorm);
     if (p > 0.001) {
       if (uPeriphBlur > 0.001) {
-        float blurPx = p * uPeriphBlur * 4.5;
-        if (blurPx > 0.25) {
+        float blurPx = p * mix(0.35, 1.0, p) * uPeriphBlur * 2.4;
+        if (blurPx > 0.05) {
           col = sampleRingBlur(vTextureCoord, blurPx);
         }
       }
@@ -651,8 +650,10 @@ class ImmersiveVisionPostFilter extends PIXI.Filter {
                     continue;
                 const sx = wx * wt.a + wy * wt.c + wt.tx;
                 const sy = wx * wt.b + wy * wt.d + wt.ty;
+                const maxR = Number(canvas?.dimensions?.maxR) || Infinity;
                 const vsR = Number(vs?.radius) || 0;
-                const worldR = (vsR > gridSize * 1.5 && Number.isFinite(vsR)) ? vsR : defaultFocusPx;
+                const hasBoundedSight = Number.isFinite(vsR) && vsR > gridSize * 1.5 && vsR < maxR * 0.85;
+                const worldR = hasBoundedSight ? vsR : defaultFocusPx;
                 u.uObsPos[count * 2] = sx;
                 u.uObsPos[count * 2 + 1] = sy;
                 u.uObsRadius[count] = Math.max(40, worldR * stageScale);
@@ -958,21 +959,24 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
         const isGM = Boolean(game.user?.isGM);
         const hasScene = Boolean(canvas?.scene);
         const outdoor = this._savedOutdoor;
-        if (!isGM && this._activeTab !== "fog" && this._activeTab !== "vision") {
+        if (!isGM) {
             this._activeTab = "vision";
+        }
+        else if (this._activeTab !== "lights" && this._activeTab !== "vision" && this._activeTab !== "outdoor") {
+            this._activeTab = "lights";
         }
         return {
             isGM,
             hasScene,
             activeTab: this._activeTab,
             cfg: { ..._cfg },
-            softFog: {
-                enabled: Boolean(readExternalSetting("softFog.enabled", true)),
-                radius: clamp(Number(readExternalSetting("softFog.radius", 100)) || 100, 15, 200)
-            },
             doorLighting: {
                 enabled: Boolean(readExternalSetting("doorLighting.enabled", true)),
                 blockOpenLeaves: Boolean(readExternalSetting("doorLighting.blockOpenLeaves", false))
+            },
+            doorPeek: {
+                enabled: Boolean(readExternalSetting("doorPeek.enabled", true)),
+                requireAlt: Boolean(readExternalSetting("doorPeek.requireAlt", false))
             },
             outdoor,
             outdoorPresets: Object.values(OUTDOOR_PRESETS).map(p => ({
@@ -992,15 +996,18 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
         const d = formData.object;
         this._committed = true;
         _outdoorPreviewOverride = null;
-        // Client settings (everyone): Soft Fog + Immersive Vision client controls
-        const softFogEnabled = Boolean(d.softFogEnabled);
-        const softFogRadius = clamp(Number(d.softFogRadius ?? 100) || 100, 15, 200);
-        await game.settings.set(MODULE_ID, "softFog.enabled", softFogEnabled);
-        await game.settings.set(MODULE_ID, "softFog.radius", softFogRadius);
+        // Client settings (everyone): Immersive Vision client controls
         const clientEnabled = Boolean(d.clientEnabled);
         const clientPeripheralScale = clamp(Number(d.clientPeripheralScale ?? _cfg.clientPeripheralScale), 0, 150);
         await game.settings.set(MODULE_ID, `${SK}.clientEnabled`, clientEnabled);
         await game.settings.set(MODULE_ID, `${SK}.clientPeripheralScale`, clientPeripheralScale);
+        const doorAltInput = form?.querySelector?.('input[name="doorPeekRequireAlt"]');
+        if (doorAltInput || "doorPeekRequireAlt" in d) {
+            const nextAlt = doorAltInput ? Boolean(doorAltInput.checked) : Boolean(d.doorPeekRequireAlt);
+            if (nextAlt !== Boolean(readExternalSetting("doorPeek.requireAlt", false))) {
+                await game.settings.set(MODULE_ID, "doorPeek.requireAlt", nextAlt);
+            }
+        }
         // World & scene settings (GM only)
         if (game.user?.isGM) {
             const doorInput = form?.querySelector?.('input[name="doorLightingEnabled"]');
@@ -1015,6 +1022,13 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
                 const nextOpen = openLeavesInput ? Boolean(openLeavesInput.checked) : Boolean(d.doorLightingBlockOpenLeaves);
                 if (nextOpen !== Boolean(readExternalSetting("doorLighting.blockOpenLeaves", false))) {
                     await game.settings.set(MODULE_ID, "doorLighting.blockOpenLeaves", nextOpen);
+                }
+            }
+            const doorPeekInput = form?.querySelector?.('input[name="doorPeekEnabled"]');
+            if (doorPeekInput || "doorPeekEnabled" in d) {
+                const nextPeek = doorPeekInput ? Boolean(doorPeekInput.checked) : Boolean(d.doorPeekEnabled);
+                if (nextPeek !== Boolean(readExternalSetting("doorPeek.enabled", true))) {
+                    await game.settings.set(MODULE_ID, "doorPeek.enabled", nextPeek);
                 }
             }
             const worldUpdates = [
@@ -1059,10 +1073,13 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
         // Tab switching
         const tabBtns = el.querySelectorAll("[data-iv-tab]");
         const tabPanels = el.querySelectorAll("[data-iv-panel]");
+        const scrollBody = el.querySelector(".effect-settings-body");
         const setTab = (tab) => {
             this._activeTab = tab;
             tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.ivTab === tab));
             tabPanels.forEach((p) => p.classList.toggle("hidden", p.dataset.ivPanel !== tab));
+            if (scrollBody)
+                scrollBody.scrollTop = 0;
         };
         tabBtns.forEach((btn) => {
             btn.addEventListener("click", (ev) => {
@@ -1077,14 +1094,12 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
             const periphOn = Boolean(el.querySelector('input[name="peripheralEnabled"]')?.checked ?? _cfg.peripheralEnabled);
             const profOn = Boolean(el.querySelector('input[name="profilesEnabled"]')?.checked ?? _cfg.profilesEnabled);
             const outPreset = el.querySelector('select[name="outdoorPreset"]')?.value ?? "off";
-            const fogOn = Boolean(el.querySelector('input[name="softFogEnabled"]')?.checked ?? true);
             const doorOn = Boolean(el.querySelector('input[name="doorLightingEnabled"]')?.checked ?? true);
             el.querySelectorAll('[data-sub="lights"]').forEach((r) => r.classList.toggle("is-sub-disabled", !lightsOn || !clientOn));
             el.querySelectorAll('[data-sub="periph"]').forEach((r) => r.classList.toggle("is-sub-disabled", !periphOn || !clientOn));
             el.querySelectorAll('[data-sub="profiles"]').forEach((r) => r.classList.toggle("is-sub-disabled", !profOn || !clientOn));
             el.querySelectorAll('[data-sub="outdoor"]').forEach((r) => r.classList.toggle("is-sub-disabled", outPreset === "off"));
             el.querySelectorAll('[data-sub="client"]').forEach((r) => r.classList.toggle("is-sub-disabled", !clientOn));
-            el.querySelectorAll('[data-sub="fog"]').forEach((r) => r.classList.toggle("is-sub-disabled", !fogOn));
             el.querySelectorAll('[data-sub="door"]').forEach((r) => r.classList.toggle("is-sub-disabled", !doorOn));
         };
         const readVal = (name, def) => {
@@ -1095,14 +1110,7 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
             const inp = el.querySelector(`input[name="${name}"]`);
             return inp ? Boolean(inp.checked) : def;
         };
-        const applyPreview = (reinitOutdoor = false, updateFog = false) => {
-            if (updateFog) {
-                const fogEnabled = readChk("softFogEnabled", true);
-                const fogRadius = clamp(readVal("softFogRadius", 100), 15, 200);
-                globalThis.showstopper?.softFog?.setPreview?.(fogEnabled, fogRadius);
-                syncDisabled();
-                return;
-            }
+        const applyPreview = (reinitOutdoor = false) => {
             _cfg.clientEnabled = readChk("clientEnabled", _cfg.clientEnabled);
             _cfg.clientPeripheralScale = clamp(readVal("clientPeripheralScale", _cfg.clientPeripheralScale), 0, 150);
             if (game.user?.isGM) {
@@ -1142,33 +1150,31 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
             if (!range || !num)
                 return;
             const isOutdoor = Boolean(range.name && range.name.startsWith("outdoor"));
-            const isFog = Boolean(range.name && range.name.startsWith("softFog"));
             range.addEventListener("input", () => {
                 num.value = range.value;
-                applyPreview(isOutdoor, isFog);
+                applyPreview(isOutdoor);
             });
             num.addEventListener("input", () => {
                 const c = clamp(Number(num.value), Number(range.min), Number(range.max));
                 range.value = String(c);
-                applyPreview(isOutdoor, isFog);
+                applyPreview(isOutdoor);
             });
             num.addEventListener("change", () => {
                 const c = clamp(Number(num.value), Number(range.min), Number(range.max));
                 num.value = String(c);
                 range.value = String(c);
-                applyPreview(isOutdoor, isFog);
+                applyPreview(isOutdoor);
             });
         });
         el.querySelectorAll('input[type="checkbox"], select').forEach((inp) => {
             const isOutdoor = Boolean(inp.name && inp.name.startsWith("outdoor"));
-            const isFog = Boolean(inp.name && inp.name.startsWith("softFog"));
-            const isDoor = Boolean(inp.name && inp.name.startsWith("doorLighting"));
+            const isDoor = Boolean(inp.name && (inp.name.startsWith("doorLighting") || inp.name.startsWith("doorPeek")));
             inp.addEventListener("change", () => {
                 if (isDoor) {
                     syncDisabled();
                     return;
                 }
-                applyPreview(isOutdoor, isFog);
+                applyPreview(isOutdoor);
             });
         });
         const previewBtn = el.querySelector("[data-iv-token-preview]");
@@ -1187,7 +1193,6 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
         if (!this._committed && this._savedCfg) {
             Object.assign(_cfg, this._savedCfg);
             _outdoorPreviewOverride = null;
-            globalThis.showstopper?.softFog?.clearPreview?.();
             rebuildOutdoorSpillSources();
             updatePostFilterState();
             refreshLightingAndVision(true);
@@ -1353,31 +1358,6 @@ Hooks.once("init", () => {
             refreshLightingAndVision(true);
         }
     });
-});
-// Add GM Token-Eye Preview toggle button to Token controls toolbar
-Hooks.on("getSceneControlButtons", (controls) => {
-    if (!game.user?.isGM)
-        return;
-    const tokenCtrl = controls?.tokens ?? (Array.isArray(controls) ? controls.find((c) => c.name === "tokens") : null);
-    if (!tokenCtrl?.tools)
-        return;
-    const toolDef = {
-        name: "ss-token-eye-preview",
-        title: "showstopper.ImmersiveVision.TokenPreviewTool",
-        icon: "fas fa-eye",
-        toggle: true,
-        active: _tokenEyePreviewActive,
-        visible: true,
-        onChange: () => {
-            toggleTokenEyePreview();
-        }
-    };
-    if (Array.isArray(tokenCtrl.tools)) {
-        tokenCtrl.tools.push(toolDef);
-    }
-    else {
-        tokenCtrl.tools["ss-token-eye-preview"] = toolDef;
-    }
 });
 Hooks.on("initializeLightSources", () => {
     rebuildOutdoorSpillSources();

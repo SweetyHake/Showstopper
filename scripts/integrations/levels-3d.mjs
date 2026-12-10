@@ -21,6 +21,7 @@
  *     and launches pooled 3D ballistic blood droplets on hits and bloody footsteps.
  */
 import { registerAPI } from "../core/runtime.mjs";
+import { getTimeScale, simNowMs } from "../core/time-dilation.mjs";
 export const LEVELS_3D_ID = "levels-3d-preview";
 const BLOOD_COLS = 6;
 const BLOOD_ROWS = 9;
@@ -770,7 +771,7 @@ function _tickFlashes3D() {
         stopAllFlashes3D();
         return;
     }
-    const now = performance.now();
+    const now = simNowMs();
     for (const [tokenId, flash] of [..._activeFlashes]) {
         const t3d = getToken3D(tokenId);
         if (!t3d || t3d.model !== flash.modelRef) {
@@ -876,7 +877,7 @@ export function flashToken3D(tokenId, { color = "#ffffff", duration = 90, intens
         colorG,
         colorB,
         intensity: effIntensity,
-        startMs: performance.now(),
+        startMs: simNowMs(),
         durationMs
     });
     if (_flashRafId === null && typeof requestAnimationFrame === "function") {
@@ -1360,8 +1361,9 @@ function _tickBloodParticles3D(nowMs) {
             _pGeo.setDrawRange(0, 0);
         return;
     }
-    const dt = _pLastMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - _pLastMs) / 1000)) : 0.016;
+    const rawDt = _pLastMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - _pLastMs) / 1000)) : 0.016;
     _pLastMs = nowMs;
+    const dt = rawDt * getTimeScale();
     const drag = Math.max(0, 1 - 1.6 * dt);
     let i = 0;
     while (i < _pCount) {

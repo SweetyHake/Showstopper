@@ -34,6 +34,7 @@
 
 import { MODULE_ID } from '../config.mjs';
 import { emitAll, registerSocketHandler } from '../core/socket-manager.mjs';
+import { getRawDeltaMS } from '../core/time-dilation.mjs';
 import { Rng } from './rng.mjs';
 import { BloodAtlas } from './textures.mjs';
 import { isLevelVisible, levelBaseElevation } from './elevation.mjs';
@@ -395,7 +396,8 @@ function _viewRect() {
 
 function _tick(dms) {
   frame++;
-  emaDms += (dms - emaDms) * 0.05;
+  const rawDms = getRawDeltaMS(dms);
+  emaDms += (rawDms - emaDms) * 0.05;
   if ((frame & 63) === 0) {
     if (emaDms > 22) qualityMul = Math.max(0.15, qualityMul * 0.7);
     else if (emaDms < 15 && qualityMul < 1) qualityMul = Math.min(1, qualityMul * 1.15);
@@ -475,7 +477,15 @@ let tickerFn = null;
 
 function _ensureTicker() {
   if (tickerFn || !canvas?.app?.ticker) return;
-  tickerFn = (tk) => _tick(tk?.deltaMS ?? 16);
+  // In PIXI v7 (Foundry v14), ticker callbacks receive `deltaTime: number`, while headless
+  // unit tests may pass a ticker-like `{ deltaMS }` object. Read live `canvas.app.ticker.deltaMS`
+  // when `tk` is numeric so blood particles respect global time dilation (including scale = 0).
+  tickerFn = (tk) => {
+    const dms = typeof tk === 'object' && tk !== null && Number.isFinite(tk.deltaMS)
+      ? tk.deltaMS
+      : (Number.isFinite(canvas?.app?.ticker?.deltaMS) ? canvas.app.ticker.deltaMS : 16);
+    _tick(dms);
+  };
   canvas.app.ticker.add(tickerFn);
 }
 

@@ -4,6 +4,180 @@ import { resolveLocalizableText } from '../base-effect.mjs';
 import { effectRegistry } from '../index.mjs';
 import { EffectSettingsDialog } from './effect-settings-dialog.mjs';
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
+const FINISHER_GROUP_ORDER = ['physical', 'ranged', 'elemental', 'arcane', 'special'];
+const FINISHER_GROUP_ICONS = {
+    physical: 'fa-solid fa-swords',
+    ranged: 'fa-solid fa-crosshairs',
+    elemental: 'fa-solid fa-fire-flame-curved',
+    arcane: 'fa-solid fa-wand-sparkles',
+    special: 'fa-solid fa-sparkles'
+};
+const PHYSICAL_DAMAGE_TYPES = new Set(['slashing', 'piercing', 'bludgeoning']);
+const ELEMENTAL_DAMAGE_TYPES = new Set(['fire', 'cold', 'lightning', 'thunder', 'acid', 'poison']);
+const ARCANE_DAMAGE_TYPES = new Set(['force', 'radiant', 'necrotic', 'psychic']);
+const MELEE_FINISHER_IDS = new Set([
+    'slashing-finisher',
+    'starward-finisher',
+    'sword-cross-finisher',
+    'sword-judgment-finisher',
+    'sword-sever-finisher',
+    'flurry-finisher',
+    'dagger-backstab-finisher',
+    'dagger-eviscerate-finisher',
+    'executioner-finisher',
+    'axe-behead-finisher',
+    'axe-cleave-finisher',
+    'piercing-finisher',
+    'fall-finisher'
+]);
+const RANGED_FINISHER_IDS = new Set([
+    'thrown-impale-finisher',
+    'thrown-barrage-finisher',
+    'volley-finisher',
+    'bow-pierce-finisher',
+    'bow-rain-finisher',
+    'deadeye-finisher',
+    'pistol-ricochet-finisher',
+    'pistol-gunfu-finisher',
+    'buckshot-finisher',
+    'sniper-finisher',
+    'rifle-burst-finisher'
+]);
+const RANGED_WEAPON_HINTS = new Set(['thrown', 'bow', 'crossbow', 'firearm', 'pistol', 'revolver', 'shotgun', 'rifle', 'musket']);
+const FINISHER_GROUP_DND5E_KEYS = {
+    ranged: ['DND5E.ATTACK.Weapon.Ranged'],
+    special: ['DND5E.Special', 'DND5E.ITEM.Property.Special']
+};
+const FINISHER_TAG_DND5E_KEYS = {
+    thrown: ['DND5E.ITEM.Property.Thrown'],
+    fall: ['DND5E.DAMAGE.Resistance.Falling', 'DND5E.StatusFalling']
+};
+// Maps finisher short IDs (without `-finisher`) to shared weapon-family badge keys.
+// `slashing` is included here so all 5 sword finishers display the unified "Swords" badge.
+const FINISHER_WEAPON_FAMILY_TAGS = {
+    slashing: 'swords',
+    starward: 'swords',
+    'sword-cross': 'swords',
+    'sword-judgment': 'swords',
+    'sword-sever': 'swords',
+    flurry: 'daggers',
+    'dagger-backstab': 'daggers',
+    'dagger-eviscerate': 'daggers',
+    executioner: 'axes',
+    'axe-behead': 'axes',
+    'axe-cleave': 'axes',
+    'thrown-impale': 'thrown',
+    'thrown-barrage': 'thrown',
+    volley: 'volley',
+    'bow-pierce': 'volley',
+    'bow-rain': 'volley',
+    deadeye: 'deadeye',
+    'pistol-ricochet': 'deadeye',
+    'pistol-gunfu': 'deadeye',
+    buckshot: 'buckshot',
+    sniper: 'sniper',
+    'rifle-burst': 'sniper'
+};
+function localizeKey(key) {
+    if (!key || !game.i18n?.has?.(key))
+        return null;
+    const text = game.i18n.localize(key);
+    return typeof text === 'string' && text.trim() ? text.trim() : null;
+}
+function resolveConfigLabel(raw) {
+    if (typeof raw !== 'string' || !raw.trim())
+        return null;
+    const trimmed = raw.trim();
+    return game.i18n?.has?.(trimmed) ? game.i18n.localize(trimmed) : trimmed;
+}
+function resolveFinisherGroupLabel(groupId) {
+    const dndKeys = FINISHER_GROUP_DND5E_KEYS[groupId];
+    if (dndKeys) {
+        for (const k of dndKeys) {
+            const text = localizeKey(k);
+            if (text)
+                return text;
+        }
+    }
+    return localizeKey(`${MODULE_ID}.cut-ins.ui.finisherGroups.${groupId}`) ?? groupId;
+}
+function classifyFinisherGroup(EffectClass) {
+    if (typeof EffectClass?.finisherGroup === 'string' && FINISHER_GROUP_ORDER.includes(EffectClass.finisherGroup)) {
+        return EffectClass.finisherGroup;
+    }
+    const id = String(EffectClass?.id ?? '');
+    if (RANGED_FINISHER_IDS.has(id))
+        return 'ranged';
+    if (MELEE_FINISHER_IDS.has(id))
+        return 'physical';
+    const dt = typeof EffectClass?.damageType === 'string' ? EffectClass.damageType.toLowerCase() : '';
+    if (dt) {
+        if (globalThis.CONFIG?.DND5E?.damageTypes?.[dt]?.isPhysical === true)
+            return 'physical';
+        if (PHYSICAL_DAMAGE_TYPES.has(dt))
+            return 'physical';
+        if (ELEMENTAL_DAMAGE_TYPES.has(dt))
+            return 'elemental';
+        if (ARCANE_DAMAGE_TYPES.has(dt))
+            return 'arcane';
+    }
+    if (Array.isArray(EffectClass?.weaponTypes) && EffectClass.weaponTypes.some((w) => RANGED_WEAPON_HINTS.has(String(w).toLowerCase()))) {
+        return 'ranged';
+    }
+    const hasOwnWeaponMatcher = Boolean(EffectClass
+        && Object.prototype.hasOwnProperty.call(EffectClass, 'matchesWeapon')
+        && typeof EffectClass.matchesWeapon === 'function');
+    const hasWeaponTypes = Array.isArray(EffectClass?.weaponTypes) && EffectClass.weaponTypes.length > 0;
+    if (hasOwnWeaponMatcher || hasWeaponTypes) {
+        return 'physical';
+    }
+    return 'special';
+}
+function resolveFinisherDamageBadge(EffectClass) {
+    const dnd = globalThis.CONFIG?.DND5E;
+    const shortId = String(EffectClass?.id ?? '').replace(/-finisher$/, '');
+    const familyTag = FINISHER_WEAPON_FAMILY_TAGS[shortId];
+    // Weapon-family badges take precedence for mapped weapon finishers (including slashing -> swords)
+    if (familyTag) {
+        if (familyTag === 'thrown') {
+            const thrLabel = resolveConfigLabel(dnd?.itemProperties?.thr?.label);
+            if (thrLabel)
+                return thrLabel;
+        }
+        const dndFamilyKeys = FINISHER_TAG_DND5E_KEYS[familyTag];
+        if (dndFamilyKeys) {
+            for (const k of dndFamilyKeys) {
+                const text = localizeKey(k);
+                if (text)
+                    return text;
+            }
+        }
+        const famText = localizeKey(`${MODULE_ID}.cut-ins.ui.finisherTags.${familyTag}`);
+        if (famText)
+            return famText;
+    }
+    // Damage-type badges (all 10 elemental/arcane finishers + piercing + third-party typed finishers)
+    const dt = typeof EffectClass?.damageType === 'string' ? EffectClass.damageType.toLowerCase() : '';
+    if (dt) {
+        const sysLabel = resolveConfigLabel(dnd?.damageTypes?.[dt]?.label);
+        if (sysLabel)
+            return sysLabel;
+        const dndDtKey = `DND5E.DAMAGE.Type.${dt.charAt(0).toUpperCase()}${dt.slice(1)}`;
+        const dndText = localizeKey(dndDtKey);
+        if (dndText)
+            return dndText;
+        return localizeKey(`${MODULE_ID}.cut-ins.ui.finisherTags.${dt}`) ?? dt;
+    }
+    const dndTagKeys = FINISHER_TAG_DND5E_KEYS[shortId];
+    if (dndTagKeys) {
+        for (const k of dndTagKeys) {
+            const text = localizeKey(k);
+            if (text)
+                return text;
+        }
+    }
+    return shortId ? (localizeKey(`${MODULE_ID}.cut-ins.ui.finisherTags.${shortId}`) ?? '') : '';
+}
 export class CinemaMenuDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     static DEFAULT_OPTIONS = {
         id: "cinema-menu-dialog",
@@ -39,6 +213,10 @@ export class CinemaMenuDialog extends HandlebarsApplicationMixin(ApplicationV2) 
         this.#effectMeta.clear();
         for (const [category, effectClasses] of Object.entries(effectRegistry.getAll())) {
             effects[category] = effectClasses.map(EffectClass => {
+                const isFinisher = category === 'finishers';
+                const groupId = isFinisher ? classifyFinisherGroup(EffectClass) : null;
+                const damageBadge = isFinisher ? resolveFinisherDamageBadge(EffectClass) : '';
+                const groupLabel = groupId ? resolveFinisherGroupLabel(groupId) : '';
                 const item = {
                     id: EffectClass.id,
                     icon: EffectClass.icon,
@@ -47,9 +225,15 @@ export class CinemaMenuDialog extends HandlebarsApplicationMixin(ApplicationV2) 
                     hasSettings: EffectClass.hasSettings,
                     name: EffectClass.getName(),
                     description: EffectClass.getDescription(),
-                    hint: EffectClass.getHint()
+                    hint: EffectClass.getHint(),
+                    damageBadge,
+                    groupId
                 };
-                this.#effectMeta.set(item.id, { name: item.name, description: item.description });
+                this.#effectMeta.set(item.id, {
+                    name: item.name,
+                    description: item.description,
+                    tag: `${damageBadge} ${groupLabel} ${EffectClass.damageType ?? ''}`.trim()
+                });
                 return item;
             });
         }
@@ -95,12 +279,36 @@ export class CinemaMenuDialog extends HandlebarsApplicationMixin(ApplicationV2) 
             const emptyText = def.emptyText != null
                 ? resolveLocalizableText(def.emptyText, defaultEmptyText)
                 : defaultEmptyText;
+            let groups = null;
+            if (tab.id === 'finishers' && cards.length > 0) {
+                const byGroup = new Map();
+                for (const gid of FINISHER_GROUP_ORDER)
+                    byGroup.set(gid, []);
+                for (const card of cards) {
+                    const gid = card.groupId || 'special';
+                    if (!byGroup.has(gid))
+                        byGroup.set(gid, []);
+                    byGroup.get(gid).push(card);
+                }
+                const populated = [...byGroup.entries()]
+                    .filter(([, list]) => list.length > 0)
+                    .map(([gid, list]) => ({
+                    id: gid,
+                    icon: FINISHER_GROUP_ICONS[gid] || 'fa-solid fa-skull',
+                    label: resolveFinisherGroupLabel(gid),
+                    cards: list
+                }));
+                if (populated.length > 0)
+                    groups = populated;
+            }
             return {
                 id: tab.id,
                 icon: tab.icon,
                 label: tab.label,
                 active: tab.active,
                 cards,
+                groups,
+                hasGroups: Boolean(groups?.length),
                 hasCards: cards.length > 0,
                 emptyText,
                 needsTarget,
@@ -181,10 +389,15 @@ export class CinemaMenuDialog extends HandlebarsApplicationMixin(ApplicationV2) 
                 const meta = this.#effectMeta.get(id);
                 const hit = !q || (meta && (_a.#normSearch(meta.name).includes(q)
                     || _a.#normSearch(meta.description).includes(q)
+                    || _a.#normSearch(meta.tag).includes(q)
                     || _a.#normSearch(id).includes(q)));
                 card.classList.toggle('hidden', !hit);
                 if (hit)
                     visible++;
+            });
+            list.querySelectorAll('.ss-effect-group').forEach(group => {
+                const hasVisible = Boolean(group.querySelector('.effect-card:not(.hidden)'));
+                group.classList.toggle('hidden', !hasVisible);
             });
             counts.set(list.dataset.tab, visible);
         });

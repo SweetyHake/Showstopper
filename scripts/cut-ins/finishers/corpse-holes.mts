@@ -1,0 +1,707 @@
+/**
+ * Persistent through-body bullet/arrow holes renderer for `aftermath = 'corpse'` finishers.
+ *
+ * Stores normalized hole geometry on `token.document.flags.showstopper.corpseDamage` and
+ * attaches a lightweight PIXI v7 GLSL `CorpseHolesFilter` to `token.mesh.filters` so holes
+ * carve genuine transparent cutouts through the live token (showing the Foundry map canvas
+ * underneath), track rotation/drag/zoom/pan/screen-edge-clip with sub-pixel accuracy,
+ * survive F5 reloads, replicate identically on all clients, and clear automatically when
+ * the creature is healed back above 0 HP (or via `showstopper.finishers.clearCorpse`).
+ */
+
+import { MODULE_ID } from '../../config.mjs';
+import { isRingToken, tokenTextureScale } from '../../general/token-ring.mjs';
+
+export const MAX_CORPSE_HOLES = 16;
+export const CORPSE_DAMAGE_FLAG = 'corpseDamage';
+
+export interface CorpseHoleData {
+  /** Local X offset normalized by token corpse width, typically in [-0.5, 0.5]. */
+  nx: number;
+  /** Local Y offset normalized by token corpse height, typically in [-0.5, 0.5]. */
+  ny: number;
+  /** Hole radius normalized by min(corpseWidth, corpseHeight). */
+  nr: number;
+  /** Edge jaggedness in [0, 0.55], matching `traceJaggedCircle` in `ranged-body.mts`. */
+  jaggedness: number;
+  /** Deterministic polygon vertex jitter seed. */
+  seed: number;
+  /** Whether to draw a scorched powder halo around the hole rim. */
+  scorch: boolean;
+  /** Whether the token does not bleed (draws scorched steel dent rim instead of crimson). */
+  bloodDisabled: boolean;
+  /** Dark wound rim RGB integer (0xRRGGBB). */
+  bloodDark: number;
+  /** Bright inner wound rim RGB integer (0xRRGGBB). */
+  bloodBase: number;
+}
+
+export interface CorpseDamageFlag {
+  holes: CorpseHoleData[];
+  origRotation?: number;
+  origLockRotation?: boolean;
+  tint?: number;
+}
+
+/**
+ * Returns canonical world-space reference dimensions `(w, h)` for normalizing hole
+ * coordinates on a token. Stable across reloads, rotations, and Dynamic Token Ring frames.
+ */
+export function getTokenCorpseDimensions(token: any): { w: number; h: number } {
+  const grid = Number(canvas?.grid?.size) || 100;
+  const doc = token?.document;
+  const baseW = Math.max(
+    8,
+    Number(token?.w)
+    || ((Math.abs(Number(doc?.width) || 0)) * grid)
+    || Number(token?.bounds?.width)
+    || grid
+  );
+  const baseH = Math.max(
+    8,
+    Number(token?.h)
+    || ((Math.abs(Number(doc?.height) || 0)) * grid)
+    || Number(token?.bounds?.height)
+    || grid
+  );
+  if (isRingToken(doc)) {
+    const ts = Math.max(0.1, Number(tokenTextureScale(doc)) || 1);
+    return { w: baseW * ts, h: baseH * ts };
+  }
+  const mw = Math.abs(Number(token?.mesh?.width) || 0);
+  const mh = Math.abs(Number(token?.mesh?.height) || 0);
+  if (mw >= 8 && mh >= 8) {
+    return { w: mw, h: mh };
+  }
+  const sx = Math.abs(Number(doc?.texture?.scaleX) || 1);
+  const sy = Math.abs(Number(doc?.texture?.scaleY) || 1);
+  return { w: baseW * sx, h: baseH * sy };
+}
+
+function unpackRgb(colorInt: number, out: Float32Array, offset: number): void {
+  const c = Number.isFinite(colorInt) ? (colorInt >>> 0) : 0;
+  out[offset] = ((c >> 16) & 255) / 255;
+  out[offset + 1] = ((c >> 8) & 255) / 255;
+  out[offset + 2] = (c & 255) / 255;
+}
+
+const CORPSE_HOLES_FRAG = `
+precision highp float;
+
+varying vec2 vTextureCoord;
+uniform sampler2D uSampler;
+uniform vec4 inputClamp;
+
+uniform vec2 uInputSize;
+uniform vec2 uInputOffset;
+uniform vec2 uScreenCenter;
+uniform vec4 uScreenToNorm;
+uniform vec2 uAspect;
+
+uniform vec3 uCorpseTint;
+uniform int uHoleCount;
+uniform vec4 uHoleGeom[${MAX_CORPSE_HOLES}];
+uniform vec4 uHoleMeta[${MAX_CORPSE_HOLES}];
+uniform vec3 uHoleDark[${MAX_CORPSE_HOLES}];
+uniform vec3 uHoleBase[${MAX_CORPSE_HOLES}];
+
+float seededUnit(float s) {
+  float x = sin(s * 12.9898 + 78.233) * 43758.5453;
+  return fract(x);
+}
+
+// 12-vertex polar jagged contour matching traceJaggedCircle() in ranged-body.mts
+float jaggedRadiusScale(float angle, float jag, float seed) {
+  const float TWO_PI = 6.28318530718;
+  float a = mod(angle + TWO_PI, TWO_PI);
+  float f = (a / TWO_PI) * 12.0;
+  float i0 = floor(f);
+  float i1 = mod(i0 + 1.0, 12.0);
+  float t = fract(f);
+  float j0 = 1.0 + (seededUnit(seed + i0 * 3.17) - 0.5) * 2.0 * jag;
+  float j1 = 1.0 + (seededUnit(seed + i1 * 3.17) - 0.5) * 2.0 * jag;
+  return mix(j0, j1, t);
+}
+
+void main() {
+  vec4 src = texture2D(uSampler, clamp(vTextureCoord, inputClamp.xy, inputClamp.zw));
+  if (src.a <= 0.001) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+
+  vec3 straight = clamp((src.rgb / max(src.a, 0.001)) * uCorpseTint, 0.0, 1.0);
+
+  if (uHoleCount <= 0) {
+    gl_FragColor = vec4(straight * src.a, src.a);
+    return;
+  }
+
+  vec2 screenPx = vTextureCoord * uInputSize + uInputOffset;
+  vec2 ds = screenPx - uScreenCenter;
+  vec2 localNorm = vec2(
+    uScreenToNorm.x * ds.x + uScreenToNorm.y * ds.y,
+    uScreenToNorm.z * ds.x + uScreenToNorm.w * ds.y
+  );
+
+  float minD = 9999.0;
+  vec3 col = straight;
+
+  for (int i = 0; i < ${MAX_CORPSE_HOLES}; i++) {
+    if (i >= uHoleCount) break;
+    vec4 geom = uHoleGeom[i];
+    vec4 meta = uHoleMeta[i];
+    float r = max(0.002, geom.z);
+    vec2 diff = (localNorm - geom.xy) * uAspect;
+    float dist = length(diff);
+
+    // Quick reject pixels well outside scorch halo
+    if (dist > r * 2.35) continue;
+
+    // Guard atan(0.0, 0.0) which is undefined (can yield NaN on ANGLE/WebGL1)
+    if (dist < 1e-5) {
+      minD = 0.0;
+      continue;
+    }
+
+    float ang = atan(diff.y, diff.x);
+    float jag = clamp(geom.w, 0.0, 0.55);
+    float scale = jaggedRadiusScale(ang, jag, meta.x);
+    float d = dist / max(0.0005, r * scale);
+    minD = min(minD, d);
+
+    if (src.a > 0.04 && d >= 0.96 && d < 1.85) {
+      bool isBloodless = meta.z > 0.5;
+      bool hasScorch = meta.y > 0.5 || isBloodless;
+
+      // 1) Scorch / powder-burn halo (matching Canvas2D radial gradient in carveOneHole)
+      if (hasScorch) {
+        float scorchMax = isBloodless ? 1.82 : 1.72;
+        if (d < scorchMax) {
+          float k = clamp((d - 0.96) / (scorchMax - 0.96), 0.0, 1.0);
+          float w = (1.0 - k) * (1.0 - k) * (isBloodless ? 0.78 : 0.72);
+          vec3 scorchCol = isBloodless ? vec3(0.09, 0.13, 0.20) : vec3(0.09, 0.04, 0.05);
+          col = mix(col, scorchCol, w);
+        }
+      }
+
+      // 2) Torn dark-crimson wound rim (or scorched steel dent rim when bloodDisabled)
+      if (d < 1.38) {
+        float outerW = (1.0 - smoothstep(1.06, 1.38, d)) * 0.92;
+        vec3 outerCol = isBloodless ? vec3(0.392, 0.455, 0.545) : uHoleDark[i];
+        col = mix(col, outerCol, outerW);
+
+        float innerW = (1.0 - smoothstep(1.00, 1.16, d)) * 0.88;
+        vec3 innerCol = isBloodless ? vec3(0.796, 0.835, 0.882) : uHoleBase[i];
+        col = mix(col, innerCol, innerW);
+      }
+    }
+  }
+
+  // Carve genuine transparent cutout inside every hole
+  if (minD < 0.95) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+
+  float edgeAlpha = smoothstep(0.95, 1.03, minD);
+  float outA = src.a * edgeAlpha;
+  gl_FragColor = vec4(col * outA, outA);
+}
+`;
+
+let _CorpseHolesFilterClass: any = null;
+
+export function getCorpseHolesFilterClass(): any {
+  if (_CorpseHolesFilterClass) return _CorpseHolesFilterClass;
+
+  class CorpseHolesFilter extends PIXI.Filter {
+    declare tokenRef: any;
+    declare _holeCount: number;
+    declare __ssCorpseHolesFilter: boolean;
+
+    constructor(token: any, damage?: CorpseDamageFlag | null) {
+      super(undefined, CORPSE_HOLES_FRAG, {
+        uInputSize: new Float32Array([1, 1]),
+        uInputOffset: new Float32Array([0, 0]),
+        uScreenCenter: new Float32Array([0, 0]),
+        uScreenToNorm: new Float32Array([1, 0, 0, 1]),
+        uAspect: new Float32Array([1, 1]),
+        uCorpseTint: new Float32Array([1, 1, 1]),
+        uHoleCount: 0,
+        uHoleGeom: new Float32Array(MAX_CORPSE_HOLES * 4),
+        uHoleMeta: new Float32Array(MAX_CORPSE_HOLES * 4),
+        uHoleDark: new Float32Array(MAX_CORPSE_HOLES * 3),
+        uHoleBase: new Float32Array(MAX_CORPSE_HOLES * 3)
+      });
+      this.tokenRef = token;
+      this._holeCount = 0;
+      this.__ssCorpseHolesFilter = true;
+      this.padding = 0;
+      const res = canvas?.app?.renderer?.resolution;
+      if (res) this.resolution = res;
+      if (damage) this.setDamage(damage);
+    }
+
+    setDamage(damage: CorpseDamageFlag | null | undefined): void {
+      const u = this.uniforms;
+      if (!u) return;
+      const holes = Array.isArray(damage?.holes) ? damage.holes : [];
+      const count = Math.min(MAX_CORPSE_HOLES, holes.length);
+      this._holeCount = count;
+      u.uHoleCount = count;
+
+      const tintInt = typeof damage?.tint === 'number' && Number.isFinite(damage.tint)
+        ? damage.tint
+        : 0xffffff;
+      unpackRgb(tintInt, u.uCorpseTint, 0);
+
+      for (let i = 0; i < count; i++) {
+        const h = holes[i] ?? ({} as any);
+        const g4 = i * 4;
+        const c3 = i * 3;
+        u.uHoleGeom[g4] = Number(h.nx) || 0;
+        u.uHoleGeom[g4 + 1] = Number(h.ny) || 0;
+        u.uHoleGeom[g4 + 2] = Math.max(0.005, Number(h.nr) || 0.05);
+        u.uHoleGeom[g4 + 3] = Math.max(0, Math.min(0.55, Number(h.jaggedness ?? 0.24)));
+
+        u.uHoleMeta[g4] = Number(h.seed) || 0;
+        u.uHoleMeta[g4 + 1] = h.scorch !== false ? 1 : 0;
+        u.uHoleMeta[g4 + 2] = h.bloodDisabled ? 1 : 0;
+        u.uHoleMeta[g4 + 3] = 0;
+
+        unpackRgb(h.bloodDark ?? 0x450a0a, u.uHoleDark, c3);
+        unpackRgb(h.bloodBase ?? 0xb91c1c, u.uHoleBase, c3);
+      }
+    }
+
+    /**
+     * Computes exact filter-UV -> token-local normalized coordinate mapping every frame.
+     * Prefers `mesh.worldTransform` (de-scaled by `mesh.scale`) so holes stay locked even
+     * when rendering into offscreen RenderTextures with custom transforms (e.g. composite
+     * baking) or mirrored `scaleX < 0`, falling back to `mesh.parent.worldTransform` +
+     * `mesh.rotation`. Handles any rotation, drag, zoom, pan, camera tilt, Dynamic Token
+     * Ring padding, or viewport edge clip.
+     */
+    apply(filterManager: any, input: any, output: any, clearMode: any, currentState?: any): void {
+      const u = this.uniforms;
+      const token = this.tokenRef;
+      const mesh = token?.mesh;
+      if (u && mesh && !mesh.destroyed && !token?.destroyed && this._holeCount > 0) {
+        try {
+          const state = currentState ?? filterManager?.activeState;
+          const srcFrame = state?.sourceFrame ?? input?.filterFrame;
+          const inputW = Number(input?.baseTexture?.width || input?.width) || 1;
+          const inputH = Number(input?.baseTexture?.height || input?.height) || 1;
+          const offX = Number(srcFrame?.x) || 0;
+          const offY = Number(srcFrame?.y) || 0;
+
+          const dims = getTokenCorpseDimensions(token);
+          const refW = Math.max(8, dims.w);
+          const refH = Math.max(8, dims.h);
+          const minRef = Math.min(refW, refH);
+
+          let screenCx = 0;
+          let screenCy = 0;
+          // 2x2 matrix mapping unrotated token-local world px -> screen px:
+          // [ ma  mc ]
+          // [ mb  md ]
+          let ma = NaN;
+          let mb = NaN;
+          let mc = NaN;
+          let md = NaN;
+
+          // Preferred path: derive directly from `mesh.worldTransform` + `mesh.scale`
+          // so offscreen `renderer.render(mesh, { transform })` passes remain pixel-locked.
+          const meshWt = mesh.worldTransform;
+          const msx = Number(mesh.scale?.x);
+          const msy = Number(mesh.scale?.y);
+          if (
+            meshWt
+            && Number.isFinite(meshWt.a) && Number.isFinite(meshWt.b)
+            && Number.isFinite(meshWt.c) && Number.isFinite(meshWt.d)
+            && Number.isFinite(meshWt.tx) && Number.isFinite(meshWt.ty)
+            && Number.isFinite(msx) && Math.abs(msx) > 1e-6
+            && Number.isFinite(msy) && Math.abs(msy) > 1e-6
+          ) {
+            const candMa = meshWt.a / msx;
+            const candMb = meshWt.b / msx;
+            const candMc = meshWt.c / msy;
+            const candMd = meshWt.d / msy;
+            const candDet = candMa * candMd - candMb * candMc;
+            if (Number.isFinite(candDet) && Math.abs(candDet) > 1e-8) {
+              ma = candMa;
+              mb = candMb;
+              mc = candMc;
+              md = candMd;
+              screenCx = meshWt.tx;
+              screenCy = meshWt.ty;
+            }
+          }
+
+          // Fallback path: compose `parentWt * R(mesh.rotation)`
+          if (!Number.isFinite(ma)) {
+            const parentWt = mesh.parent?.worldTransform
+              ?? canvas?.primary?.worldTransform
+              ?? canvas?.stage?.worldTransform;
+
+            const pa = Number(parentWt?.a);
+            const pb = Number(parentWt?.b);
+            const pc = Number(parentWt?.c);
+            const pd = Number(parentWt?.d);
+            const ptx = Number(parentWt?.tx) || 0;
+            const pty = Number(parentWt?.ty) || 0;
+            const pDet = pa * pd - pb * pc;
+
+            if (Number.isFinite(pDet) && Math.abs(pDet) > 1e-8) {
+              const cx = Number.isFinite(mesh.x) ? Number(mesh.x) : (Number(token.center?.x) || 0);
+              const cy = Number.isFinite(mesh.y) ? Number(mesh.y) : (Number(token.center?.y) || 0);
+              screenCx = pa * cx + pc * cy + ptx;
+              screenCy = pb * cx + pd * cy + pty;
+
+              const rot = Number(mesh.rotation) || 0;
+              const cs = Math.cos(rot);
+              const sn = Math.sin(rot);
+              ma = pa * cs + pc * sn;
+              mb = pb * cs + pd * sn;
+              mc = -pa * sn + pc * cs;
+              md = -pb * sn + pd * cs;
+            }
+          }
+
+          const det = ma * md - mb * mc;
+          if (Number.isFinite(det) && Math.abs(det) > 1e-8) {
+            const ia = md / det;
+            const ib = -mb / det;
+            const ic = -mc / det;
+            const id = ma / det;
+
+            u.uInputSize[0] = inputW;
+            u.uInputSize[1] = inputH;
+            u.uInputOffset[0] = offX;
+            u.uInputOffset[1] = offY;
+            u.uScreenCenter[0] = screenCx;
+            u.uScreenCenter[1] = screenCy;
+
+            // screenDelta -> unrotated tokenLocal -> normalized [-0.5, 0.5]
+            u.uScreenToNorm[0] = ia / refW;
+            u.uScreenToNorm[1] = ic / refW;
+            u.uScreenToNorm[2] = ib / refH;
+            u.uScreenToNorm[3] = id / refH;
+
+            u.uAspect[0] = refW / minRef;
+            u.uAspect[1] = refH / minRef;
+            u.uHoleCount = this._holeCount;
+          } else {
+            u.uHoleCount = 0;
+          }
+        } catch {
+          u.uHoleCount = 0;
+        }
+      } else if (u) {
+        u.uHoleCount = 0;
+      }
+
+      if (typeof super.apply === 'function') {
+        super.apply(filterManager, input, output, clearMode, currentState);
+      }
+    }
+
+    destroy(): void {
+      this.tokenRef = null;
+      super.destroy();
+    }
+  }
+
+  _CorpseHolesFilterClass = CorpseHolesFilter;
+  return _CorpseHolesFilterClass;
+}
+
+/* ----------------------------- lifecycle manager ----------------------------- */
+
+const _activeFilters = new Map<any, any>();
+const _prevActorHp = new Map<string, number>();
+const _clearingDocs = new WeakSet<any>();
+let _hooksRegistered = false;
+
+function readCorpseDamage(doc: any): CorpseDamageFlag | null {
+  if (!doc) return null;
+  const raw = doc.flags?.[MODULE_ID]?.[CORPSE_DAMAGE_FLAG]
+    ?? (typeof doc.getFlag === 'function' ? doc.getFlag(MODULE_ID, CORPSE_DAMAGE_FLAG) : null);
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.holes) || raw.holes.length === 0) {
+    return null;
+  }
+  return raw as CorpseDamageFlag;
+}
+
+function readActorHp(actor: any): number | null {
+  if (!actor) return null;
+  const v = actor.system?.attributes?.hp?.value
+    ?? actor.system?.hp?.value
+    ?? actor.system?.health?.value;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function getNestedValue(obj: any, path: string): any {
+  if (!obj || typeof obj !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, path)) return obj[path];
+  if (typeof foundry?.utils?.getProperty === 'function') {
+    return foundry.utils.getProperty(obj, path);
+  }
+  let cur = obj;
+  for (const part of path.split('.')) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function readChangesHp(changes: any): number | null {
+  if (!changes || typeof changes !== 'object') return null;
+  for (const path of ['system.attributes.hp.value', 'system.hp.value', 'system.health.value']) {
+    const val = getNestedValue(changes, path);
+    if (val !== undefined && val !== null) {
+      const n = Number(val);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+function actorCacheKey(actor: any): string {
+  return String(actor?.uuid ?? actor?.token?.id ?? actor?.id ?? '');
+}
+
+/**
+ * Removes and destroys the `CorpseHolesFilter` from `token.mesh.filters` (preserving any
+ * unrelated filters attached by Foundry core or third-party modules).
+ */
+export function detachTokenCorpseHoles(token: any): void {
+  if (!token) return;
+  const filter = _activeFilters.get(token);
+  _activeFilters.delete(token);
+
+  const mesh = token.mesh;
+  if (mesh && !mesh.destroyed && Array.isArray(mesh.filters)) {
+    const remaining = mesh.filters.filter((f: any) => f && f !== filter && !f.__ssCorpseHolesFilter);
+    if (remaining.length !== mesh.filters.length) {
+      mesh.filters = remaining.length ? remaining : null;
+    }
+  }
+
+  if (filter && !filter.destroyed) {
+    try { filter.destroy(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * Synchronizes `CorpseHolesFilter` on `token.mesh.filters` with `flags.showstopper.corpseDamage`.
+ * Safe to call repeatedly (idempotent; reuses existing filter instance when present).
+ */
+export function syncTokenCorpseHoles(token: any): any {
+  if (!token || token.destroyed) {
+    if (token) detachTokenCorpseHoles(token);
+    return null;
+  }
+
+  const dmg = readCorpseDamage(token.document);
+  if (!dmg) {
+    detachTokenCorpseHoles(token);
+    return null;
+  }
+
+  const mesh = token.mesh;
+  if (!mesh || mesh.destroyed) return null;
+
+  let filter = _activeFilters.get(token);
+  if (!filter || filter.destroyed) {
+    const FilterCls = getCorpseHolesFilterClass();
+    filter = new FilterCls(token, dmg);
+    _activeFilters.set(token, filter);
+  } else {
+    filter.tokenRef = token;
+    filter.setDamage(dmg);
+  }
+
+  const existing: any[] = Array.isArray(mesh.filters) ? mesh.filters : [];
+  const cleaned = existing.filter((f: any) => f && (f === filter || !f.__ssCorpseHolesFilter));
+  if (!cleaned.includes(filter)) {
+    cleaned.push(filter);
+    mesh.filters = cleaned;
+  } else if (cleaned.length !== existing.length) {
+    mesh.filters = cleaned;
+  }
+
+  return filter;
+}
+
+/** Syncs all tokens on the active canvas. */
+export function syncAllSceneCorpseHoles(): void {
+  const placeables = canvas?.tokens?.placeables;
+  if (!Array.isArray(placeables)) return;
+  for (const token of placeables) {
+    syncTokenCorpseHoles(token);
+  }
+}
+
+/** Destroys every tracked corpse filter (called on `canvasTearDown`). */
+export function teardownCorpseHoles(): void {
+  for (const [token] of [..._activeFilters.entries()]) {
+    detachTokenCorpseHoles(token);
+  }
+  _activeFilters.clear();
+  _prevActorHp.clear();
+}
+
+function resolveTokenAndDoc(tokenOrDoc: any): { token: any; doc: any } {
+  if (!tokenOrDoc) return { token: null, doc: null };
+  if (typeof tokenOrDoc === 'string') {
+    const tok = canvas?.tokens?.get?.(tokenOrDoc) ?? null;
+    return { token: tok, doc: tok?.document ?? null };
+  }
+  if (tokenOrDoc.document) {
+    return { token: tokenOrDoc, doc: tokenOrDoc.document };
+  }
+  const tok = tokenOrDoc.object ?? canvas?.tokens?.get?.(tokenOrDoc.id) ?? null;
+  return { token: tok, doc: tokenOrDoc };
+}
+
+/**
+ * Restores a perforated corpse token to its clean upright state:
+ * detaches `CorpseHolesFilter`, unsets `flags.showstopper.corpseDamage`, and restores
+ * `origRotation` and `origLockRotation` (GM document update).
+ */
+export async function clearCorpse(tokenOrDoc: any): Promise<boolean> {
+  const { token, doc } = resolveTokenAndDoc(tokenOrDoc);
+  if (token) detachTokenCorpseHoles(token);
+  if (!doc || token?.destroyed) return false;
+
+  const dmg = readCorpseDamage(doc);
+  if (!dmg) return false;
+  if (!game?.user?.isGM) return true;
+  if (typeof doc.update !== 'function') return false;
+  if (_clearingDocs.has(doc)) return false;
+
+  const patch: Record<string, any> = {
+    [`flags.${MODULE_ID}.-=${CORPSE_DAMAGE_FLAG}`]: null
+  };
+  if (typeof dmg.origRotation === 'number' && Number.isFinite(dmg.origRotation)) {
+    patch.rotation = dmg.origRotation;
+  }
+  if (typeof dmg.origLockRotation === 'boolean') {
+    patch.lockRotation = dmg.origLockRotation;
+  }
+
+  _clearingDocs.add(doc);
+  try {
+    await doc.update(patch, { animate: false });
+    return true;
+  } catch (e) {
+    console.warn(`${MODULE_ID} | clearCorpse failed`, e);
+    return false;
+  } finally {
+    _clearingDocs.delete(doc);
+  }
+}
+
+function collectActorTokens(actor: any): any[] {
+  const out: any[] = [];
+  const seen = new Set<any>();
+  const add = (t: any) => {
+    if (t && !t.destroyed && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  };
+  if (actor?.token) {
+    add(actor.token.object ?? canvas?.tokens?.get?.(actor.token.id));
+  }
+  if (typeof actor?.getActiveTokens === 'function') {
+    try {
+      for (const t of actor.getActiveTokens(false, false) ?? []) add(t);
+    } catch { /* noop */ }
+  }
+  for (const t of canvas?.tokens?.placeables ?? []) {
+    if (t?.actor === actor || (actor?.id && t?.document?.actorId === actor.id && t?.document?.actorLink)) {
+      add(t);
+    }
+  }
+  return out;
+}
+
+/**
+ * Registers Foundry lifecycle hooks for persistent corpse holes and automatic heal cleanup.
+ * Idempotent — safe to invoke multiple times.
+ */
+export function registerCorpseHolesHooks(): void {
+  if (_hooksRegistered || typeof Hooks?.on !== 'function') return;
+  _hooksRegistered = true;
+
+  Hooks.on('canvasReady', () => syncAllSceneCorpseHoles());
+  Hooks.on('drawToken', (token: any) => syncTokenCorpseHoles(token));
+  Hooks.on('refreshToken', (token: any) => syncTokenCorpseHoles(token));
+  Hooks.on('updateToken', (doc: any) => {
+    const token = doc?.object ?? canvas?.tokens?.get?.(doc?.id);
+    if (token) syncTokenCorpseHoles(token);
+  });
+  Hooks.on('destroyToken', (token: any) => detachTokenCorpseHoles(token));
+  Hooks.on('deleteToken', (doc: any) => {
+    const token = doc?.object ?? canvas?.tokens?.get?.(doc?.id);
+    if (token) detachTokenCorpseHoles(token);
+  });
+  Hooks.on('canvasTearDown', () => teardownCorpseHoles());
+
+  // Automatically restore corpse tokens when a downed creature is healed above 0 HP (GM only)
+  const recordPreHp = (actor: any) => {
+    if (!game?.user?.isGM || !actor) return;
+    const key = actorCacheKey(actor);
+    if (!key) return;
+    const hp = readActorHp(actor);
+    if (hp !== null) _prevActorHp.set(key, hp);
+  };
+
+  const handleActorHeal = (actor: any, changes: any, fallbackTokDoc?: any) => {
+    if (!game?.user?.isGM) return;
+    const key = actor ? actorCacheKey(actor) : '';
+    const oldHp = key ? _prevActorHp.get(key) : undefined;
+    if (key) _prevActorHp.delete(key);
+
+    const changedHp = readChangesHp(changes);
+    if (changedHp === null || changedHp <= 0) return;
+    if (oldHp !== undefined && oldHp > 0) return;
+
+    const tokens = actor ? collectActorTokens(actor) : [];
+    if (fallbackTokDoc) {
+      const tok = fallbackTokDoc.object ?? canvas?.tokens?.get?.(fallbackTokDoc.id);
+      if (tok && !tok.destroyed && !tokens.includes(tok)) {
+        tokens.push(tok);
+      } else if (!tok && readCorpseDamage(fallbackTokDoc)) {
+        void clearCorpse(fallbackTokDoc);
+      }
+    }
+    for (const tok of tokens) {
+      if (readCorpseDamage(tok.document)) {
+        void clearCorpse(tok);
+      }
+    }
+  };
+
+  Hooks.on('preUpdateActor', (actor: any) => recordPreHp(actor));
+  Hooks.on('updateActor', (actor: any, changes: any) => handleActorHeal(actor, changes));
+
+  // Unlinked NPC synthetic actor updates via ActorDelta (e.g. `tokenDoc.update({ 'delta.system...': ... })`)
+  Hooks.on('preUpdateActorDelta', (delta: any) => {
+    const actor = delta?.syntheticActor ?? delta?.parent?.actor;
+    recordPreHp(actor);
+  });
+  Hooks.on('updateActorDelta', (delta: any, changes: any) => {
+    const tokDoc = delta?.parent;
+    const actor = delta?.syntheticActor ?? tokDoc?.actor;
+    handleActorHeal(actor, changes, tokDoc);
+  });
+
+  if (typeof canvas !== 'undefined' && canvas?.ready) {
+    syncAllSceneCorpseHoles();
+  }
+}

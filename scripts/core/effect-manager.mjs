@@ -17,6 +17,7 @@
  *   await effect.done();             // resolves when complete() or stop() runs
  *   effect.complete();               // natural finish (runs disposers)
  */
+import { timeController } from './time-dilation.mjs';
 class CanvasEffectManager {
     #effects = new Set();
     #byToken = new Map();
@@ -122,6 +123,25 @@ export class CanvasEffect {
             }, ms);
             const removeDisposer = this.addDisposer(() => {
                 clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+    /**
+     * Awaitable timeout on Showstopper's global scaled simulation clock that short-circuits on stop().
+     */
+    waitScaled(ms) {
+        return new Promise(resolve => {
+            if (this.#finished || this.#stopped) {
+                resolve();
+                return;
+            }
+            const timerId = timeController.setTimeout(() => {
+                removeDisposer();
+                resolve();
+            }, ms);
+            const removeDisposer = this.addDisposer(() => {
+                timeController.clearTimeout(timerId);
                 resolve();
             });
         });

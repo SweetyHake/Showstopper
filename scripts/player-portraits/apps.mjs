@@ -28,10 +28,14 @@ export class PortraitModuleSettings extends foundry.applications.api.HandlebarsA
     }
     async _prepareContext() {
         return {
+            isGM: game.user.isGM,
             enabled: game.settings.get(MODULE_ID, "enabled"),
             portraitSize: game.settings.get(MODULE_ID, "portraitSize"),
             showStats: game.settings.get(MODULE_ID, "showStats"),
             speakingShake: game.settings.get(MODULE_ID, "speakingShake"),
+            requestsEnabled: game.settings.get(MODULE_ID, "requestsEnabled"),
+            requestsSound: game.settings.get(MODULE_ID, "requestsSound"),
+            requestsChatAnnounce: game.settings.get(MODULE_ID, "requestsChatAnnounce"),
             sizeOptions: {
                 xs: localize("showstopper.Settings.PortraitSize.XS"),
                 small: localize("showstopper.Settings.PortraitSize.Small"),
@@ -48,6 +52,11 @@ export class PortraitModuleSettings extends foundry.applications.api.HandlebarsA
         await game.settings.set(MODULE_ID, "portraitSize", data.portraitSize);
         await game.settings.set(MODULE_ID, "showStats", data.showStats);
         await game.settings.set(MODULE_ID, "speakingShake", data.speakingShake);
+        await game.settings.set(MODULE_ID, "requestsSound", Boolean(data.requestsSound));
+        if (game.user.isGM) {
+            await game.settings.set(MODULE_ID, "requestsEnabled", Boolean(data.requestsEnabled));
+            await game.settings.set(MODULE_ID, "requestsChatAnnounce", Boolean(data.requestsChatAnnounce));
+        }
         // Enable/disable panel on the fly without reloading the page.
         if (data.enabled !== wasEnabled) {
             game.modules.get(MODULE_ID)?.api?.setEnabled?.(data.enabled);
@@ -60,6 +69,7 @@ export class PortraitModuleSettings extends foundry.applications.api.HandlebarsA
                 instance._createStatsWidget();
                 instance._updateStatsWidget();
                 instance.voiceMode?.refresh();
+                instance.requests?.refresh();
             }
             else {
                 // Remove the widget BEFORE the final syncControls: refresh while the widget
@@ -71,6 +81,7 @@ export class PortraitModuleSettings extends foundry.applications.api.HandlebarsA
                 instance.voiceMode?.refresh();
                 document.getElementById("dvp-stats-widget")?.remove();
                 instance.voiceMode?.syncControls?.();
+                instance.requests?.refresh();
             }
         }
     }

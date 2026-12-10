@@ -43,6 +43,50 @@ Hooks.once("init", () => {
         type: Boolean,
         default: true
     });
+    game.settings.register(MODULE_ID, "requestsEnabled", {
+        name: "showstopper.Settings.RequestsEnabled.Name",
+        hint: "showstopper.Settings.RequestsEnabled.Hint",
+        scope: "world",
+        config: false,
+        type: Boolean,
+        default: true,
+        onChange: () => discordVoicePortraits?.requests?.refresh()
+    });
+    game.settings.register(MODULE_ID, "requestsSound", {
+        name: "showstopper.Settings.RequestsSound.Name",
+        hint: "showstopper.Settings.RequestsSound.Hint",
+        scope: "client",
+        config: false,
+        type: Boolean,
+        default: true
+    });
+    game.settings.register(MODULE_ID, "requestsChatAnnounce", {
+        name: "showstopper.Settings.RequestsChatAnnounce.Name",
+        hint: "showstopper.Settings.RequestsChatAnnounce.Hint",
+        scope: "world",
+        config: false,
+        type: Boolean,
+        default: false
+    });
+    game.keybindings.register(MODULE_ID, "requestNormal", {
+        name: "showstopper.Keybindings.RequestNormal.Name",
+        hint: "showstopper.Keybindings.RequestNormal.Hint",
+        editable: [],
+        onDown: () => discordVoicePortraits?.requests?.toggle("normal") ?? false
+    });
+    game.keybindings.register(MODULE_ID, "requestUrgent", {
+        name: "showstopper.Keybindings.RequestUrgent.Name",
+        hint: "showstopper.Keybindings.RequestUrgent.Hint",
+        editable: [],
+        onDown: () => discordVoicePortraits?.requests?.toggle("urgent") ?? false
+    });
+    game.keybindings.register(MODULE_ID, "requestAcceptNext", {
+        name: "showstopper.Keybindings.RequestAcceptNext.Name",
+        hint: "showstopper.Keybindings.RequestAcceptNext.Hint",
+        restricted: true,
+        editable: [],
+        onDown: () => discordVoicePortraits?.requests?.popNext() ?? false
+    });
     game.settings.registerMenu(MODULE_ID, "settingsMenu", {
         name: "showstopper.Settings.MenuButton.Name",
         label: "showstopper.Settings.MenuButton.Label",
@@ -94,6 +138,25 @@ Hooks.once("ready", () => {
         }
         registerAPI("instance", discordVoicePortraits);
     };
+    const portraitsApi = {
+        get instance() { return discordVoicePortraits; },
+        isEnabled: () => Boolean(discordVoicePortraits),
+        setEnabled: setPortraitsEnabled,
+        render: () => discordVoicePortraits?.renderPortraits(),
+        destroy: () => setPortraitsEnabled(false),
+        openSettings: () => new PortraitModuleSettings().render(true)
+    };
+    registerAPI("portraits", portraitsApi);
+    registerAPI("requests", {
+        raise: (tier = "normal", userId) => discordVoicePortraits?.requests?.raise(tier, userId) ?? false,
+        toggle: (tier = "normal") => discordVoicePortraits?.requests?.toggle(tier) ?? false,
+        cancel: (userId) => discordVoicePortraits?.requests?.cancel(userId) ?? false,
+        accept: (userId) => discordVoicePortraits?.requests?.accept(userId) ?? false,
+        popNext: () => discordVoicePortraits?.requests?.popNext() ?? false,
+        dismiss: (userId) => discordVoicePortraits?.requests?.dismiss(userId) ?? false,
+        clear: () => discordVoicePortraits?.requests?.clear() ?? false,
+        getQueue: () => discordVoicePortraits?.requests?.getQueue() ?? []
+    });
     registerAPI("setEnabled", setPortraitsEnabled);
     registerAPI("instance", null);
     registerAPI("renderPortraits", () => discordVoicePortraits?.renderPortraits());

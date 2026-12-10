@@ -31,12 +31,13 @@
 
 import { MODULE_ID } from '../config.mjs';
 import { STAIN } from './stains.mjs';
-import { surfaceAt, BRUSH_ELEV_MIN, BRUSH_ELEV_MAX, elevationMatches, currentLevelId, isStainVisibleOnLevel, levelBaseElevation, stainMatchesLevel } from './elevation.mjs';
+import { surfaceAt, BRUSH_ELEV_MIN, BRUSH_ELEV_MAX, elevationMatches, currentLevelId, isLevelVisible, isStainVisibleOnLevel, levelBaseElevation, stainMatchesLevel } from './elevation.mjs';
 import { createBrushHUD, SUBSTANCES } from './hud.mjs';
 import { pushBloodOp } from './undo.mjs';
+import { getTokenBlood, getTokenBloodColor, clearTokenBlood } from './bloodied.mjs';
 import { snowLevelAt, SNOW_LEVEL, MAX_SNOW_LEVEL, snowLevelToFeet, SNOW_SHADOW_COLOR, burySnowTracksAt, hasSnowAdapter } from './snow-bridge.mjs';
 import { parseColor } from './colors.mjs';
-import { wallProfile, WALL_RADIUS_K, worldTime } from './util.mjs';
+import { elevOf, wallProfile, WALL_RADIUS_K, worldTime } from './util.mjs';
 import {
   is3DCanvasActive,
   get3DCanvasElement,
@@ -60,12 +61,14 @@ const _cget = (key, fallback) => {
 };
 
 export class BloodBrush {
-  declare getStore; declare getRenderer; declare active; declare mode; declare _hud; declare _ring; declare _ringZoom; declare _ringSize; declare _elevTag; declare _elevTagTimer; declare _stroke; declare _eraseIds; declare _eraseRecs; declare _eraseAt; declare _eraseQueryBuf; declare _dragged; declare _uiPress; declare _bound; declare _prevCursor; declare _prevDrawingsInteractive; declare _touchWarned; declare _hudSyncPending;
+  declare getStore; declare getRenderer; declare onTokenWashed; declare active; declare mode; declare _hud; declare _ring; declare _ringZoom; declare _ringSize; declare _elevTag; declare _elevTagTimer; declare _stroke; declare _eraseIds; declare _eraseRecs; declare _eraseTokens; declare _eraseAt; declare _eraseQueryBuf; declare _dragged; declare _uiPress; declare _bound; declare _prevCursor; declare _prevDrawingsInteractive; declare _touchWarned; declare _hudSyncPending;
   /** @param {() => import('./stains.mjs').BloodStore} getStore
-   *  @param {() => import('./renderer.mjs').BloodRenderer} getRenderer */
-  constructor(getStore, getRenderer) {
+   *  @param {() => import('./renderer.mjs').BloodRenderer} getRenderer
+   *  @param {{ onTokenWashed?: ((tokenId: string) => void) | null }} [opts] */
+  constructor(getStore, getRenderer, { onTokenWashed = null }: { onTokenWashed?: ((tokenId: string) => void) | null } = {}) {
     this.getStore = getStore;
     this.getRenderer = getRenderer;
+    this.onTokenWashed = onTokenWashed;
     this.active = false;
     this.mode = null;          // 'paint' | 'erase'
     this._hud = null;
@@ -77,6 +80,7 @@ export class BloodBrush {
     this._stroke = null;       // {pointerId, lx, ly, travel, defs[], lastE, moved}
     this._eraseIds = new Set();   // visually erased IDs — committed to store in one batch
     this._eraseRecs = new Map();  // id → record: undo stash so CTRL+Z restores erased stains
+    this._eraseTokens = new Map(); // carrierKey → {target, level, color}: undo stash for washed tokens
     this._eraseAt = 0;
     this._eraseQueryBuf = [];     // reusable queryCircle output buffer (zero allocs per erase tick)
     this._dragged = false;     // whether RMB dragged (stationary RMB click = exit)
@@ -501,7 +505,7 @@ export class BloodBrush {
     }
     const dir = Math.atan2(dy, dx);
     const spacing = params.material === 2
-      ? Math.max(22, params.size * 0.34)
+      ? Math.max(24, params.size * (params.size >= 300 ? 0.40 : 0.35))
       : clamp(params.size * 0.18, 8, 56);
     // Interpolation: place stamps along the segment every `spacing` px (plus leftover
     // `travel` from the previous event) for a gap-free stroke; cap per-event stamps to keep 144 FPS
@@ -510,6 +514,8 @@ export class BloodBrush {
     let stamped = 0;
     const batchStartIdx = this._stroke.defs.length;
     this._stroke._batching = true;
+    this._stroke._batchReplace = null;
+    this._stroke._batchRemove = null;
     while (budget >= spacing && stamped < batch) {
       // 0..1 clamp IS REQUIRED: after hitting the batch cap, `travel` can remain ≥
       // `spacing`, which on the next event would push `t` negative and fling stamps
@@ -520,6 +526,26 @@ export class BloodBrush {
       stamped++;
     }
     this._stroke._batching = false;
+    const bRep = this._stroke._batchReplace;
+    const bRem = this._stroke._batchRemove;
+    this._stroke._batchReplace = null;
+    this._stroke._batchRemove = null;
+    if ((bRep && bRep.size) || (bRem && bRem.size)) {
+      const store = this.store;
+      const rNext = bRep?.size ? [...bRep.values()] : null;
+      const rKill = bRem?.size ? [...bRem] : null;
+      if (store) {
+        if (typeof store.applyBatch === 'function') {
+          store.applyBatch({ replace: rNext, remove: rKill }, { broadcast: false, persist: false });
+        } else {
+          if (rKill?.length) store.remove(rKill, { broadcast: false, persist: false });
+          if (rNext?.length) {
+            store.remove(rNext.map(s => s.i), { broadcast: false, persist: false });
+            store.add(rNext, { broadcast: false, persist: false });
+          }
+        }
+      }
+    }
     if (this._stroke.defs.length > batchStartIdx) {
       const added = this._stroke.defs.slice(batchStartIdx);
       this.renderer?.addStains(added);
@@ -904,7 +930,17 @@ export class BloodBrush {
           pendingRemove.add(id);
           rKill.push(id);
         }
-        if (typeof store.applyBatch === 'function') {
+        if (this._stroke._batching) {
+          if (rNext.length) {
+            const bRep = (this._stroke._batchReplace ??= new Map());
+            for (const s of rNext) bRep.set(s.i, s);
+          }
+          if (rKill.length) {
+            const bRem = (this._stroke._batchRemove ??= new Set());
+            const bRep = this._stroke._batchReplace;
+            for (const id of rKill) { bRem.add(id); bRep?.delete(id); }
+          }
+        } else if (typeof store.applyBatch === 'function') {
           store.applyBatch(
             { replace: rNext.length ? rNext : null, remove: rKill.length ? rKill : null },
             { broadcast: false, persist: false }
@@ -954,16 +990,15 @@ export class BloodBrush {
     }
     snowLv = this._stroke.snowTargetLv;
     // Smooth falloff skirt (`snowSkirt`): when sculpting drifts (`lv >= 3`) directly onto bare ground
-    // or shallow snow, lay down a natural terraced apron underneath the core dome.
+    // or shallow snow, lay down a soft concentric frost veil + subtle L2 apron instead of protruding orbital ears.
     if (p.snowSkirt && snowLv >= SNOW_LEVEL.DRIFT) {
       const lastSX = this._stroke.snowLastSkirtX;
       const lastSY = this._stroke.snowLastSkirtY;
-      const skirtStep = Math.max(28, p.size * 0.42);
+      const skirtStep = Math.max(36, p.size * 0.46);
       if (lastSX == null || Math.hypot(x - lastSX, y - lastSY) >= skirtStep) {
         const rLocal = Math.max(40, p.size * 0.44);
         const rLocal2 = rLocal * rLocal;
         let localMaxLv = 0;
-        const nearLocal = store.queryCircle(x, y, rLocal);
         const checkLocalStain = (st) => {
           if (
             st.m === 2 &&
@@ -978,81 +1013,89 @@ export class BloodBrush {
             if (stLv > localMaxLv) localMaxLv = stLv;
           }
         };
-        for (let i = 0; i < nearLocal.length; i++) checkLocalStain(nearLocal[i]);
+        for (let i = 0; i < brushNear.length; i++) checkLocalStain(brushNear[i]);
         const strokeDefs = this._stroke.defs;
-        for (let i = 0; i < strokeDefs.length; i++) checkLocalStain(strokeDefs[i]);
+        const scanStart = Math.max(0, strokeDefs.length - 32);
+        for (let i = scanStart; i < strokeDefs.length; i++) checkLocalStain(strokeDefs[i]);
         if (localMaxLv < SNOW_LEVEL.MEDIUM) {
           this._stroke.snowLastSkirtX = x;
           this._stroke.snowLastSkirtY = y;
-          const baseAng = Math.random() * TAU;
-          if (localMaxLv < SNOW_LEVEL.LIGHT) {
-            const frostCount = p.size >= 260 ? 5 : 3;
-            const frostUnitS = Math.min(185, Math.max(64, p.size * 0.56));
-            const frostRingR = p.size * 0.42;
-            for (let k = 0; k < frostCount; k++) {
-              const ka = baseAng + (k * TAU) / frostCount + (Math.random() - 0.5) * 0.35;
-              const kr = frostRingR * (0.88 + Math.random() * 0.22);
+          if (p.size >= 360) {
+            // Giant brush: even concentric apron ring within FAST_MAX_S (<= 360 px per stamp, no protruding ears)
+            const baseAng = Math.random() * TAU;
+            if (localMaxLv < SNOW_LEVEL.LIGHT) {
+              const frostCount = 6;
+              const frostUnitS = Math.min(260, Math.max(120, p.size * 0.44));
+              const frostRingR = p.size * 0.33;
+              for (let k = 0; k < frostCount; k++) {
+                const ka = baseAng + (k * TAU) / frostCount + (Math.random() - 0.5) * 0.10;
+                mk({
+                  t: STAIN.DROPLETS,
+                  x: x + Math.cos(ka) * frostRingR,
+                  y: y + Math.sin(ka) * frostRingR,
+                  s: frostUnitS * (0.94 + Math.random() * 0.10),
+                  r: Math.random() * TAU,
+                  a: clamp(p.alpha * 0.62, 0.22, 0.78),
+                  lv: SNOW_LEVEL.LIGHT
+                });
+              }
+            }
+            const skirtCount = 5;
+            const skirtUnitS = Math.min(280, Math.max(130, p.size * 0.48));
+            const skirtRingR = p.size * 0.18;
+            for (let k = 0; k < skirtCount; k++) {
+              const ka = baseAng + 0.35 + (k * TAU) / skirtCount + (Math.random() - 0.5) * 0.10;
+              mk({
+                t: STAIN.SPLAT,
+                x: x + Math.cos(ka) * skirtRingR,
+                y: y + Math.sin(ka) * skirtRingR,
+                s: skirtUnitS * (0.94 + Math.random() * 0.10),
+                r: Math.random() * TAU,
+                a: clamp(p.alpha * 0.84, 0.35, 0.92),
+                lv: SNOW_LEVEL.MEDIUM
+              });
+            }
+          } else {
+            const jitter = p.size * 0.035;
+            const frostMul = snowLv >= SNOW_LEVEL.DRIFT_DEEP ? 1.32 : 1.22;
+            const apronMul = snowLv >= SNOW_LEVEL.DRIFT_DEEP ? 1.14 : 1.08;
+            if (localMaxLv < SNOW_LEVEL.LIGHT) {
               mk({
                 t: STAIN.DROPLETS,
-                x: x + Math.cos(ka) * kr,
-                y: y + Math.sin(ka) * kr,
-                s: frostUnitS * (0.9 + Math.random() * 0.2),
-                r: ka + Math.PI * 0.5 + (Math.random() - 0.5) * 0.5,
-                a: clamp(p.alpha * 0.76, 0.25, 0.9),
+                x: x + (Math.random() - 0.5) * jitter,
+                y: y + (Math.random() - 0.5) * jitter,
+                s: Math.min(350, p.size * frostMul * (0.97 + Math.random() * 0.06)),
+                r: Math.random() * TAU,
+                a: clamp(p.alpha * 0.62, 0.22, 0.78),
                 lv: SNOW_LEVEL.LIGHT
               });
             }
-          }
-          const skirtCount = p.size >= 260 ? 4 : 3;
-          const skirtUnitS = Math.min(200, Math.max(72, p.size * 0.64));
-          const skirtRingR = p.size * 0.24;
-          for (let k = 0; k < skirtCount; k++) {
-            const ka = baseAng + 0.52 + (k * TAU) / skirtCount + (Math.random() - 0.5) * 0.3;
-            const kr = skirtRingR * (0.85 + Math.random() * 0.26);
             mk({
               t: STAIN.SPLAT,
-              x: x + Math.cos(ka) * kr,
-              y: y + Math.sin(ka) * kr,
-              s: skirtUnitS * (0.9 + Math.random() * 0.18),
+              x: x + (Math.random() - 0.5) * jitter,
+              y: y + (Math.random() - 0.5) * jitter,
+              s: Math.min(345, p.size * apronMul * (0.98 + Math.random() * 0.04)),
               r: Math.random() * TAU,
-              a: clamp(p.alpha * 0.9, 0.35, 0.96),
+              a: clamp(p.alpha * 0.84, 0.35, 0.92),
               lv: SNOW_LEVEL.MEDIUM
             });
-          }
-          // For tall multi-foot drifts (lv >= 5, i.e. 3..5 ft), add a stepped mid-terrace shelf so the bank slopes naturally
-          if (snowLv >= 5) {
-            const midLv = Math.max(SNOW_LEVEL.DRIFT, snowLv - 2);
-            const midUnitS = Math.min(220, Math.max(76, p.size * 0.70));
-            const midRingR = p.size * 0.14;
-            for (let k = 0; k < 3; k++) {
-              const ka = baseAng + 1.05 + (k * TAU) / 3 + (Math.random() - 0.5) * 0.25;
-              mk({
-                t: STAIN.SPLAT,
-                x: x + Math.cos(ka) * midRingR,
-                y: y + Math.sin(ka) * midRingR,
-                s: midUnitS * (0.92 + Math.random() * 0.14),
-                r: Math.random() * TAU,
-                a: clamp(p.alpha * 0.92, 0.4, 0.98),
-                lv: midLv
-              });
-            }
           }
         }
       }
     }
 
         if (snowLv === SNOW_LEVEL.LIGHT) {
-          // Level I (Dusting): airy lacy frost veil (`STAIN.DROPLETS`) without opaque flat discs
-          const unitS = Math.min(p.size, 165);
+          // Level I (Dusting): airy lacy frost veil (`STAIN.DROPLETS`), capped at <= 220 px per stamp for fast spatial index
+          const unitS = Math.min(p.size, 185);
           const areaRatio = Math.max(1, (p.size * p.size) / (unitS * unitS));
           const clusterCount = p.size > unitS * 1.15
-            ? Math.min(12, Math.max(3, Math.ceil(areaRatio * 1.45)))
+            ? Math.min(8, Math.max(3, Math.ceil(areaRatio * 1.30)))
             : 1;
           const maxOff = Math.max(0, (p.size - unitS * 0.68) * 0.5);
           const rot0 = Math.random() * TAU;
           const extraWisps = clusterCount === 1
-            ? Math.min(2, Math.floor(p.density * 0.5))
-            : (p.density >= 4 ? 1 : 0);
+            ? (p.density >= 3 ? 1 : 0)
+            : 0;
           for (let cIdx = 0; cIdx < clusterCount; cIdx++) {
             let cx = x;
             let cy = y;
@@ -1068,7 +1111,7 @@ export class BloodBrush {
               t: STAIN.DROPLETS,
               x: cx + (Math.random() - 0.5) * unitS * 0.12,
               y: cy + (Math.random() - 0.5) * unitS * 0.12,
-              s: unitS * (0.9 + Math.random() * 0.22),
+              s: unitS * (0.9 + Math.random() * 0.20),
               r: dir != null ? dir + (Math.random() - 0.5) * 0.7 : Math.random() * TAU,
               a: clamp(p.alpha * (0.84 + Math.random() * 0.14), 0.22, 0.96),
               lv: SNOW_LEVEL.LIGHT
@@ -1090,74 +1133,58 @@ export class BloodBrush {
             }
           }
         } else {
-          // Levels II..V (Snow Cover and 3D Drifts): wide streamlined domes (`unitS` up to 320px; the world-space
-          // `snowWorldPattern` keeps crystalline grain 1:1 at any scale without blur!) merge their solid white cores
-          // (`0.73 * R`) into a cohesive sheet or massive barchan without a "cauliflower" look.
-          const unitS = snowLv === SNOW_LEVEL.MEDIUM
-            ? Math.min(p.size, 225)
-            : Math.min(p.size, 320);
+          // Levels II..VII (Snow Cover and 3D Drifts): unified smooth domes (up to 320 px; single dome for common sizes <= 320)
+          // keep silhouette grain crisp via world-space albedo and merge seamlessly without knobby clusters.
+          const unitS = Math.min(p.size, 320);
           const areaRatio = Math.max(1, (p.size * p.size) / (unitS * unitS));
-          const clusterCount = p.size > unitS * 1.12
-            ? Math.min(10, Math.max(3, Math.ceil(areaRatio * 1.75)))
+          const clusterCount = p.size > unitS * 1.15
+            ? Math.min(8, Math.max(3, Math.ceil(areaRatio * 1.50)))
             : 1;
           const maxOff = Math.max(0, (p.size - unitS * 0.78) * 0.5);
           const rot0 = Math.random() * TAU;
-          const shouldersPerDome = clusterCount === 1
-            ? (p.density >= 4 ? 1 : 0)
-            : 0;
           for (let cIdx = 0; cIdx < clusterCount; cIdx++) {
             let cx = x;
             let cy = y;
-            let rNorm = 0;
-            let ang = rot0;
             if (cIdx > 0) {
-              rNorm = Math.sqrt((cIdx + 0.24) / clusterCount);
-              ang = rot0 + cIdx * 2.399963229728653 + (Math.random() - 0.5) * 0.24;
+              const rNorm = Math.sqrt((cIdx + 0.24) / clusterCount);
+              const ang = rot0 + cIdx * 2.399963229728653 + (Math.random() - 0.5) * 0.24;
               const rr = maxOff * rNorm * (0.9 + Math.random() * 0.16);
               cx = x + Math.cos(ang) * rr;
               cy = y + Math.sin(ang) * rr;
             }
             mk({
               t: STAIN.SPLAT,
-              x: cx + (Math.random() - 0.5) * unitS * 0.06,
-              y: cy + (Math.random() - 0.5) * unitS * 0.06,
-              s: unitS * (0.94 + Math.random() * 0.12),
+              x: cx + (Math.random() - 0.5) * unitS * 0.05,
+              y: cy + (Math.random() - 0.5) * unitS * 0.05,
+              s: unitS * (0.95 + Math.random() * 0.10),
               r: dir != null ? dir + (Math.random() - 0.5) * 0.55 : Math.random() * TAU,
               lv: snowLv
             });
-            for (let i = 0; i < shouldersPerDome; i++) {
-              const a = rNorm > 0.68
-                ? ang + Math.PI + (Math.random() - 0.5) * 1.6
-                : (dir != null
-                  ? dir + (i % 2 === 0 ? 0 : Math.PI) + (Math.random() - 0.5) * 0.8
-                  : Math.random() * TAU);
-              const r = unitS * (0.12 + Math.random() * 0.10);
-              mk({
-                t: STAIN.SPLAT,
-                x: cx + Math.cos(a) * r,
-                y: cy + Math.sin(a) * r,
-                s: unitS * (0.80 + Math.random() * 0.14),
-                r: a + (Math.random() - 0.5) * 0.45,
-                lv: snowLv
-              });
-            }
           }
         }
       if (snowLv > SNOW_LEVEL.LIGHT) {
         const promotedSet = (this._stroke.snowPromotedIds ??= new Set());
         const removedMap = (this._stroke.removedMap ??= new Map());
         const rPromote = (snowLv >= SNOW_LEVEL.DRIFT && p.snowSkirt)
-          ? Math.max(grid * 0.30, p.size * 0.32)
+          ? Math.max(grid * 0.28, p.size * 0.30)
           : Math.max(grid * 0.38, p.size * 0.42);
         const rPromote2 = rPromote * rPromote;
-        const existingSnow = store.queryCircle(x, y, rPromote).filter(st => {
-          if (promotedSet.has(st.i)) return false;
-          if (st.m !== 2 || (st.t !== STAIN.SPLAT && st.t !== STAIN.DROPLETS) || st.c === SNOW_SHADOW_COLOR) return false;
-          if (!stainMatchesLevel(st, activeLvl) || !elevationMatches(st.e, surf.e)) return false;
+        const rPromoteL1 = (snowLv >= SNOW_LEVEL.DRIFT && p.snowSkirt)
+          ? Math.max(grid * 0.20, p.size * 0.22)
+          : rPromote;
+        const rPromoteL1_2 = rPromoteL1 * rPromoteL1;
+        const existingSnow = [];
+        for (let i = 0; i < brushNear.length; i++) {
+          const st = brushNear[i];
+          if (promotedSet.has(st.i)) continue;
+          if (st.m !== 2 || (st.t !== STAIN.SPLAT && st.t !== STAIN.DROPLETS) || st.c === SNOW_SHADOW_COLOR) continue;
+          if (!stainMatchesLevel(st, activeLvl) || !elevationMatches(st.e, surf.e)) continue;
           const ddx = st.x - x, ddy = st.y - y;
-          if (ddx * ddx + ddy * ddy > rPromote2) return false;
-          return (st.lv ?? 1) < snowLv;
-        });
+          const d2 = ddx * ddx + ddy * ddy;
+          const lim2 = st.t === STAIN.DROPLETS ? rPromoteL1_2 : rPromote2;
+          if (d2 > lim2) continue;
+          if ((st.lv ?? 1) < snowLv) existingSnow.push(st);
+        }
         if (existingSnow.length) {
           const pendingReplace = (this._stroke.pendingReplaceMap ??= new Map());
           const pendingRemove = (this._stroke.pendingRemoveSet ??= new Set());
@@ -1169,11 +1196,16 @@ export class BloodBrush {
             pendingRemove.add(st.i);
             rKill.push(st.i);
             const { d: _d, f: _f, g: _g, i: _oldId, ...rest } = st;
-            const nextSt = store.createStain({ ...rest, t: STAIN.SPLAT, lv: snowLv });
+            const promotedS = st.t === STAIN.DROPLETS ? Math.min(st.s, p.size * 0.96) : st.s;
+            const nextSt = store.createStain({ ...rest, s: promotedS, t: STAIN.SPLAT, lv: snowLv });
             promotedSet.add(nextSt.i);
             this._stroke.defs.push(nextSt);
           }
-          if (typeof store.applyBatch === 'function') {
+          if (this._stroke._batching) {
+            const bRem = (this._stroke._batchRemove ??= new Set());
+            const bRep = this._stroke._batchReplace;
+            for (const id of rKill) { bRem.add(id); bRep?.delete(id); }
+          } else if (typeof store.applyBatch === 'function') {
             store.applyBatch({ remove: rKill }, { broadcast: false, persist: false });
           } else {
             store.remove(rKill, { broadcast: false, persist: false });
@@ -1433,26 +1465,89 @@ export class BloodBrush {
       freshIds.push(st.i);
     }
 
+    // Wash persisted blood coat (and soles) off tokens under the eraser ring unless
+    // erasing a non-blood substance only (e.g. Snow-only eraser mode)
+    if (!filterMat || targetMat === 0) {
+      this._eraseTokensAt(x, y, r, r2, { useElev3D, elevation3D, elevTol, gridPx });
+    }
+
     if (!freshIds.length) return;
     renderer.removeStains(freshIds, { trackReplace: false }); // visually immediate (only newly erased IDs)
     if (is3DCanvasActive()) syncBlood3DFromStore({ kind: 'remove', ids: freshIds });
     this._syncCount();
   }
 
+  /** Wash blood coat and soles off tokens intersecting the eraser circle `(x, y, r)`. */
+  _eraseTokensAt(x, y, r, r2, { useElev3D = false, elevation3D = null, elevTol = 0, gridPx = 100 } = {}) {
+    const tokens = canvas?.tokens?.placeables;
+    if (!tokens?.length) return;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!token || token.destroyed) continue;
+      const doc = token.document ?? token;
+      if (doc?.level && !isLevelVisible(doc.level)) continue;
+      if (useElev3D && Math.abs(elevOf(doc) - Number(elevation3D)) > elevTol) continue;
+
+      const tx = Number(token.x ?? doc?.x);
+      const ty = Number(token.y ?? doc?.y);
+      let hit = false;
+      if (Number.isFinite(tx) && Number.isFinite(ty)) {
+        const tw = Math.max(1, Number(token.w) || (Number(doc?.width) || 1) * gridPx);
+        const th = Math.max(1, Number(token.h) || (Number(doc?.height) || 1) * gridPx);
+        const cx = clamp(x, tx, tx + tw);
+        const cy = clamp(y, ty, ty + th);
+        const dx = x - cx, dy = y - cy;
+        hit = (dx * dx + dy * dy) <= r2;
+      } else if (token.center && Number.isFinite(token.center.x) && Number.isFinite(token.center.y)) {
+        const half = Math.max(1, (Number(doc?.width) || 1) * gridPx * 0.5);
+        const dx = x - token.center.x, dy = y - token.center.y;
+        hit = Math.hypot(dx, dy) <= r + half;
+      }
+      if (!hit) continue;
+
+      const tokId = doc?.id ?? token.id;
+      if (tokId) this.onTokenWashed?.(tokId);
+
+      const actor = token.actor ?? doc?.actor;
+      const carrierKey = (doc?.actorLink && actor?.id)
+        ? `actor:${actor.id}`
+        : `token:${tokId ?? i}`;
+      if (this._eraseTokens.has(carrierKey)) continue;
+
+      const level = getTokenBlood(token);
+      if (!(level > 0)) continue;
+      const color = getTokenBloodColor(token);
+      this._eraseTokens.set(carrierKey, { target: doc ?? token, level, color });
+      clearTokenBlood(token);
+    }
+  }
+
   _flushEraseRemovals() {
-    if (!this._eraseIds.size) return;
-    const ids = [...this._eraseIds];
-    // Push erased records onto the undo stack BEFORE removing from the store
-    pushBloodOp('remove', [...this._eraseRecs.values()].filter(st => this._eraseIds.has(st.i)));
+    const hasStains = this._eraseIds.size > 0;
+    const hasTokens = this._eraseTokens.size > 0;
+    if (!hasStains && !hasTokens) return;
+    const ids = hasStains ? [...this._eraseIds] : [];
+    const recs = hasStains
+      ? [...this._eraseRecs.values()].filter(st => this._eraseIds.has(st.i))
+      : [];
+    const tokenBlood = hasTokens ? [...this._eraseTokens.values()] : [];
     this._eraseIds.clear();
     this._eraseRecs.clear();
-    this.store?.remove(ids); // single socket op + single flag write
+    this._eraseTokens.clear();
+    // Push erased records (and washed tokens) onto the undo stack BEFORE removing from the store
+    if (tokenBlood.length) {
+      pushBloodOp('batch', { added: [], removed: recs, replacedPrev: [], tokenBlood });
+    } else if (recs.length) {
+      pushBloodOp('remove', recs);
+    }
+    if (ids.length) this.store?.remove(ids); // single socket op + single flag write
   }
 
   /* ------------------------------- stroke commit ------------------------------- */
 
   _commitPending() {
     this._flushEraseRemovals();
+    try { this.renderer?.flush?.(false); } catch { /* noop */ }
     try { this.renderer?.flushOverlays?.(); } catch { /* noop */ }
     const stroke = this._stroke;
     if (!stroke) return;

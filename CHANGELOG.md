@@ -1,5 +1,18 @@
 # Changelog
 
+## 14.7.0
+
+- Add global real-time Time Dilation (`showstopper.time`) with slow-motion, freeze, speed-up, live video playback sync, Sequencer lifecycle scaling, and audio warp
+- Add Close-Dodge slow-motion cinematic reactions on near-miss attacks (1-2 below AC without a shield) with optional Sequencer/JB2A VFX and Automated Animations sync
+- Add Door Peek (`door-peek`) for smooth mouse-wheel door peeking with spring physics, creak audio, and live door lighting/vision updates
+- Add persistent through-body Corpse Holes GLSL filter for `corpse` finisher aftermath
+- Add 4x4 Pyramidal Lucas-Kanade video motion-warp tracker so blood overlays follow animated video tokens
+- Add Player Requests (raised-hand queue with normal and urgent tiers) to the Player Portrait panel
+- Expand Roll Statistics (v3) with ally synergy tracking, dice karma, drama/nemesis/vendetta analytics, personal records, and hottest combat round highlights
+- Add unified PSFX audio resolution layer and align canvas animations with the Time Dilation contract
+- Remove Soft Fog and Token Status Shaders from the module
+- Refine combat animations, Automated Animations ranged sync, blood system, door lighting, immersive vision, 3D Canvas integration, and settings dialogs
+
 ## 14.6.0
 
 - Add native 3D Canvas (`levels-3d-preview`) integration: 3D camera sweeps and shakes, 3D token animations and hit-flashes, 3D projected blood decals and ballistic spray particles, 3D floating damage numbers, and `libWrapper` registration for shared hooks (`createScrollingText`, `moveMany`, `_prepareKeyboardMovementUpdates`, `cycleTokens`)

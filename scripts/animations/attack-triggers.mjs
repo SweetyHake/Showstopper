@@ -12,12 +12,14 @@
  * Automatic finisher playback when HP drops to 0 (`midi-qol.RollComplete`) is provided by
  * the `showstopper-plus` expansion module.
  */
-import { aaDefersAttackToDamage, aaSyncActive, classifyItemAttack, deferAttackForDamageRoll, flushUnclaimedAATicketsForToken, getAnimSettings, isDnd5e, isFirearmItem, resolveToken, determineMissState, midiTriggerActive, playAttackAnimation, waitForAATicket } from "./attack.mjs";
+import { aaDefersAttackToDamage, aaPlaysOnDamageMidi, aaSyncActive, classifyItemAttack, consumeDeferredDamageAttack, deferAttackForDamageRoll, flushUnclaimedAATicketsForToken, getAnimSettings, isDnd5e, isFirearmItem, resolveToken, determineMissState, midiTriggerActive, playAttackAnimation, waitForAATicket } from "./attack.mjs";
 function midiActive() {
     return game.modules.get("midi-qol")?.active ?? false;
 }
 Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
     if (!midiActive() || !isDnd5e())
+        return;
+    if (workflow?.workflowOptions?.skipShowstopperAttackAnim)
         return;
     const settings = getAnimSettings();
     if (!midiTriggerActive(settings))
@@ -50,8 +52,8 @@ Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
         if (isHit) {
             return workflow.isCritical === true ? "crit" : "hit";
         }
-        if (workflow.isFumble === true && (delivery === "mwak" || isFirearmItem(item, delivery))) {
-            return "fumble";
+        if (workflow.isFumble === true) {
+            return (delivery === "mwak" || isFirearmItem(item, delivery)) ? "fumble" : "miss";
         }
         if (AC != null) {
             return determineMissState(total, AC, tok, delivery);
@@ -63,7 +65,7 @@ Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
         .slice(1)
         .filter((tok) => Boolean(tok && tok.id !== attacker.id && tok.id !== target.id))
         .map((tok) => ({ target: tok, attackState: computeStateFor(tok) }));
-    if ((attackState === "hit" || attackState === "crit") && aaDefersAttackToDamage(workflow.activity, settings)) {
+    if ((attackState === "hit" || attackState === "crit") && aaDefersAttackToDamage(workflow.activity, settings, { midi: true, item })) {
         deferAttackForDamageRoll({
             attacker,
             target,
@@ -81,7 +83,22 @@ Hooks.on("midi-qol.AttackRollComplete", async (workflow) => {
     }
     // Deliberate await: callMidiHooks awaits handlers so midi's damage phase
     // (autoRollDamage) and subsequent hooks start AFTER the cinematic, not on top of it.
-    await playAttackAnimation({ attacker, target, extraTargets, attackState, item, delivery });
+    await playAttackAnimation({ attacker, target, extraTargets, attackState, item, delivery, activity: workflow.activity });
+});
+Hooks.on("midi-qol.DamageRollComplete", async (workflow) => {
+    if (!midiActive() || !isDnd5e())
+        return;
+    const settings = getAnimSettings();
+    if (!midiTriggerActive(settings) || !aaSyncActive(settings) || !aaPlaysOnDamageMidi())
+        return;
+    await consumeDeferredDamageAttack({
+        activity: workflow.activity ?? null,
+        item: workflow.item ?? null,
+        attackerToken: workflow.token ?? null,
+        rolls: workflow.damageRolls ?? null,
+        isCritical: workflow.isCritical === true,
+        aaWaitMs: 120
+    });
 });
 for (const hookName of ["midi-qol.preCleanup", "midi-qol.RollComplete"]) {
     Hooks.on(hookName, (workflow) => {

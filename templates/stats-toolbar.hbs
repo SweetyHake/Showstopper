@@ -100,6 +100,14 @@
 
     <div class="ss-st-actions">
       {{#if isGM}}
+        <select class="ss-st-party-select"
+                name="statsPartyFilter"
+                data-tooltip="showstopper.Stats.PartyFilter.Hint"
+                aria-label="{{localize 'showstopper.Stats.PartyFilter.Name'}}">
+          {{#each partyFilterOptions as |opt|}}
+            <option value="{{opt.value}}" {{#if opt.selected}}selected{{/if}}>{{opt.label}}</option>
+          {{/each}}
+        </select>
         <label class="ss-st-toggle" data-tooltip="showstopper.Stats.StatsEnabled.Hint">
           <input type="checkbox"
                  class="ss-st-enabled__input"
@@ -116,6 +124,13 @@
         <i class="fa-solid fa-comment-dots" aria-hidden="true"></i>
       </button>
       {{#if isGM}}
+        <button type="button"
+                class="ss-st-btn ss-st-btn--icon"
+                data-action="purgeNonParty"
+                data-tooltip="showstopper.Stats.PurgeNonParty"
+                aria-label="{{localize 'showstopper.Stats.PurgeNonParty'}}">
+          <i class="fa-solid fa-broom" aria-hidden="true"></i>
+        </button>
         <button type="button"
                 class="ss-st-btn"
                 data-action="newSession"

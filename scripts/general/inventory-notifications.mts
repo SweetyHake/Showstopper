@@ -6,6 +6,8 @@
  *  - Subtle dark icon backdrop gradient for item portraits.
  */
 
+import { registerAPI } from "../core/runtime.mjs";
+
 const MODULE_ID = "showstopper";
 const SETTING_ENABLED = "inventoryNotificationsEnabled";
 const SETTING_NS = "inventoryNotifications";
@@ -505,6 +507,15 @@ class InventoryNotificationFeed {
     el.classList.add("fade-out");
     setTimeout(() => { el.remove(); }, 300);
   }
+
+  clearAll(): void {
+    const container = document.getElementById(CONTAINER_ID);
+    if (!container) return;
+    for (const el of Array.from(container.querySelectorAll(".inventory-notification")) as any[]) {
+      if (el._ssDismissTimer) clearTimeout(el._ssDismissTimer);
+      el.remove?.();
+    }
+  }
 }
 
 const _feed = new InventoryNotificationFeed();
@@ -578,15 +589,31 @@ class TooltipRarityObserver {
   _onMutate(tipEl: any): void {
     if (!isTooltipColorizeOn()) return;
 
-    const loader = tipEl.querySelector("[data-uuid]");
+    if (!tipEl.childElementCount) {
+      this._activeUuid = null;
+      return;
+    }
+
+    const loader = tipEl.querySelector("section.loading[data-uuid], .loading[data-uuid]");
     if (loader?.dataset.uuid) {
       this._activeUuid = loader.dataset.uuid;
+      return;
     }
 
     const targets = tipEl.querySelectorAll(
       ".name-stacked .title, .effects-element .conditions-list .condition .name-stacked .title, .item-summary h4"
     );
-    if (!targets.length || !this._activeUuid) return;
+    if (!targets.length) return;
+
+    // Fallback for synchronous tooltips without a loading section: check only direct root
+    // wrapper and never match nested @Embed / @UUID links inside the item description.
+    if (!this._activeUuid) {
+      const rootWithUuid = tipEl.querySelector(":scope > [data-uuid]:not(.content-embed):not(.content-link)");
+      if (rootWithUuid?.dataset.uuid) {
+        this._activeUuid = rootWithUuid.dataset.uuid;
+      }
+    }
+    if (!this._activeUuid) return;
 
     const uuid = this._activeUuid;
     this._activeUuid = null;
@@ -739,6 +766,34 @@ function handleRenderedSheet(app: any, el: any): void {
 Hooks.once("init", () => {
   if (!isSupportedSystem()) return;
   registerInventorySettings();
+  registerAPI("inventoryNotifications", {
+    isEnabled: () => isNotificationsOn(),
+    notify(itemOrPayload: any, opts: { action?: "gained" | "lost"; quantity?: number; force?: boolean } = {}) {
+      if (!itemOrPayload) return;
+      if (!opts.force && !isNotificationsOn()) return;
+      const isDoc = typeof itemOrPayload === "object" && ("documentName" in itemOrPayload || "system" in itemOrPayload);
+      const action: "gained" | "lost" = (opts.action ?? itemOrPayload.action) === "lost" ? "lost" : "gained";
+      const name = isDoc ? readItemDisplayName(itemOrPayload) : String(itemOrPayload.name ?? "");
+      if (!name) return;
+      const img = isDoc ? readItemDisplayImg(itemOrPayload) : String(itemOrPayload.img ?? "");
+      const quantity = Math.max(1, Number(opts.quantity ?? (isDoc ? readItemQuantity(itemOrPayload) : itemOrPayload.quantity)) || 1);
+      let rarities: RarityKey[];
+      if (isDoc) {
+        rarities = readItemRarities(itemOrPayload);
+      } else {
+        const rawList = Array.isArray(itemOrPayload.rarities)
+          ? itemOrPayload.rarities
+          : (itemOrPayload.rarity ? [itemOrPayload.rarity] : []);
+        rarities = rawList.map(normalizeRarityKey).filter((k): k is RarityKey => Boolean(k));
+      }
+      _feed.init();
+      _feed.pushToast({ action, name, img, quantity, rarities });
+    },
+    clear: () => _feed.clearAll(),
+    getPalette: () => ({ ...getPalette() }),
+    getItemRarities: (item: any) => readItemRarities(item),
+    openSettings: () => new InventoryNotificationsConfig().render(true)
+  });
 });
 
 Hooks.once("ready", () => {

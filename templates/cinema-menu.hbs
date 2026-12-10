@@ -35,6 +35,63 @@
         <span>{{targetHint}}</span>
       </div>
       {{/if}}
+      {{#if hasGroups}}
+      {{#each groups}}
+      <div class="ss-effect-group" data-group="{{id}}">
+        <h3 class="ss-effect-group-header">
+          <i class="{{icon}}" aria-hidden="true"></i>
+          <span>{{label}}</span>
+        </h3>
+        {{#each cards}}
+        <article class="effect-card {{#unless isAvailable}}disabled{{/unless}}" data-effect-id="{{id}}">
+          <div class="effect-icon"><i class="{{icon}}" aria-hidden="true"></i></div>
+          <div class="effect-info">
+            <div class="ss-effect-header-row">
+              <h4 class="effect-name">{{name}}</h4>
+              {{#if damageBadge}}<span class="ss-damage-badge">{{damageBadge}}</span>{{/if}}
+            </div>
+            <p class="effect-description">{{description}}</p>
+            {{#if hint}}
+            <p class="effect-hint"><i class="fa-solid fa-lightbulb" aria-hidden="true"></i> {{hint}}</p>
+            {{/if}}
+          </div>
+          <div class="effect-actions">
+            <div class="effect-side-btns">
+              <button type="button"
+                      class="effect-preview-btn"
+                      data-action="previewEffect"
+                      data-effect-id="{{id}}"
+                      data-tooltip="{{../../../previewLabel}}"
+                      aria-label="{{../../../previewLabel}}"
+                      {{#unless isAvailable}}disabled{{/unless}}>
+                <i class="fa-solid fa-eye" aria-hidden="true"></i>
+              </button>
+              {{#if hasSettings}}
+              <button type="button"
+                      class="effect-settings-btn"
+                      data-action="openSettings"
+                      data-effect-id="{{id}}"
+                      data-tooltip="{{../../../settingsLabel}}"
+                      aria-label="{{../../../settingsLabel}}">
+                <i class="fa-solid fa-gear" aria-hidden="true"></i>
+              </button>
+              {{/if}}
+            </div>
+            <button type="button"
+                    class="effect-play-btn"
+                    data-action="playEffect"
+                    data-effect-id="{{id}}"
+                    data-tooltip="{{../../../playLabel}}"
+                    aria-label="{{../../../playLabel}}"
+                    {{#unless isAvailable}}disabled{{/unless}}>
+              <i class="fa-solid fa-play" aria-hidden="true"></i>
+            </button>
+          </div>
+        </article>
+        {{/each}}
+      </div>
+      {{/each}}
+      {{else}}
       {{#each cards}}
       <article class="effect-card {{#unless isAvailable}}disabled{{/unless}}" data-effect-id="{{id}}">
         <div class="effect-icon"><i class="{{icon}}" aria-hidden="true"></i></div>
@@ -79,6 +136,7 @@
         </div>
       </article>
       {{/each}}
+      {{/if}}
       {{#unless hasCards}}
       <div class="empty-state">
         <i class="fa-solid fa-inbox" aria-hidden="true"></i>

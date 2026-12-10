@@ -3,6 +3,7 @@ import { VoiceModeController } from './voice-mode.mjs';
 import { dragPreview } from '../general/drag-preview.mjs';
 import { StatsWidget } from './stats-widget.mjs';
 import { PortraitContextMenu } from './context-menu.mjs';
+import { PlayerRequestsController } from './requests.mjs';
 import { getHp, getHpMax, hpPaths } from '../blood/vitals.mjs';
 import { is3DCanvasActive, pan3DCameraToToken } from '../integrations/levels-3d.mjs';
 /** LiveKit connection quality -> localization keys for the portrait dot tooltip. */
@@ -33,6 +34,7 @@ export class DiscordVoicePortraits {
         this.drag = null;
         this.stats = null;
         this.menu = null;
+        this.requests = null;
         this.discordToFoundryMap = new Map();
         this.displayModeOverrides = new Map();
         this.discordUserData = new Map();
@@ -71,6 +73,9 @@ export class DiscordVoicePortraits {
         // Stats widget (ping/FPS/breaktime) + AFK/voice-state intervals.
         this.stats = new StatsWidget(this);
         this.stats.start();
+        // Player requests queue (raise hand / urgent) mounted on portraits + stats bar.
+        this.requests = new PlayerRequestsController(this);
+        this.requests.init();
         this._boundOnResize = foundry.utils.debounce(() => this.applyPortraitSize(), 200);
         window.addEventListener("resize", this._boundOnResize);
         // Hotbar width changes (pages/controls) — recompute available zone width.
@@ -333,7 +338,10 @@ export class DiscordVoicePortraits {
             this.renderPortraits();
         }
     }
-    _onUserConnected() {
+    _onUserConnected(user, connected) {
+        if (connected === false && user?.id) {
+            this.requests?.onUserDisconnected(user.id);
+        }
         this.renderPortraits();
     }
     _onCanvasReady() {
@@ -708,6 +716,7 @@ export class DiscordVoicePortraits {
         this._updateHealthBar(data.foundryUserId);
         this._updateAFKDisplay(el, data.foundryUserId);
         this._updateBreaktimeDisplay(el, data.foundryUserId);
+        this.requests?.syncPortrait(data.foundryUserId);
     }
     _removePortrait(id) {
         const ac = this._portraitAbortControllers.get(id);
@@ -999,6 +1008,7 @@ export class DiscordVoicePortraits {
         // Migrate native AV controls into the fresh host next to ping (if voice
         // mode is active and they were living in the standalone pill).
         this.voiceMode?.syncControls();
+        this.requests?.syncControls();
     }
     /** Compat helper (apps.mjs): update stats widget values. */
     _updateStatsWidget() {
@@ -1067,6 +1077,8 @@ export class DiscordVoicePortraits {
         // _releaseControls would miss the host and leave the dock without mic/camera buttons
         this.voiceMode?.destroy();
         this.voiceMode = null;
+        this.requests?.destroy();
+        this.requests = null;
         // Stats widget: intervals + DOM (hosts AV controls inside).
         this.stats?.stop();
         this.stats = null;

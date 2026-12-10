@@ -20,6 +20,7 @@
  */
 import { getSocket, registerSocketHandler } from "../core/socket-manager.mjs";
 import { registerAPI } from "../core/runtime.mjs";
+import { getPsfxAudioProfile, playLocalPsfx } from "../core/psfx-audio.mjs";
 import {
   is3DCanvasActive,
   shake3DCamera,
@@ -28,12 +29,22 @@ import {
   focus3DCameraOnTokens
 } from "../integrations/levels-3d.mjs";
 import {
+  AAMeleeSyncSession,
   AARangedSyncSession,
   clearRangedTimingCache,
   disposeAllRangedSyncSessions,
   registerRemoteCueHandlers,
   waitForExtraTargetAAImpact
 } from "./aa-ranged-sync.mjs";
+import {
+  createCloseDodgeSession,
+  playCloseDodgeGrazeVFX,
+  playCloseDodgeLandingDust,
+  playCloseDodgeReflexVFX,
+  registerCloseDodgeHandlers,
+  resetAllCloseDodgeLayers,
+  simWait
+} from "./close-dodge.mjs";
 
 /* -------------------------------------------------------------------------- */
 /* Configuration & Asset Tables                                               */
@@ -205,10 +216,15 @@ export function hasCombatPropsAdapter() {
   return Boolean(_combatPropsAdapter);
 }
 
-export function resolveAutoFinisherMode(settings: any): "off" | "prompt" | "auto" {
+export function isAutoFinisherEnabled(settings: any): boolean {
   const mode = settings?.autoFinisherMode;
-  if (mode === "off" || mode === "prompt" || mode === "auto") return mode;
-  return settings?.autoFinisher === true ? "auto" : "prompt";
+  if (mode === "off") return false;
+  if (mode === "auto" || mode === "prompt") return true;
+  return settings?.autoFinisher !== false;
+}
+
+export function resolveAutoFinisherMode(settings: any): "off" | "auto" {
+  return isAutoFinisherEnabled(settings) ? "auto" : "off";
 }
 
 export async function waitAttackQueue(tokenId: string, maxWaitMs = 1600): Promise<void> {
@@ -230,6 +246,7 @@ registerAPI("attackSdk", {
   setCombatPropsAdapter,
   getCombatPropsAdapter,
   hasCombatPropsAdapter,
+  isAutoFinisherEnabled,
   resolveAutoFinisherMode,
   waitAttackQueue
 });
@@ -283,8 +300,26 @@ export function aaPlaysOnDamageCore(): boolean {
   }
 }
 
-export function aaDefersAttackToDamage(activity: any, settings = getAnimSettings()): boolean {
-  if (!aaSyncActive(settings) || !aaPlaysOnDamageCore()) return false;
+export function aaPlaysOnDamageMidi(): boolean {
+  try {
+    return Boolean(game.settings.get("autoanimations", "playonDamage"));
+  } catch {
+    return false;
+  }
+}
+
+export function aaDefersAttackToDamage(
+  activity: any,
+  settings = getAnimSettings(),
+  { midi = false, item = null }: { midi?: boolean; item?: any } = {}
+): boolean {
+  if (!aaSyncActive(settings)) return false;
+  if (!(midi ? aaPlaysOnDamageMidi() : aaPlaysOnDamageCore())) return false;
+  const resolvedItem = item ?? activity?.item ?? activity?.parent?.parent ?? null;
+  if (midi) {
+    if (resolvedItem?.hasAreaTarget) return false;
+    if (resolvedItem?.hasDamage != null) return Boolean(resolvedItem.hasDamage);
+  }
   if (!activity || activity.type === "heal") return false;
   const areaTypes = (globalThis as any).CONFIG?.DND5E?.areaTargetTypes;
   const tplType = activity?.target?.template?.type;
@@ -332,6 +367,7 @@ interface DeferredDamageHit {
   attackState: string;
   item: any;
   delivery: string;
+  activity: any;
   activityUuid: string | null;
   itemId: string | null;
   createdAt: number;
@@ -400,10 +436,80 @@ export function deferAttackForDamageRoll({ attacker, target, extraTargets = null
     attackState,
     item: item ?? null,
     delivery,
+    activity: activity ?? null,
     activityUuid: activity?.uuid ?? null,
     itemId: item?.id ?? null,
     createdAt: performance.now()
   });
+}
+
+export async function consumeDeferredDamageAttack({
+  activity = null,
+  item = null,
+  attackerToken = null,
+  rolls = null,
+  isCritical = false,
+  aaWaitMs = 90
+}: any = {}): Promise<boolean> {
+  pruneExpiredDeferredHits();
+  if (!_deferredDamageHits.length) return false;
+
+  const resolvedItem = item ?? activity?.item ?? activity?.parent?.parent ?? null;
+  const resolvedAttacker = resolveToken(
+    attackerToken ?? activity?.token ?? resolvedItem?.parent?.getActiveTokens?.()?.[0] ?? activity?.actor?.getActiveTokens?.()?.[0]
+  );
+  const activityUuid = activity?.uuid ?? null;
+  const itemId = resolvedItem?.id ?? null;
+
+  let idx = -1;
+  if (activityUuid) {
+    idx = _deferredDamageHits.findIndex((e) => e.activityUuid && e.activityUuid === activityUuid);
+  }
+  if (idx < 0 && resolvedAttacker) {
+    if (itemId) {
+      idx = _deferredDamageHits.findIndex((e) => e.attackerId === resolvedAttacker.id && e.itemId === itemId);
+    }
+    if (idx < 0) {
+      idx = _deferredDamageHits.findIndex((e) => e.attackerId === resolvedAttacker.id);
+    }
+  }
+  if (idx < 0 && itemId) {
+    idx = _deferredDamageHits.findIndex((e) => e.itemId === itemId);
+  }
+  if (idx < 0) return false;
+
+  const [entry] = _deferredDamageHits.splice(idx, 1);
+  let attackState = entry.attackState;
+  if (isCritical || (rolls?.[0] && detectCritical(rolls[0]))) {
+    attackState = "crit";
+  }
+
+  const waitTokenId = resolvedAttacker?.id ?? entry.attackerId;
+  if (waitTokenId) await waitForAATicket(waitTokenId, aaWaitMs);
+
+  const attacker = resolvedAttacker ?? resolveToken(entry.attackerId);
+  const target = resolveToken(entry.targetId);
+  if (!attacker || !target || attacker.id === target.id) {
+    if (attacker) flushUnclaimedAATicketsForToken(attacker.id);
+    return true;
+  }
+
+  const resolvedExtras = Array.isArray(entry.extraTargets)
+    ? entry.extraTargets
+        .map((e) => ({ target: resolveToken(e.targetId), attackState: e.attackState }))
+        .filter((e) => Boolean(e.target && e.target.id !== attacker.id && e.target.id !== target.id))
+    : undefined;
+
+  await playAttackAnimation({
+    attacker,
+    target,
+    extraTargets: resolvedExtras,
+    attackState,
+    item: entry.item ?? resolvedItem,
+    delivery: entry.delivery,
+    activity: entry.activity ?? activity
+  });
+  return true;
 }
 
 export function flushUnclaimedAATicketsForToken(
@@ -448,7 +554,7 @@ function claimAATicket(attackerId: string, item: any, delivery: string): AATicke
 
 function buildRangedAAOutcome(ctx: any, token2: any, attackState: string): AATicketReleaseOutcome {
   if (attackState === "fumble") return { abort: true };
-  const isVisualHit = (st: string) => st !== "miss" && st !== "fumble";
+  const isVisualHit = (st: string) => st !== "miss" && st !== "closeDodge" && st !== "fumble";
   const hitTargets: any[] = [];
   if (token2 && isVisualHit(attackState)) hitTargets.push(token2);
   for (const extra of ctx?.extraTargets ?? []) {
@@ -520,11 +626,11 @@ function syncAAReleaseWithChoreo(
     const delayMs = Math.round(baseTotalMs - totalAALeadMs);
     ctx.aaTicketReleaseTimer = setTimeout(() => {
       ctx.aaTicketReleaseTimer = null;
-      ctx.aaTicket?.release({ isHit, target: targetToken });
+      ctx.aaTicket?.release({ isHit, target: targetToken, forceMiss: !isHit });
     }, delayMs);
     return baseWaitMs;
   }
-  ctx.aaTicket.release({ isHit, target: targetToken });
+  ctx.aaTicket.release({ isHit, target: targetToken, forceMiss: !isHit });
   return Math.round(Math.max(baseWaitMs, totalAALeadMs - choreoEventOffsetMs));
 }
 
@@ -777,11 +883,13 @@ function getCinematicEnvelopeDuration(animDuration, attackState, isFollowUp = fa
   const windupWait = isFollowUp ? 110 : (animDuration / CFG.WINDUP_DIVISOR);
   const bodyMs = attackState === "crit"
     ? 2450
-    : animDuration >= CFG.HEAVY_WEAPON_DURATION
-      ? 1850
-      : animDuration <= CFG.LIGHT_WEAPON_DURATION
-        ? 1150
-        : 1450;
+    : attackState === "closeDodge"
+      ? (isFollowUp ? 1750 : 2200)
+      : animDuration >= CFG.HEAVY_WEAPON_DURATION
+        ? 1850
+        : animDuration <= CFG.LIGHT_WEAPON_DURATION
+          ? 1150
+          : 1450;
   return Math.round((isFollowUp ? 30 : 115) + windupWait + bodyMs + 260);
 }
 
@@ -924,15 +1032,46 @@ export function isFirearmItem(item, delivery = "rwak"): boolean {
   return FIREARM_NAME_RE.test(String(item.name ?? ""));
 }
 
+const BOW_BASE_ITEMS = new Set([
+  "longbow", "shortbow", "lightcrossbow", "heavycrossbow", "handcrossbow", "bow", "crossbow"
+]);
+const BOW_NAME_RE = /\b(longbow|shortbow|crossbow|bow|ballista)\b|(?<![а-яё])(лук|арбалет|баллист)/i;
+const NON_BOW_RANGED_BASE_ITEMS = new Set(["sling", "blowgun", "dart", "net"]);
+const NON_BOW_RANGED_NAME_RE = /\b(sling|blowgun|dart|net)\b|пращ|духов\S*\s+трубк|дротик|(?<![а-яё])сет[ьи](?![а-яё])/i;
+
+function isDedicatedRangedWeaponItem(item: any): boolean {
+  const typeVal = item?.system?.type?.value;
+  if (["simpleR", "martialR", "firearm", "advancedR", "exoticR", "siege"].includes(typeVal)) return true;
+  const base = String(item?.system?.type?.baseItem ?? "").toLowerCase();
+  return NON_BOW_RANGED_BASE_ITEMS.has(base) || BOW_BASE_ITEMS.has(base);
+}
+
+function isBowOrCrossbowItem(item: any, delivery = "rwak", isFirearm = false, isThrown = false): boolean {
+  if (delivery !== "rwak" || isFirearm || isThrown || !item) return false;
+  const sys = item.system;
+  const base = String(sys?.type?.baseItem ?? "").toLowerCase();
+  const name = String(item.name ?? "");
+  const ammoType = String(sys?.ammunition?.type ?? "");
+  if (NON_BOW_RANGED_BASE_ITEMS.has(base) || NON_BOW_RANGED_NAME_RE.test(name)) return false;
+  if (ammoType === "slingBullet" || ammoType === "blowgunNeedle") return false;
+  if (ammoType === "arrow" || ammoType === "crossbowBolt") return true;
+  if (BOW_BASE_ITEMS.has(base) || BOW_NAME_RE.test(name)) return true;
+  if (item.type === "weapon" && isDedicatedRangedWeaponItem(item)) return true;
+  return false;
+}
+
 function hasSequencer() {
   return typeof Sequencer !== "undefined" && typeof Sequence !== "undefined";
 }
 
 function canPlaySequencerFile(path) {
-  if (!hasSequencer()) return false;
-  if (typeof path === "string" && path.startsWith("modules/")) return true;
+  if (!hasSequencer() || typeof path !== "string") return false;
+  const trimmed = path.trim();
+  if (!trimmed) return false;
+  // Direct file paths, globs, and URLs bypass the Sequencer DB key check (DB keys are dot-delimited without slashes)
+  if (trimmed.includes("/") || /^(https?:|data:)/i.test(trimmed)) return true;
   try {
-    return Sequencer.Database?.entryExists?.(path) ?? true;
+    return Sequencer.Database?.entryExists?.(trimmed) ?? true;
   } catch (e) {
     return true;
   }
@@ -995,8 +1134,9 @@ async function shakeLocal({ duration = 500, strength = 20 } = {}) {
 
 function shakeForEveryone(duration = 500, strength = 20, ctx: any = null) {
   if (ctx?.aaHasScreenShake) return;
-  if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
-    ctx.aaRangedSync.broadcastCueAction({ kind: "shake", duration, strength });
+  const activeSync = ctx?.aaRangedSync ?? ctx?.aaMeleeSync;
+  if (activeSync?.isRemoteCueActive?.()) {
+    activeSync.broadcastCueAction({ kind: "shake", duration, strength });
     return shakeLocal({ duration, strength });
   }
   return getSocket().executeForEveryone("attackShake", { duration, strength });
@@ -1099,6 +1239,33 @@ function hasShieldEquipped(actor) {
     );
 }
 
+function hasShieldSpellEffect(actor): boolean {
+  if (!actor) return false;
+  for (const eff of actor.effects ?? []) {
+    if (eff?.disabled) continue;
+    const originItem = eff.origin && typeof fromUuidSync === "function"
+      ? (() => { try { return fromUuidSync(eff.origin); } catch { return null; } })()
+      : null;
+    if (originItem?.system?.identifier === "shield") return true;
+    const name = String(eff?.name ?? "").trim();
+    if (/^(shield|щит)(\s*\(\+5\))?$/i.test(name)) return true;
+  }
+  return false;
+}
+
+function canPerformCloseDodge(token): boolean {
+  const actor = token?.actor;
+  if (!actor) return true;
+  if (actorHasStatus(actor, "invisible", /\binvisible\b|невидим/i)) return false;
+  if (actorHasStatus(actor, "paralyzed", /\bparalyzed\b|паралич|парализ/i)) return false;
+  if (actorHasStatus(actor, "stunned", /\bstunned\b|оглуш/i)) return false;
+  if (actorHasStatus(actor, "unconscious", /\bunconscious\b|без сознан/i)) return false;
+  if (actorHasStatus(actor, "petrified", /\bpetrified\b|окамен/i)) return false;
+  if (actorHasStatus(actor, "incapacitated", /\bincapacitated\b|недееспособ/i)) return false;
+  if (actorHasStatus(actor, "restrained", /\brestrained\b|опутан/i)) return false;
+  return true;
+}
+
 function hasMeleeWeaponEquipped(actor) {
   return (actor?.items ?? []).some((item) => {
     if (item.type !== "weapon" || item.system?.equipped !== true) return false;
@@ -1145,695 +1312,437 @@ function getTargetCombatStatus(token) {
 export function determineAttackState(total, AC, isCritical, isRanged, targetToken, isFumble = false, delivery: string | null = null) {
   const resolvedDelivery = delivery ?? (isRanged ? "rwak" : "mwak");
   if (isCritical) return "crit";
-  if (isFumble) return resolvedDelivery === "mwak" ? "fumble" : (isRanged ? "miss" : determineMissState(total, AC, targetToken, resolvedDelivery));
+  if (isFumble) return resolvedDelivery === "mwak" ? "fumble" : "miss";
   if (total >= AC) return "hit";
   return determineMissState(total, AC, targetToken, resolvedDelivery);
 }
 
 export function determineMissState(total, AC, targetToken, delivery = "mwak") {
-  if (AC - total < 5) {
-    if (hasShieldEquipped(targetToken?.actor)) return "blocked";
+  const margin = AC - total;
+  if (margin < 5) {
+    if (hasShieldEquipped(targetToken?.actor) || hasShieldSpellEffect(targetToken?.actor)) return "blocked";
+    if (margin >= 1 && margin <= 2 && getAnimSettings()?.enableCloseDodge !== false && canPerformCloseDodge(targetToken)) {
+      return "closeDodge";
+    }
     if (delivery === "mwak" && hasMeleeWeaponEquipped(targetToken?.actor)) return "parried";
-    if (AC - total <= 3 && (delivery === "mwak" || delivery === "rwak") && hasArmoredDefense(targetToken?.actor)) {
+    if (margin <= 3 && (delivery === "mwak" || delivery === "rwak") && hasArmoredDefense(targetToken?.actor)) {
       return "armorGlance";
     }
   }
   return "miss";
 }
 
-// --- Audio (optional Sequencer Database integration + built-in procedural WebAudio synth) ---
-const SOUND_PATHS = {
-  SWOOSH_LIGHT: "psfx.weapon-swooshes.light.v1",
-  SWOOSH_HEAVY: "psfx.weapon-swooshes.heavy.v1",
+// --- Audio (Sequencer Database PSFX integration; silent when PSFX is absent) ---
+type PsfxKey = string | readonly string[];
+
+const LONGBOW_BASE = "psfx.ranged-weapons.longbow.v1";
+
+export const SOUND_PATHS = {
+  SWOOSH_LIGHT: [
+    "psfx.weapon-swooshes.light.v1.group06",
+    "psfx.weapon-swooshes.light.v1"
+  ] as const,
+  SWOOSH_HEAVY: [
+    "psfx.weapon-swooshes.heavy.v1.group06",
+    "psfx.weapon-swooshes.heavy.v1"
+  ] as const,
+  SWOOSH_FIRE: "psfx.weapon-swooshes.fire.v1",
+  SWOOSH_COLD: "psfx.weapon-swooshes.cold.v1",
+  SWOOSH_LIGHTNING: "psfx.weapon-swooshes.lightning.v1",
+  SWOOSH_NECROTIC: "psfx.weapon-swooshes.necrotic.v1",
+  SWOOSH_PSYCHIC: "psfx.weapon-swooshes.psychic.v1",
   IMPACT_SLASH: "psfx.impacts.slashing.v1",
-  IMPACT_BLUDGEON: "psfx.impacts.bludgeoning.v1"
+  IMPACT_BLUDGEON: "psfx.impacts.bludgeoning.v1",
+  IMPACT_FIRE: "psfx.impacts.magicaleffects.fire",
+  IMPACT_COLD: "psfx.impacts.magicaleffects.cold",
+  IMPACT_LIGHTNING: "psfx.impacts.magicaleffects.lightning",
+  IMPACT_NECROTIC: "psfx.impacts.magicaleffects.necrotic",
+  IMPACT_PSYCHIC: "psfx.impacts.magicaleffects.psychic",
+  IMPACT_GENERIC: "psfx.impacts.magicaleffects.generic",
+  IMPACT_ACID: [
+    "psfx.cantrips.acid-splash.v1.05ft",
+    "psfx.cantrips.acid-splash.v1"
+  ] as const,
+  IMPACT_POISON: "psfx.cantrips.poison-spray.v1",
+  IMPACT_THUNDER: "psfx.cantrips.thunderclap.v1",
+  IMPACT_RADIANT: [
+    "psfx.cantrips.sacred-flame.v1.001.target",
+    "psfx.cantrips.sacred-flame.v1"
+  ] as const,
+  SPELL_LAUNCH: [
+    "psfx.ranged-magic.generic.missile.only",
+    "psfx.ranged-magic.generic.projectile.ranged",
+    "psfx.casting.generic.001"
+  ] as const,
+  LONGBOW: [
+    "psfx.ranged-weapons.longbow.v1.05ft",
+    "psfx.ranged-weapons.longbow.v1"
+  ] as const,
+  GUN_LIGHT: [
+    "psfx.ranged-weapons.guns.single-fire.revolver",
+    "psfx.ranged-weapons.guns.single-fire"
+  ] as const,
+  GUN_HEAVY: [
+    "psfx.ranged-weapons.guns.single-fire.rifle",
+    "psfx.ranged-weapons.guns.single-fire.musket",
+    "psfx.ranged-weapons.guns.single-fire.revolver",
+    "psfx.ranged-weapons.guns.single-fire"
+  ] as const,
+  GUN_SCATTER: [
+    "psfx.ranged-weapons.guns.single-fire.shotgun",
+    "psfx.ranged-weapons.guns.single-fire.revolver",
+    "psfx.ranged-weapons.guns.single-fire"
+  ] as const,
+  GUN_ENERGY_LIGHT: [
+    "psfx.ranged-weapons.guns.single-fire.energy-blaster",
+    "psfx.ranged-weapons.guns.single-fire.revolver",
+    "psfx.ranged-weapons.guns.single-fire"
+  ] as const,
+  GUN_ENERGY_HEAVY: [
+    "psfx.ranged-weapons.guns.single-fire.energy-rifle",
+    "psfx.ranged-weapons.guns.single-fire.energy-blaster",
+    "psfx.ranged-weapons.guns.single-fire.rifle",
+    "psfx.ranged-weapons.guns.single-fire.musket",
+    "psfx.ranged-weapons.guns.single-fire.revolver",
+    "psfx.ranged-weapons.guns.single-fire"
+  ] as const,
+  GUN_RELOAD: [
+    "psfx.ranged-weapons.guns.prepare.revolver",
+    "psfx.ranged-weapons.guns.prepare"
+  ] as const,
+  GUN_RELOAD_HEAVY: [
+    "psfx.ranged-weapons.guns.prepare.shotgun",
+    "psfx.ranged-weapons.guns.prepare.revolver",
+    "psfx.ranged-weapons.guns.prepare"
+  ] as const,
+  BLOCK_SHIELD: [
+    "psfx.impacts.bludgeoning.v1",
+    "psfx.impacts.slashing.v1"
+  ] as const,
+  PARRY_BLADE: [
+    "psfx.weapon-attacks.sword.v1",
+    "psfx.impacts.slashing.v1"
+  ] as const,
+  ARMOR_GLANCE: [
+    "psfx.weapon-attacks.spear.v1",
+    "psfx.impacts.slashing.v1"
+  ] as const,
+  WALL_SLAM: "psfx.impacts.bludgeoning.v1",
+  HEAL: "psfx.1st-level-spells.cure-wounds.v1.001",
+  BUFF: [
+    "psfx.1st-level-spells.bless.v1",
+    "psfx.conditions.boon.001"
+  ] as const,
+  SIPHON: "psfx.impacts.magicaleffects.necrotic",
+  CONC_BREAK: "psfx.cantrips.mind-sliver.v1"
+} as const;
+
+const ELEMENTAL_SWOOSH_PATHS: Record<string, PsfxKey> = {
+  fire: SOUND_PATHS.SWOOSH_FIRE,
+  cold: SOUND_PATHS.SWOOSH_COLD,
+  lightning: SOUND_PATHS.SWOOSH_LIGHTNING,
+  necrotic: SOUND_PATHS.SWOOSH_NECROTIC,
+  psychic: SOUND_PATHS.SWOOSH_PSYCHIC
 };
 
-const ATTACK_SFX_SOCKET_HANDLER = "attackSynthSfx";
-let _attackAudioCtx: any = null;
-let _attackNoiseBuffer: any = null;
+const DAMAGE_IMPACT_PATHS: Record<string, PsfxKey> = {
+  slashing: SOUND_PATHS.IMPACT_SLASH,
+  piercing: SOUND_PATHS.IMPACT_SLASH,
+  bludgeoning: SOUND_PATHS.IMPACT_BLUDGEON,
+  fire: SOUND_PATHS.IMPACT_FIRE,
+  cold: SOUND_PATHS.IMPACT_COLD,
+  lightning: SOUND_PATHS.IMPACT_LIGHTNING,
+  necrotic: SOUND_PATHS.IMPACT_NECROTIC,
+  psychic: SOUND_PATHS.IMPACT_PSYCHIC,
+  acid: SOUND_PATHS.IMPACT_ACID,
+  poison: SOUND_PATHS.IMPACT_POISON,
+  thunder: SOUND_PATHS.IMPACT_THUNDER,
+  radiant: SOUND_PATHS.IMPACT_RADIANT,
+  force: SOUND_PATHS.IMPACT_GENERIC
+};
 
-function getAttackAudioContext(): any {
-  if (typeof window === "undefined") return null;
-  const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
-  if (!Ctor) return null;
-  if (!_attackAudioCtx || _attackAudioCtx.state === "closed") {
-    _attackAudioCtx = new Ctor();
+function resolveAttackPsfx(dbPath: PsfxKey): string | null {
+  const candidates = Array.isArray(dbPath) ? dbPath : [dbPath];
+  for (const p of candidates) {
+    if (typeof p === "string" && p && canPlaySequencerFile(p)) return p;
   }
-  if (_attackAudioCtx.state === "suspended") {
-    _attackAudioCtx.resume().catch(() => {});
-  }
-  return _attackAudioCtx;
+  return null;
 }
 
-function getAttackNoiseBuffer(ctx: any): any {
-  if (!_attackNoiseBuffer || _attackNoiseBuffer.sampleRate !== ctx.sampleRate) {
-    const len = Math.floor(ctx.sampleRate * 0.6);
-    _attackNoiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = _attackNoiseBuffer.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-  }
-  return _attackNoiseBuffer;
+function playAttackPsfxLocal(data: any) {
+  if (!data?.file) return;
+  playLocalPsfx(data.file, data.volume ?? 0.5, {
+    startTimeMs: data.startTimeMs,
+    maxDurationMs: data.maxDurationMs,
+    gainMult: data.gainMult,
+    fadeInMs: data.fadeInMs,
+    fadeOutMs: data.fadeOutMs,
+    tag: "attack"
+  });
 }
+registerSocketHandler("attackPsfx", playAttackPsfxLocal);
 
-function playAttackSynthSfxLocal(payload: any = {}) {
-  const ctx = getAttackAudioContext();
-  if (!ctx) return;
-
-  const uiVol = Number(game.settings?.get?.("core", "globalInterfaceVolume") ?? 0.8);
-  const baseVol = Math.max(0, Math.min(1, (Number(payload.volume) || 0.45) * uiVol));
-  if (baseVol <= 0.001) return;
-
-  const now = ctx.currentTime;
-  const master = ctx.createGain();
-  master.gain.value = baseVol;
-  master.connect(ctx.destination);
-
-  const kind = payload.kind || "impact";
-
-  if (kind === "swoosh" || kind === "miss") {
-    const isHeavy = !!payload.isHeavy;
-    const dur = kind === "miss" ? 0.19 : (isHeavy ? 0.25 : 0.14);
-    const startFreq = kind === "miss" ? 2900 : (isHeavy ? 950 : 2300);
-    const endFreq = kind === "miss" ? 540 : (isHeavy ? 190 : 380);
-
-    const noise = ctx.createBufferSource();
-    noise.buffer = getAttackNoiseBuffer(ctx);
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = "bandpass";
-    filter.frequency.setValueAtTime(startFreq, now);
-    filter.frequency.exponentialRampToValueAtTime(endFreq, now + dur);
-    filter.Q.value = kind === "miss" ? 3.0 : 2.1;
-
-    const env = ctx.createGain();
-    env.gain.setValueAtTime(0.001, now);
-    env.gain.linearRampToValueAtTime(0.85, now + dur * 0.22);
-    env.gain.exponentialRampToValueAtTime(0.001, now + dur);
-
-    noise.connect(filter);
-    filter.connect(env);
-    env.connect(master);
-    noise.start(now);
-    noise.stop(now + dur + 0.02);
-
-    const airBody = ctx.createOscillator();
-    airBody.type = "sine";
-    airBody.frequency.setValueAtTime(isHeavy ? 120 : 185, now);
-    airBody.frequency.exponentialRampToValueAtTime(48, now + dur);
-    const airGain = ctx.createGain();
-    airGain.gain.setValueAtTime(0.001, now);
-    airGain.gain.linearRampToValueAtTime(isHeavy ? 0.38 : 0.2, now + 0.025);
-    airGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    airBody.connect(airGain);
-    airGain.connect(master);
-    airBody.start(now);
-    airBody.stop(now + dur + 0.02);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 400);
-    return;
-  }
-
-  if (kind === "block") {
-    // Metallic ring against shield/blade + solid haft thud
-    const partials = [790, 1315, 2040, 3180];
-    partials.forEach((hz, idx) => {
-      const osc = ctx.createOscillator();
-      osc.type = idx % 2 === 0 ? "triangle" : "sine";
-      osc.frequency.setValueAtTime(hz * 1.02, now);
-      osc.frequency.exponentialRampToValueAtTime(hz * 0.985, now + 0.26);
-
-      const g = ctx.createGain();
-      const peak = 0.34 / (idx + 1);
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(peak, now + 0.004);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + 0.24 - idx * 0.03);
-      osc.connect(g);
-      g.connect(master);
-      osc.start(now);
-      osc.stop(now + 0.27);
-    });
-
-    const clack = ctx.createBufferSource();
-    clack.buffer = getAttackNoiseBuffer(ctx);
-    const bp = ctx.createBiquadFilter();
-    bp.type = "bandpass";
-    bp.frequency.value = 2700;
-    bp.Q.value = 2.4;
-    const cg = ctx.createGain();
-    cg.gain.setValueAtTime(0.55, now);
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
-    clack.connect(bp);
-    bp.connect(cg);
-    cg.connect(master);
-    clack.start(now);
-    clack.stop(now + 0.07);
-
-    const thud = ctx.createOscillator();
-    thud.type = "sine";
-    thud.frequency.setValueAtTime(135, now);
-    thud.frequency.exponentialRampToValueAtTime(44, now + 0.13);
-    const tg = ctx.createGain();
-    tg.gain.setValueAtTime(0.5, now);
-    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-    thud.connect(tg);
-    tg.connect(master);
-    thud.start(now);
-    thud.stop(now + 0.17);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 400);
-    return;
-  }
-
-  if (kind === "gunshot") {
-    const profile: string = payload.firearmProfile || (payload.isHeavy ? "heavy" : "light");
-    const isScatter = profile === "scatter";
-    const isHeavyShot = isScatter || profile === "heavy" || !!payload.isHeavy;
-
-    // 1. Primer snap / supersonic crack
-    const crack = ctx.createOscillator();
-    crack.type = "triangle";
-    crack.frequency.setValueAtTime(isScatter ? 1550 : isHeavyShot ? 1800 : 2450, now);
-    crack.frequency.exponentialRampToValueAtTime(isScatter ? 310 : 420, now + 0.036);
-    const cg = ctx.createGain();
-    cg.gain.setValueAtTime(isScatter ? 0.72 : 0.65, now);
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
-    crack.connect(cg);
-    cg.connect(master);
-    crack.start(now);
-    crack.stop(now + 0.05);
-
-    // 2. Low-end gunpowder boom punch (deepest for scatter/heavy)
-    const boom = ctx.createOscillator();
-    boom.type = "sine";
-    boom.frequency.setValueAtTime(isScatter ? 132 : isHeavyShot ? 155 : 205, now);
-    boom.frequency.exponentialRampToValueAtTime(isScatter ? 26 : 36, now + (isScatter ? 0.21 : isHeavyShot ? 0.17 : 0.13));
-    const bg = ctx.createGain();
-    bg.gain.setValueAtTime(isScatter ? 1.0 : 0.92, now);
-    bg.gain.exponentialRampToValueAtTime(0.001, now + (isScatter ? 0.24 : isHeavyShot ? 0.19 : 0.15));
-    boom.connect(bg);
-    bg.connect(master);
-    boom.start(now);
-    boom.stop(now + 0.26);
-
-    // 3. Sharp muzzle blast + echoing gunpowder tail
-    const tailDur = isScatter ? 0.44 : isHeavyShot ? 0.36 : 0.26;
-    const blast = ctx.createBufferSource();
-    blast.buffer = getAttackNoiseBuffer(ctx);
-    const blastFlt = ctx.createBiquadFilter();
-    blastFlt.type = "lowpass";
-    blastFlt.frequency.setValueAtTime(isScatter ? 3400 : isHeavyShot ? 3900 : 5100, now);
-    blastFlt.frequency.exponentialRampToValueAtTime(isScatter ? 160 : 210, now + tailDur);
-    const blg = ctx.createGain();
-    blg.gain.setValueAtTime(0.001, now);
-    blg.gain.linearRampToValueAtTime(1.0, now + 0.003);
-    blg.gain.exponentialRampToValueAtTime(isScatter ? 0.28 : 0.18, now + 0.06);
-    blg.gain.exponentialRampToValueAtTime(0.001, now + tailDur + 0.02);
-    blast.connect(blastFlt);
-    blastFlt.connect(blg);
-    blg.connect(master);
-    blast.start(now);
-    blast.stop(now + tailDur + 0.06);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 550);
-    return;
-  }
-
-  if (kind === "gunMisfire") {
-    // Dry hammer click + tiny primer fizzle without propellant ignition
-    const click = ctx.createOscillator();
-    click.type = "triangle";
-    click.frequency.setValueAtTime(2800, now);
-    click.frequency.exponentialRampToValueAtTime(620, now + 0.015);
-    const clg = ctx.createGain();
-    clg.gain.setValueAtTime(0.68, now);
-    clg.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
-    click.connect(clg);
-    clg.connect(master);
-    click.start(now);
-    click.stop(now + 0.03);
-
-    const fizz = ctx.createBufferSource();
-    fizz.buffer = getAttackNoiseBuffer(ctx);
-    const ff = ctx.createBiquadFilter();
-    ff.type = "bandpass";
-    ff.frequency.setValueAtTime(3600, now + 0.012);
-    ff.frequency.exponentialRampToValueAtTime(1400, now + 0.11);
-    ff.Q.value = 2.6;
-    const fg = ctx.createGain();
-    fg.gain.setValueAtTime(0.001, now);
-    fg.gain.linearRampToValueAtTime(0.30, now + 0.018);
-    fg.gain.exponentialRampToValueAtTime(0.001, now + 0.115);
-    fizz.connect(ff);
-    ff.connect(fg);
-    fg.connect(master);
-    fizz.start(now + 0.01);
-    fizz.stop(now + 0.13);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 260);
-    return;
-  }
-
-  if (kind === "gunRicochet") {
-    // Sharp metallic / stone ricochet whine + chip transient
-    const ping = ctx.createOscillator();
-    ping.type = "sine";
-    ping.frequency.setValueAtTime(2200, now);
-    ping.frequency.exponentialRampToValueAtTime(3850, now + 0.024);
-    ping.frequency.exponentialRampToValueAtTime(1150, now + 0.11);
-    const pg = ctx.createGain();
-    pg.gain.setValueAtTime(0.001, now);
-    pg.gain.linearRampToValueAtTime(0.42, now + 0.006);
-    pg.gain.exponentialRampToValueAtTime(0.001, now + 0.115);
-    ping.connect(pg);
-    pg.connect(master);
-    ping.start(now);
-    ping.stop(now + 0.13);
-
-    const chip = ctx.createBufferSource();
-    chip.buffer = getAttackNoiseBuffer(ctx);
-    const cf = ctx.createBiquadFilter();
-    cf.type = "bandpass";
-    cf.frequency.value = 3200;
-    cf.Q.value = 2.8;
-    const cg = ctx.createGain();
-    cg.gain.setValueAtTime(0.45, now);
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
-    chip.connect(cf);
-    cf.connect(cg);
-    cg.connect(master);
-    chip.start(now);
-    chip.stop(now + 0.06);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 250);
-    return;
-  }
-
-  if (kind === "gunMiss") {
-    // High-velocity bullet whiz / ricochet zip past target
-    const whiz = ctx.createOscillator();
-    whiz.type = "sine";
-    whiz.frequency.setValueAtTime(3100, now);
-    whiz.frequency.exponentialRampToValueAtTime(760, now + 0.13);
-    const wg = ctx.createGain();
-    wg.gain.setValueAtTime(0.001, now);
-    wg.gain.linearRampToValueAtTime(0.32, now + 0.025);
-    wg.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    whiz.connect(wg);
-    wg.connect(master);
-    whiz.start(now);
-    whiz.stop(now + 0.16);
-
-    const air = ctx.createBufferSource();
-    air.buffer = getAttackNoiseBuffer(ctx);
-    const af = ctx.createBiquadFilter();
-    af.type = "bandpass";
-    af.frequency.setValueAtTime(3600, now);
-    af.frequency.exponentialRampToValueAtTime(950, now + 0.12);
-    af.Q.value = 3.6;
-    const ag = ctx.createGain();
-    ag.gain.setValueAtTime(0.45, now);
-    ag.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-    air.connect(af);
-    af.connect(ag);
-    ag.connect(master);
-    air.start(now);
-    air.stop(now + 0.15);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 300);
-    return;
-  }
-
-  if (kind === "parry") {
-    // Crisp high-pitched steel-on-steel ring + scrape sparks
-    const partials = [
-      { freq: 2180, dur: 0.28, amp: 0.26, type: "triangle" as const },
-      { freq: 3340, dur: 0.24, amp: 0.22, type: "sine" as const },
-      { freq: 4720, dur: 0.19, amp: 0.16, type: "sine" as const }
-    ];
-    for (const p of partials) {
-      const osc = ctx.createOscillator();
-      osc.type = p.type;
-      osc.frequency.setValueAtTime(p.freq, now);
-      osc.frequency.exponentialRampToValueAtTime(p.freq * 0.94, now + p.dur);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(p.amp, now + 0.003);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + p.dur);
-      osc.connect(g);
-      g.connect(master);
-      osc.start(now);
-      osc.stop(now + p.dur + 0.02);
-    }
-
-    const scrape = ctx.createBufferSource();
-    scrape.buffer = getAttackNoiseBuffer(ctx);
-    const hp = ctx.createBiquadFilter();
-    hp.type = "highpass";
-    hp.frequency.setValueAtTime(3200, now);
-    hp.frequency.exponentialRampToValueAtTime(1600, now + 0.12);
-    const sg = ctx.createGain();
-    sg.gain.setValueAtTime(0.52, now);
-    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-    scrape.connect(hp);
-    hp.connect(sg);
-    sg.connect(master);
-    scrape.start(now);
-    scrape.stop(now + 0.14);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 380);
-    return;
-  }
-
-  if (kind === "wallSlam" || kind === "meleeFumble") {
-    const isFumble = kind === "meleeFumble";
-    const thump = ctx.createOscillator();
-    thump.type = "sine";
-    thump.frequency.setValueAtTime(isFumble ? 155 : 120, now);
-    thump.frequency.exponentialRampToValueAtTime(isFumble ? 42 : 30, now + 0.19);
-    const tg = ctx.createGain();
-    tg.gain.setValueAtTime(isFumble ? 0.65 : 0.85, now);
-    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
-    thump.connect(tg);
-    tg.connect(master);
-    thump.start(now);
-    thump.stop(now + 0.23);
-
-    const crunch = ctx.createBufferSource();
-    crunch.buffer = getAttackNoiseBuffer(ctx);
-    const cf = ctx.createBiquadFilter();
-    cf.type = "bandpass";
-    cf.frequency.setValueAtTime(isFumble ? 920 : 620, now);
-    cf.frequency.exponentialRampToValueAtTime(170, now + 0.16);
-    cf.Q.value = 1.4;
-    const cg = ctx.createGain();
-    cg.gain.setValueAtTime(0.55, now);
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
-    crunch.connect(cf);
-    cf.connect(cg);
-    cg.connect(master);
-    crunch.start(now);
-    crunch.stop(now + 0.19);
-
-    if (isFumble) {
-      const clatter = ctx.createOscillator();
-      clatter.type = "triangle";
-      clatter.frequency.setValueAtTime(760, now + 0.04);
-      clatter.frequency.exponentialRampToValueAtTime(430, now + 0.14);
-      const clg = ctx.createGain();
-      clg.gain.setValueAtTime(0.18, now + 0.04);
-      clg.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-      clatter.connect(clg);
-      clg.connect(master);
-      clatter.start(now + 0.04);
-      clatter.stop(now + 0.17);
-    }
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 350);
-    return;
-  }
-
-  if (kind === "armorClank") {
-    // Dense breastplate metallic clang + short glancing ricochet chirp
-    for (const [freq, dur, amp] of [[410, 0.19, 0.34], [790, 0.16, 0.28], [1390, 0.13, 0.20]] as const) {
-      const osc = ctx.createOscillator();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(freq, now);
-      osc.frequency.exponentialRampToValueAtTime(freq * 0.88, now + dur);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(amp, now + 0.003);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
-      osc.connect(g);
-      g.connect(master);
-      osc.start(now);
-      osc.stop(now + dur + 0.02);
-    }
-    const zing = ctx.createOscillator();
-    zing.type = "sine";
-    zing.frequency.setValueAtTime(1950, now + 0.015);
-    zing.frequency.exponentialRampToValueAtTime(3400, now + 0.095);
-    const zg = ctx.createGain();
-    zg.gain.setValueAtTime(0.18, now + 0.015);
-    zg.gain.exponentialRampToValueAtTime(0.001, now + 0.105);
-    zing.connect(zg);
-    zg.connect(master);
-    zing.start(now + 0.015);
-    zing.stop(now + 0.12);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 300);
-    return;
-  }
-
-  if (kind === "siphon") {
-    // Pulsing arcane life-drain hum surging back
-    const osc1 = ctx.createOscillator();
-    osc1.type = "sine";
-    osc1.frequency.setValueAtTime(190, now);
-    osc1.frequency.exponentialRampToValueAtTime(420, now + 0.32);
-    const g1 = ctx.createGain();
-    g1.gain.setValueAtTime(0.001, now);
-    g1.gain.linearRampToValueAtTime(0.32, now + 0.06);
-    g1.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
-    osc1.connect(g1);
-    g1.connect(master);
-    osc1.start(now);
-    osc1.stop(now + 0.36);
-
-    const osc2 = ctx.createOscillator();
-    osc2.type = "triangle";
-    osc2.frequency.setValueAtTime(520, now);
-    osc2.frequency.exponentialRampToValueAtTime(790, now + 0.28);
-    const g2 = ctx.createGain();
-    g2.gain.setValueAtTime(0.001, now);
-    g2.gain.linearRampToValueAtTime(0.16, now + 0.05);
-    g2.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
-    osc2.connect(g2);
-    g2.connect(master);
-    osc2.start(now);
-    osc2.stop(now + 0.32);
-
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 420);
-    return;
-  }
-
-  if (kind === "concBreak") {
-    // Crystal shatter + descending arcane chime when concentration breaks/jars
-    for (const [f0, f1, d] of [[2400, 920, 0.16], [1680, 620, 0.21], [980, 310, 0.25]] as const) {
-      const osc = ctx.createOscillator();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(f0, now);
-      osc.frequency.exponentialRampToValueAtTime(f1, now + d);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(0.24, now + 0.004);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + d);
-      osc.connect(g);
-      g.connect(master);
-      osc.start(now);
-      osc.stop(now + d + 0.02);
-    }
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 350);
-    return;
-  }
-
-  if (kind === "gunReload") {
-    // Crisp twin metallic bolt/cylinder click
-    for (const [delay, f0, f1] of [[0, 2200, 740], [0.055, 2950, 960]] as const) {
-      const t0 = now + delay;
-      const osc = ctx.createOscillator();
-      osc.type = "square";
-      osc.frequency.setValueAtTime(f0, t0);
-      osc.frequency.exponentialRampToValueAtTime(f1, t0 + 0.025);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.28, t0);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.032);
-      osc.connect(g);
-      g.connect(master);
-      osc.start(t0);
-      osc.stop(t0 + 0.04);
-    }
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 220);
-    return;
-  }
-
-  if (kind === "healBuff") {
-    // Warm rising major harp-like arpeggio chime
-    const notes = payload.isHeavy ? [392, 493.88, 587.33, 783.99] : [440, 554.37, 659.25, 880];
-    notes.forEach((freq, idx) => {
-      const t0 = now + idx * 0.045;
-      const osc = ctx.createOscillator();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(freq, t0);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.001, t0);
-      g.gain.linearRampToValueAtTime(0.22, t0 + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.34);
-      osc.connect(g);
-      g.connect(master);
-      osc.start(t0);
-      osc.stop(t0 + 0.36);
-    });
-    setTimeout(() => { try { master.disconnect(); } catch {} }, 600);
-    return;
-  }
-
-  // kind === "impact"
-  const dmg = String(payload.damageType || "bludgeoning");
-  const isSharp = dmg === "slashing" || dmg === "piercing";
-
-  const punch = ctx.createOscillator();
-  punch.type = "sine";
-  punch.frequency.setValueAtTime(isSharp ? 145 : 165, now);
-  punch.frequency.exponentialRampToValueAtTime(36, now + 0.17);
-  const pg = ctx.createGain();
-  pg.gain.setValueAtTime(0.75, now);
-  pg.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
-  punch.connect(pg);
-  pg.connect(master);
-  punch.start(now);
-  punch.stop(now + 0.21);
-
-  const burst = ctx.createBufferSource();
-  burst.buffer = getAttackNoiseBuffer(ctx);
-  const flt = ctx.createBiquadFilter();
-  flt.type = isSharp ? "highpass" : "bandpass";
-  flt.frequency.setValueAtTime(isSharp ? 1800 : 780, now);
-  flt.frequency.exponentialRampToValueAtTime(isSharp ? 620 : 210, now + 0.14);
-  flt.Q.value = 1.6;
-  const bg = ctx.createGain();
-  bg.gain.setValueAtTime(0.58, now);
-  bg.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-  burst.connect(flt);
-  flt.connect(bg);
-  bg.connect(master);
-  burst.start(now);
-  burst.stop(now + 0.17);
-
-  if (isSharp) {
-    const bite = ctx.createOscillator();
-    bite.type = "sawtooth";
-    bite.frequency.setValueAtTime(1480, now);
-    bite.frequency.exponentialRampToValueAtTime(480, now + 0.085);
-    const bGain = ctx.createGain();
-    bGain.gain.setValueAtTime(0.22, now);
-    bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-    bite.connect(bGain);
-    bGain.connect(master);
-    bite.start(now);
-    bite.stop(now + 0.1);
-  }
-
-  setTimeout(() => { try { master.disconnect(); } catch {} }, 350);
-}
-
-function emitAttackSynthSfx(
-  payload: { kind: string; isHeavy?: boolean; firearmProfile?: string; damageType?: string; volume?: number },
-  ctx: any = null
-) {
-  if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
-    ctx.aaRangedSync.broadcastCueAction({ kind: "sfx", payload });
-    playAttackSynthSfxLocal(payload);
-    return;
-  }
-  const socket = getSocket();
-  if (socket) {
-    socket.executeForEveryone(ATTACK_SFX_SOCKET_HANDLER, payload);
+export function playAttackPsfx(dbPath: PsfxKey, volume = 0.5, ctx: any = null): boolean {
+  const rawVol = Number(volume);
+  const vol = Number.isFinite(rawVol) ? Math.max(0, Math.min(1, rawVol)) : 0.5;
+  if (vol <= 0.001) return false;
+  const db = resolveAttackPsfx(dbPath);
+  if (!db) return false;
+  const prof = getPsfxAudioProfile(db);
+  const payload = {
+    file: db,
+    volume: vol,
+    startTimeMs: prof.startTimeMs,
+    maxDurationMs: prof.maxDurationMs,
+    gainMult: prof.gainMult,
+    fadeInMs: prof.fadeInMs,
+    fadeOutMs: prof.fadeOutMs
+  };
+  const activeSync = ctx?.aaRangedSync ?? ctx?.aaMeleeSync;
+  if (activeSync?.isRemoteCueActive?.()) {
+    activeSync.broadcastCueAction({ kind: "seqSound", ...payload });
+    playAttackPsfxLocal(payload);
   } else {
-    playAttackSynthSfxLocal(payload);
+    getSocket().executeForEveryone("attackPsfx", payload);
   }
+  return true;
+}
+
+function hasPlayableAASound(snd: any): boolean {
+  return Boolean(snd?.enable && typeof snd?.file === "string" && snd.file.trim() && canPlaySequencerFile(snd.file));
+}
+
+function isAAMeleeSwitchRangedActive(aaData: any, delivery: string, pos: any): boolean {
+  if (aaData?.menu !== "melee") return false;
+  if (delivery !== "rwak" && delivery !== "rsak") return false;
+  const swType = aaData?.meleeSwitch?.options?.switchType;
+  if (!swType || swType === "off") return false;
+  try {
+    if (game.settings?.get?.("autoanimations", "rangeSwitch") === true) return false;
+  } catch { /* ignore */ }
+  if (pos && Number.isFinite(pos.distance) && Number.isFinite(pos.gridSize) && pos.gridSize > 0) {
+    const cells = pos.distance / pos.gridSize;
+    const detect = aaData?.meleeSwitch?.options?.detect;
+    const manualRange = Number(aaData?.meleeSwitch?.options?.range);
+    const gridDist = Number((globalThis as any).canvas?.scene?.grid?.distance) || 5;
+    const thresholdCells = detect === "manual" && Number.isFinite(manualRange) && manualRange > 0
+      ? manualRange / gridDist
+      : 5 / gridDist;
+    if (cells <= thresholdCells + 0.25) return false;
+  }
+  return true;
+}
+
+export function resolveAASoundFlags(
+  aaData: any,
+  delivery = "mwak",
+  pos: any = null
+): { aaHasPrimarySound: boolean; aaHasSecondarySound: boolean } {
+  if (!aaData) return { aaHasPrimarySound: false, aaHasSecondarySound: false };
+  if (aaData.menu === "sound") {
+    return {
+      aaHasPrimarySound: hasPlayableAASound(aaData.soundOnly?.sound),
+      aaHasSecondarySound: false
+    };
+  }
+  const hasSourceSound = Boolean(aaData.source?.enable) && hasPlayableAASound(aaData.source?.sound);
+  const useMeleeSwitch = isAAMeleeSwitchRangedActive(aaData, delivery, pos);
+  const aaHasPrimarySound = hasSourceSound
+    || hasPlayableAASound(aaData.soundOnly?.sound)
+    || hasPlayableAASound(aaData.data?.sound)
+    || hasPlayableAASound(aaData.data?.projectile?.sound)
+    || (useMeleeSwitch
+      ? hasPlayableAASound(aaData.meleeSwitch?.sound)
+      : hasPlayableAASound(aaData.primary?.sound));
+  const aaHasSecondarySound = Boolean(
+    (aaData.secondary?.enable && hasPlayableAASound(aaData.secondary?.sound))
+    || (aaData.target?.enable && hasPlayableAASound(aaData.target?.sound))
+    || hasPlayableAASound(aaData.data?.explosion?.sound)
+  );
+  return { aaHasPrimarySound, aaHasSecondarySound };
+}
+
+function itemHasPlayableAASound(item: any): boolean {
+  const aa = item?.flags?.autoanimations;
+  if (!aa?.isEnabled) return false;
+  return hasPlayableAASound(aa.primary?.sound)
+    || hasPlayableAASound(aa.soundOnly?.sound)
+    || hasPlayableAASound(aa.data?.sound)
+    || hasPlayableAASound(aa.data?.projectile?.sound)
+    || (Boolean(aa.source?.enable) && hasPlayableAASound(aa.source?.sound))
+    || (Boolean(aa.secondary?.enable) && hasPlayableAASound(aa.secondary?.sound));
+}
+
+function getPsfxDistanceBucket(pos: any): string | null {
+  if (!pos || !Number.isFinite(pos.distance) || !Number.isFinite(pos.gridSize) || pos.gridSize <= 0) {
+    return null;
+  }
+  const gridDist = Number((globalThis as any).canvas?.scene?.grid?.distance) || 5;
+  const gridUnits = String((globalThis as any).canvas?.scene?.grid?.units ?? "ft").trim().toLowerCase();
+  const distInUnits = (pos.distance / pos.gridSize) * gridDist;
+  const ft = /^(m|м|meter|метр)/.test(gridUnits) ? distInUnits * 3.28084 : distInUnits;
+  if (ft <= 10) return "05ft";
+  if (ft <= 20) return "15ft";
+  if (ft <= 45) return "30ft";
+  if (ft <= 75) return "60ft";
+  return "90ft";
+}
+
+function resolveSpellLaunchPsfxCandidates(pos: any): PsfxKey {
+  const bucket = getPsfxDistanceBucket(pos);
+  if (!bucket) return SOUND_PATHS.SPELL_LAUNCH;
+  const variants = ["001", "002", "003"].map((v) => `psfx.ranged-magic.generic.missile.only.${v}.${bucket}`);
+  const available = variants.filter((k) => canPlaySequencerFile(k));
+  const picked = available.length ? [available[Math.floor(Math.random() * available.length)]] : [];
+  return [
+    ...picked,
+    `psfx.ranged-magic.generic.projectile.ranged.001.${bucket}`,
+    ...SOUND_PATHS.SPELL_LAUNCH
+  ];
+}
+
+export function resolveImpactPsfxKey(damageType = "bludgeoning", ctx: any = null): PsfxKey | null {
+  const isRanged = ctx?.delivery === "rwak" || ctx?.delivery === "rsak";
+  if (ctx?.aaHasSecondarySound) return null;
+  if (isRanged && ctx?.aaHasPrimarySound) return null;
+  const dmg = String(damageType || "").trim().toLowerCase();
+  if (ctx?.delivery === "rwak" && !isElementalType(dmg)) {
+    // Physical ranged projectiles (bows, crossbows, firearms, slings, blowguns, darts) and
+    // piercing thrown weapons (javelins, daggers, spears) must never play melee slash/bludgeon
+    // impacts (PSFX has no dedicated piercing impact, only melee slashing/bludgeoning).
+    if (!ctx?.isThrown || dmg === "piercing") {
+      return null;
+    }
+  }
+  if (ctx?.delivery === "rsak" && !isElementalType(dmg)) {
+    // Ranged spell attacks dealing physical damage (e.g. Ice Knife, Catapult) use magical
+    // impact SFX instead of melee weapon slash/bludgeon sounds.
+    return SOUND_PATHS.IMPACT_GENERIC;
+  }
+  return DAMAGE_IMPACT_PATHS[dmg] ?? (isRanged ? SOUND_PATHS.IMPACT_GENERIC : SOUND_PATHS.IMPACT_BLUDGEON);
 }
 
 function playSwoosh(token, isHeavy = false, ctx: any = null) {
   if (ctx?.aaHasPrimarySound) return;
-  const db = isHeavy ? SOUND_PATHS.SWOOSH_HEAVY : SOUND_PATHS.SWOOSH_LIGHT;
-  if (canPlaySequencerFile(db)) {
-    if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
-      ctx.aaRangedSync.broadcastCueAction({ kind: "seqSound", file: db, volume: 0.5 });
-      new Sequence({ softFail: true }).sound().file(db).volume(0.5).locally().play();
-    } else {
-      new Sequence({ softFail: true }).sound().file(db).volume(0.5).play();
-    }
-  } else {
-    emitAttackSynthSfx({ kind: "swoosh", isHeavy, volume: 0.35 }, ctx);
+  if (ctx?.delivery === "rwak" && !ctx?.isFirearm && !ctx?.isThrown && ctx?.isBowOrCrossbow) {
+    const bucket = getPsfxDistanceBucket(ctx?.pos);
+    const db: PsfxKey = bucket
+      ? [`${LONGBOW_BASE}.${bucket}`, ...SOUND_PATHS.LONGBOW]
+      : SOUND_PATHS.LONGBOW;
+    playAttackPsfx(db, 0.5, ctx);
+    return;
   }
+  const dmg = String(ctx?.damageType || "").trim().toLowerCase();
+  if (
+    ctx?.delivery === "rsak"
+    || (ctx?.delivery === "rwak" && !ctx?.isFirearm && !ctx?.isThrown && !ctx?.isBowOrCrossbow && isElementalType(dmg))
+  ) {
+    playAttackPsfx(resolveSpellLaunchPsfxCandidates(ctx?.pos), 0.48, ctx);
+    return;
+  }
+  const elemSwoosh = dmg ? ELEMENTAL_SWOOSH_PATHS[dmg] : null;
+  const db = elemSwoosh ?? (isHeavy ? SOUND_PATHS.SWOOSH_HEAVY : SOUND_PATHS.SWOOSH_LIGHT);
+  playAttackPsfx(db, 0.5, ctx);
 }
 
 function playImpact(token, damageType = "bludgeoning", ctx: any = null) {
-  if (ctx?.aaHasSecondarySound) return;
-  const db = damageType === "slashing" || damageType === "piercing"
-    ? SOUND_PATHS.IMPACT_SLASH
-    : SOUND_PATHS.IMPACT_BLUDGEON;
-  if (canPlaySequencerFile(db)) {
-    if (ctx?.aaRangedSync?.isRemoteCueActive?.()) {
-      ctx.aaRangedSync.broadcastCueAction({ kind: "seqSound", file: db, volume: 0.5 });
-      new Sequence({ softFail: true }).sound().file(db).volume(0.5).locally().play();
-    } else {
-      new Sequence({ softFail: true }).sound().file(db).volume(0.5).play();
-    }
-  } else {
-    emitAttackSynthSfx({ kind: "impact", damageType, volume: 0.5 }, ctx);
-  }
+  const db = resolveImpactPsfxKey(damageType, ctx);
+  if (!db) return;
+  playAttackPsfx(db, 0.5, ctx);
 }
 
 function playMissSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "miss", volume: 0.4 }, ctx);
+  if (ctx?.aaHasPrimarySound) return;
+  playAttackPsfx(SOUND_PATHS.SWOOSH_LIGHT, 0.35, ctx);
 }
 
 function playBlockSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "block", volume: 0.5 }, ctx);
+  if (ctx?.aaHasSecondarySound) return;
+  playAttackPsfx(SOUND_PATHS.BLOCK_SHIELD, 0.45, ctx);
 }
 
 function playParrySound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "parry", volume: 0.52 }, ctx);
+  if (ctx?.aaHasSecondarySound) return;
+  playAttackPsfx(SOUND_PATHS.PARRY_BLADE, 0.45, ctx);
 }
 
 function playWallSlamSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "wallSlam", volume: 0.55 }, ctx);
+  const isRanged = ctx?.delivery === "rwak" || ctx?.delivery === "rsak";
+  if (ctx?.aaHasSecondarySound || (isRanged && ctx?.aaHasPrimarySound)) return;
+  playAttackPsfx(SOUND_PATHS.WALL_SLAM, 0.5, ctx);
 }
 
-function playMeleeFumbleSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "meleeFumble", volume: 0.48 }, ctx);
+/**
+ * Sound played when a missed ranged/firearm/spell attack shatters a destructible
+ * combat prop. Unlike target impacts, AA's primary launch sound (bow twang / gunshot)
+ * does NOT supply prop-destruction audio, so we only suppress when AA has a secondary
+ * impact/explosion sound.
+ */
+export function playPropBreakSound(ctx: any = null, damageType = "bludgeoning") {
+  if (ctx?.aaHasSecondarySound) return;
+  const dmg = String(damageType || "").trim().toLowerCase();
+  if (isElementalType(dmg) && DAMAGE_IMPACT_PATHS[dmg]) {
+    playAttackPsfx(DAMAGE_IMPACT_PATHS[dmg], 0.5, ctx);
+  } else {
+    playAttackPsfx(SOUND_PATHS.WALL_SLAM, 0.5, ctx);
+  }
+}
+
+export function playMeleeFumbleSound(ctx: any = null) {
+  if (ctx?.aaHasSecondarySound) return;
+  playAttackPsfx(SOUND_PATHS.WALL_SLAM, 0.4, ctx);
 }
 
 function playArmorClankSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "armorClank", volume: 0.52 }, ctx);
+  if (ctx?.aaHasSecondarySound) return;
+  playAttackPsfx(SOUND_PATHS.ARMOR_GLANCE, 0.4, ctx);
 }
 
-function playSiphonSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "siphon", volume: 0.44 }, ctx);
+export function playSiphonSound(ctx: any = null) {
+  if (ctx?.aaHasSecondarySound) return;
+  playAttackPsfx(SOUND_PATHS.SIPHON, 0.45, ctx);
 }
 
 function playConcentrationDisruptSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "concBreak", volume: 0.48 }, ctx);
+  playAttackPsfx(SOUND_PATHS.CONC_BREAK, 0.45, ctx);
 }
 
 function playGunReloadSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "gunReload", volume: 0.42 }, ctx);
+  const heavy = ctx?.firearmProfile === "scatter" || ctx?.firearmProfile === "heavy";
+  playAttackPsfx(heavy ? SOUND_PATHS.GUN_RELOAD_HEAVY : SOUND_PATHS.GUN_RELOAD, 0.45, ctx);
 }
 
-function playHealBuffSound(isHeal: boolean) {
-  emitAttackSynthSfx({ kind: "healBuff", isHeavy: !isHeal, volume: 0.42 });
+function playHealBuffSound(isHeal: boolean, ctx: any = null) {
+  if (ctx?.aaHasPrimarySound) return;
+  playAttackPsfx(isHeal ? SOUND_PATHS.HEAL : SOUND_PATHS.BUFF, 0.45, ctx);
 }
 
 function playGunshotSound(profile: FirearmProfile = "light", isHeavy = false, ctx: any = null) {
   if (ctx?.aaHasPrimarySound) return;
-  emitAttackSynthSfx({ kind: "gunshot", isHeavy, firearmProfile: profile, volume: profile === "scatter" ? 0.68 : 0.62 }, ctx);
+  const isEnergy = isElementalType(String(ctx?.damageType || "").trim().toLowerCase());
+  const db = isEnergy
+    ? (profile === "heavy" || profile === "scatter" || isHeavy ? SOUND_PATHS.GUN_ENERGY_HEAVY : SOUND_PATHS.GUN_ENERGY_LIGHT)
+    : (profile === "scatter"
+        ? SOUND_PATHS.GUN_SCATTER
+        : (profile === "heavy" || isHeavy ? SOUND_PATHS.GUN_HEAVY : SOUND_PATHS.GUN_LIGHT));
+  const vol = profile === "scatter" ? 0.65 : (profile === "heavy" || isHeavy ? 0.6 : 0.55);
+  playAttackPsfx(db, vol, ctx);
 }
 
 function playGunMissSound(ctx: any = null) {
-  emitAttackSynthSfx({ kind: "gunMiss", volume: 0.44 }, ctx);
+  if (ctx?.aaHasPrimarySound) return;
+  playAttackPsfx(SOUND_PATHS.SWOOSH_LIGHT, 0.35, ctx);
 }
 
 function playGunMisfireSound(ctx: any = null) {
   if (ctx?.aaHasPrimarySound) return;
-  emitAttackSynthSfx({ kind: "gunMisfire", volume: 0.48 });
+  playAttackPsfx(SOUND_PATHS.GUN_RELOAD, 0.4, ctx);
 }
 
-function playGunRicochetSound() {
-  emitAttackSynthSfx({ kind: "gunRicochet", volume: 0.44 });
+export function playGunRicochetSound(ctx: any = null) {
+  const isRanged = ctx?.delivery === "rwak" || ctx?.delivery === "rsak";
+  if (ctx?.aaHasSecondarySound || (isRanged && ctx?.aaHasPrimarySound)) return;
+  playAttackPsfx(SOUND_PATHS.ARMOR_GLANCE, 0.4, ctx);
 }
 
 // --- Sequencer Visual Effects (built-in module assets, no JB2A required) ---
@@ -2061,7 +1970,7 @@ function playDualCrossSlashVFX(pos, ctx) {
 }
 
 function playConcentrationDisruptVFX(mesh, token2, pos, ctx) {
-  playConcentrationDisruptSound();
+  playConcentrationDisruptSound(ctx);
   mesh?.flash?.(token2, { color: "#cf82ff", duration: 180, intensity: 0.55 });
   if (!hasSequencer()) return;
   const sizeCells = Math.min(3.2, Math.max(1.4, pos.tgtFootprintCells * 1.55));
@@ -2468,7 +2377,7 @@ function computeWallClampedKnockback(pos, desiredDist: number) {
 }
 
 function playWallSlamImpact(mesh, token2, pos, ctx, wallPt: { x: number; y: number }, isCrit = false) {
-  playWallSlamSound();
+  playWallSlamSound(ctx);
   playGroundDustVFX(wallPt, pos, isCrit ? 1.25 : 0.95);
   mesh?.flash?.(token2, { color: "#e5d6c5", duration: 95, intensity: 0.52 });
   shakeForEveryone(isCrit ? 340 : 240, isCrit ? 32 : 22, ctx);
@@ -2730,7 +2639,7 @@ function triggerDynamicItemAttack(token1, token2, item, attackState, ctx) {
     style = "parry";
   } else if (attackState === "blocked" || attackState === "armorGlance") {
     style = defenderHasWeapon && !defenderHasShield ? "parry" : "block";
-  } else if (attackState === "miss" || attackState === "fumble") {
+  } else if (attackState === "miss" || attackState === "closeDodge" || attackState === "fumble") {
     style = "miss";
   } else if (ctx.damageType === "piercing") {
     style = "pierce";
@@ -2914,7 +2823,7 @@ async function applyMeleeKnockbackAndRecover(
     const dToken = domino.token;
     const dShift = pos.gridSize * (isCrit ? 0.28 : 0.18);
     const dTilt = (isCrit ? 9 : 6) * pos.leanSign;
-    playWallSlamSound();
+    playWallSlamSound(ctx);
     playGroundDustVFX(domino.pt, pos, isCrit ? 1.0 : 0.78);
     mesh.flash?.(dToken, { color: "#e8dfd5", duration: 75, intensity: 0.35 });
     shakeForEveryone(180, 16, ctx);
@@ -3834,7 +3743,7 @@ const HEAVY_CRUSH_HIT_VARIANTS = [
       x: pos.c2.x - pos.dX * pos.r2 * 0.45,
       y: pos.c2.y - pos.dY * pos.r2 * 0.45
     };
-    playWallSlamSound();
+    playWallSlamSound(ctx);
     playImpact(token2, ctx.damageType, ctx);
     triggerHitFlash(mesh, token2, ctx.damageType, false);
     playGroundDustVFX(slamPt, pos, 1.45);
@@ -3913,7 +3822,7 @@ const HEAVY_CRUSH_HIT_VARIANTS = [
     await mesh.animate(token1, { x: -pos.dX * w1, y: -pos.dY * w1, scaleX: 0.04, scaleY: -0.05, angle: -lean }, { duration: 110, easing: "easeOutCubic" });
     playSwoosh(token1, false, ctx);
     await mesh.animate(token1, { x: pos.dX * (w1 + r1), y: pos.dY * (w1 + r1), scaleX: 0.06, scaleY: 0.06, angle: lean * 1.5 }, { duration: 85, easing: "easeInCubic" });
-    playWallSlamSound();
+    playWallSlamSound(ctx);
     triggerHitFlash(mesh, token2, "bludgeoning", false);
     shakeForEveryone(175, 16, ctx);
 
@@ -4153,7 +4062,7 @@ const SPELL_MELEE_HIT_VARIANTS = [
     playImpact(token2, ctx.damageType, ctx);
     triggerHitFlash(mesh, token2, ctx.damageType, false);
     playHitVFX(pos, ctx, { scaleMult: 0.95 });
-    playSiphonSound();
+    playSiphonSound(ctx);
     playSiphonBeamVFX(pos.c2, pos.c1, pos, ctx);
     mesh.flash?.(token1, { color: getDamageTint(ctx.damageType), duration: 180, intensity: 0.52 });
     playMeleeBloodBurst(token2, pos, ctx, { countScale: 0.75 });
@@ -4675,7 +4584,7 @@ const MISS_VARIANTS = [
       { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 },
       { duration: 160, easing: "easeIn" }
     );
-    playMissSound();
+    playMissSound(ctx);
     await dodgeIn;
     await sleep(40 * recK);
     await Promise.all([
@@ -4709,7 +4618,7 @@ const MISS_VARIANTS = [
       { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 },
       { duration: 145, easing: "easeIn" }
     );
-    playMissSound();
+    playMissSound(ctx);
     await dodgeSide;
     await sleep(50 * recK);
     await Promise.all([
@@ -4736,7 +4645,7 @@ const MISS_VARIANTS = [
       { x: pos.dX * reach, y: pos.dY * reach, scale: 0.06, angle: lean },
       { duration: 200, easing: "easeOutCubic" }
     );
-    playMissSound();
+    playMissSound(ctx);
     await dodgeBack;
     await sleep(45 * recK);
     await Promise.all([
@@ -4763,7 +4672,7 @@ const MISS_VARIANTS = [
       { duration: 185, easing: "easeOutCubic" }
     );
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 140, easing: "easeIn" });
-    playMissSound();
+    playMissSound(ctx);
     await leap;
     await sleep(45 * recK);
     await Promise.all([
@@ -4790,7 +4699,7 @@ const MISS_VARIANTS = [
       { duration: 160, easing: "easeOutCubic" }
     );
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach) - swingHighY, scale: 0.08, angle: lean * 2 }, { duration: 135, easing: "easeIn" });
-    playMissSound();
+    playMissSound(ctx);
     await duck;
     await sleep(55 * recK);
     await Promise.all([
@@ -4816,7 +4725,7 @@ const MISS_VARIANTS = [
       { duration: 195, easing: "easeOutCubic" }
     );
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 140, easing: "easeIn" });
-    playMissSound();
+    playMissSound(ctx);
     await backflip;
     await sleep(45 * recK);
     await Promise.all([
@@ -4843,13 +4752,287 @@ const MISS_VARIANTS = [
       { duration: 165, easing: "easeOutCubic" }
     );
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 135, easing: "easeIn" });
-    playMissSound();
+    playMissSound(ctx);
     await leanBack;
     await sleep(45 * recK);
     await Promise.all([
       mesh.animate(token1, { x: -pos.dX * reach, y: -pos.dY * reach, scale: -0.04, angle: -lean }, { duration: Math.round(500 * recK), easing: "easeOutCubic" }),
       mesh.animate(token2, { x: -pos.dX * nudge, y: -pos.dY * nudge - swayY, scaleX: 0.06, scaleY: 0.08, angle: -16 * pos.leanSign }, { duration: Math.round(430 * recK), easing: "easeOutCubic" })
     ]);
+  })
+];
+
+// --- 3 Slow-Motion Close-Dodge Choreographies ("on the razor's edge", missed by 1–2 without shield) ---
+const CLOSE_DODGE_VARIANTS = [
+  // Variant 1: "Matrix Lean-Slip" — holds ground and arches away in bullet-time as the blade slices air
+  withImpactMs(315, async (mesh, token1, token2, pos, ctx) => {
+    const w = ANIM_DIST.WINDUP * 0.9 * pos.atkUnit;
+    const reach = pos.missReachPx * 1.12;
+    const side = ctx.closeDodgePropPlan?.dodgeSide ?? (Math.random() < 0.5 ? 1 : -1);
+    const back = pos.gridSize * 0.14;
+    const lat = pos.gridSize * 0.24 * side;
+    const lean = 8 * pos.leanSign;
+    const recK = ctx.fastRecovery ? 0.62 : 1.0;
+    const slowScale = ctx.fastRecovery ? 0.26 : 0.20;
+    const slowMo = createCloseDodgeSession();
+
+    try {
+      await mesh.animate(
+        token1,
+        { x: -pos.dX * w, y: -pos.dY * w, scale: -0.05, angle: -lean },
+        { duration: 170, easing: "easeOutCubic" }
+      );
+      playSwoosh(token1, ctx.isHeavy, ctx);
+
+      // Brief real-speed surge before time fractures at the razor edge
+      const preLunge = (w + reach) * 0.36;
+      await mesh.animate(
+        token1,
+        { x: pos.dX * preLunge, y: pos.dY * preLunge, scale: 0.03, angle: lean * 0.8 },
+        { duration: 48, easing: "easeInQuad" }
+      );
+      if (ctx.aaMeleeSync) {
+        await ctx.aaMeleeSync.waitForCloseDodgeWindow(280);
+      }
+
+      slowMo.enter({ scale: slowScale, duration: 85, tint: 0x3a7bd5, tintAlpha: 0.34, ttl: 2600, sfx: true });
+      mesh?.flash?.(token2, { color: "#b8ecff", duration: 95, intensity: 0.52 });
+      playCloseDodgeReflexVFX(token2, pos, side);
+
+      const remLunge = (w + reach) - preLunge;
+      const strikeFollow = mesh.animate(
+        token1,
+        { x: pos.dX * remLunge, y: pos.dY * remLunge, scale: 0.07, angle: lean * 1.4 },
+        { duration: 105, easing: "easeOutCubic" }
+      );
+      const dodgeSlip = mesh.animate(
+        token2,
+        {
+          x: pos.dX * back + pos.perpX * lat,
+          y: pos.dY * back + pos.perpY * lat,
+          scaleX: -0.09,
+          scaleY: -0.13,
+          angle: 26 * side
+        },
+        { duration: 115, easing: "easeOutQuart", arcY: pos.gridSize * 0.06 }
+      );
+
+      await (ctx.aaMeleeSync ? Promise.race([ctx.aaMeleeSync.waitForImpact(340), simWait(48)]) : simWait(42));
+      playCloseDodgeGrazeVFX(token2, pos, side, { mode: "melee" });
+      playMissSound(ctx);
+      if (ctx.closeDodgePropPlan) {
+        ctx.closeDodgePropPlan.execute();
+        playPropBreakSound(ctx, ctx.damageType);
+        shakeForEveryone(195, 16, ctx);
+      }
+      await Promise.all([strikeFollow, dodgeSlip]);
+      await simWait(28);
+
+      slowMo.snap({ peakScale: 1.78, duration: 230, sfx: true });
+      await Promise.all([
+        mesh.animate(
+          token1,
+          { x: -pos.dX * reach, y: -pos.dY * reach, scale: -0.05, angle: -lean * 1.2 },
+          { duration: Math.round(480 * recK), easing: "easeOutQuart" }
+        ),
+        mesh.animate(
+          token2,
+          {
+            x: -(pos.dX * back + pos.perpX * lat),
+            y: -(pos.dY * back + pos.perpY * lat),
+            scaleX: 0.09,
+            scaleY: 0.13,
+            angle: -26 * side
+          },
+          { duration: Math.round(430 * recK), easing: "easeOutQuart" }
+        )
+      ]);
+      playCloseDodgeLandingDust(pos, 0.7);
+    } finally {
+      slowMo.cleanup();
+    }
+  }),
+
+  // Variant 2: "Phantom Sidestep" — slides cleanly off the line in slow-mo as the strike cuts past
+  withImpactMs(310, async (mesh, token1, token2, pos, ctx) => {
+    const w = ANIM_DIST.WINDUP * 0.9 * pos.atkUnit;
+    const reach = pos.missReachPx * 1.15;
+    const side = ctx.closeDodgePropPlan?.dodgeSide ?? (Math.random() < 0.5 ? 1 : -1);
+    const lat = pos.gridSize * 0.54 * side;
+    const fwd = -pos.gridSize * 0.08;
+    const lean = 8 * pos.leanSign;
+    const recK = ctx.fastRecovery ? 0.62 : 1.0;
+    const slowScale = ctx.fastRecovery ? 0.26 : 0.20;
+    const slowMo = createCloseDodgeSession();
+
+    try {
+      await mesh.animate(
+        token1,
+        { x: -pos.dX * w, y: -pos.dY * w, scale: -0.05, angle: -lean },
+        { duration: 165, easing: "easeOutCubic" }
+      );
+      playSwoosh(token1, ctx.isHeavy, ctx);
+
+      const preLunge = (w + reach) * 0.35;
+      await mesh.animate(
+        token1,
+        { x: pos.dX * preLunge, y: pos.dY * preLunge, scale: 0.03, angle: lean * 0.8 },
+        { duration: 46, easing: "easeInQuad" }
+      );
+      if (ctx.aaMeleeSync) {
+        await ctx.aaMeleeSync.waitForCloseDodgeWindow(280);
+      }
+
+      slowMo.enter({ scale: slowScale, duration: 85, tint: 0x3686d8, tintAlpha: 0.34, ttl: 2600, sfx: true });
+      mesh?.flash?.(token2, { color: "#b8ecff", duration: 95, intensity: 0.54 });
+      playCloseDodgeReflexVFX(token2, pos, side);
+
+      const remLunge = (w + reach) - preLunge;
+      const strikeFollow = mesh.animate(
+        token1,
+        { x: pos.dX * remLunge, y: pos.dY * remLunge, scale: 0.07, angle: lean * 1.4 },
+        { duration: 105, easing: "easeOutCubic" }
+      );
+      const phantomSlip = mesh.animate(
+        token2,
+        {
+          x: pos.perpX * lat + pos.dX * fwd,
+          y: pos.perpY * lat + pos.dY * fwd,
+          scaleX: 0.08,
+          scaleY: -0.06,
+          angle: 15 * side
+        },
+        {
+          duration: 118,
+          easing: "easeOutExpo",
+          arcX: pos.dX * pos.gridSize * 0.14,
+          arcY: pos.dY * pos.gridSize * 0.14
+        }
+      );
+
+      await (ctx.aaMeleeSync ? Promise.race([ctx.aaMeleeSync.waitForImpact(340), simWait(46)]) : simWait(40));
+      playCloseDodgeGrazeVFX(token2, pos, side, { mode: "melee" });
+      playMissSound(ctx);
+      if (ctx.closeDodgePropPlan) {
+        ctx.closeDodgePropPlan.execute();
+        playPropBreakSound(ctx, ctx.damageType);
+        shakeForEveryone(195, 16, ctx);
+      }
+      await Promise.all([strikeFollow, phantomSlip]);
+      await simWait(26);
+
+      slowMo.snap({ peakScale: 1.80, duration: 230, sfx: true });
+      await Promise.all([
+        mesh.animate(
+          token1,
+          { x: -pos.dX * reach, y: -pos.dY * reach, scale: -0.05, angle: -lean * 1.2 },
+          { duration: Math.round(490 * recK), easing: "easeOutQuart" }
+        ),
+        mesh.animate(
+          token2,
+          {
+            x: -(pos.perpX * lat + pos.dX * fwd),
+            y: -(pos.perpY * lat + pos.dY * fwd),
+            scaleX: -0.08,
+            scaleY: 0.06,
+            angle: -15 * side
+          },
+          { duration: Math.round(440 * recK), easing: "easeOutQuart" }
+        )
+      ]);
+      playCloseDodgeLandingDust(pos, 0.75);
+    } finally {
+      slowMo.cleanup();
+    }
+  }),
+
+  // Variant 3: "Bullet-Time Spin Vault" — low acrobatic pirouette clearing the strike by a hair
+  withImpactMs(315, async (mesh, token1, token2, pos, ctx) => {
+    const w = ANIM_DIST.WINDUP * 0.88 * pos.atkUnit;
+    const reach = pos.missReachPx * 1.12;
+    const side = ctx.closeDodgePropPlan?.dodgeSide ?? (Math.random() < 0.5 ? 1 : -1);
+    const back = pos.gridSize * 0.24;
+    const lat = pos.gridSize * 0.36 * side;
+    const lean = 8 * pos.leanSign;
+    const recK = ctx.fastRecovery ? 0.62 : 1.0;
+    const slowScale = ctx.fastRecovery ? 0.26 : 0.20;
+    const slowMo = createCloseDodgeSession();
+
+    try {
+      await mesh.animate(
+        token1,
+        { x: -pos.dX * w, y: -pos.dY * w, scale: -0.05, angle: -lean },
+        { duration: 165, easing: "easeOutCubic" }
+      );
+      playSwoosh(token1, ctx.isHeavy, ctx);
+
+      const preLunge = (w + reach) * 0.35;
+      await mesh.animate(
+        token1,
+        { x: pos.dX * preLunge, y: pos.dY * preLunge, scale: 0.03, angle: lean * 0.8 },
+        { duration: 48, easing: "easeInQuad" }
+      );
+      if (ctx.aaMeleeSync) {
+        await ctx.aaMeleeSync.waitForCloseDodgeWindow(280);
+      }
+
+      slowMo.enter({ scale: slowScale, duration: 85, tint: 0x3a7bd5, tintAlpha: 0.34, ttl: 2600, sfx: true });
+      mesh?.flash?.(token2, { color: "#b8ecff", duration: 95, intensity: 0.54 });
+      playCloseDodgeReflexVFX(token2, pos, side);
+
+      const remLunge = (w + reach) - preLunge;
+      const strikeFollow = mesh.animate(
+        token1,
+        { x: pos.dX * remLunge, y: pos.dY * remLunge, scale: 0.07, angle: lean * 1.4 },
+        { duration: 108, easing: "easeOutCubic" }
+      );
+      const spinVault = mesh.animate(
+        token2,
+        {
+          x: pos.dX * back + pos.perpX * lat,
+          y: pos.dY * back + pos.perpY * lat,
+          scale: 0.07
+        },
+        {
+          duration: 128,
+          easing: "easeOutCubic",
+          jumpHeight: pos.gridSize * 0.24,
+          spinDeg: 360 * side
+        }
+      );
+
+      await (ctx.aaMeleeSync ? Promise.race([ctx.aaMeleeSync.waitForImpact(340), simWait(48)]) : simWait(42));
+      playCloseDodgeGrazeVFX(token2, pos, side, { mode: "melee" });
+      playMissSound(ctx);
+      if (ctx.closeDodgePropPlan) {
+        ctx.closeDodgePropPlan.execute();
+        playPropBreakSound(ctx, ctx.damageType);
+        shakeForEveryone(195, 16, ctx);
+      }
+      await Promise.all([strikeFollow, spinVault]);
+      await simWait(24);
+
+      slowMo.snap({ peakScale: 1.78, duration: 230, sfx: true });
+      await Promise.all([
+        mesh.animate(
+          token1,
+          { x: -pos.dX * reach, y: -pos.dY * reach, scale: -0.05, angle: -lean * 1.2 },
+          { duration: Math.round(490 * recK), easing: "easeOutQuart" }
+        ),
+        mesh.animate(
+          token2,
+          {
+            x: -(pos.dX * back + pos.perpX * lat),
+            y: -(pos.dY * back + pos.perpY * lat),
+            scale: -0.07
+          },
+          { duration: Math.round(450 * recK), easing: "easeOutQuart" }
+        )
+      ]);
+      playCloseDodgeLandingDust(pos, 0.85);
+    } finally {
+      slowMo.cleanup();
+    }
   })
 ];
 
@@ -4875,7 +5058,7 @@ const BLOCK_VARIANTS = [
       { duration: 120, easing: "easeInCubic" }
     );
 
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     if (ctx.isHeavy) playGroundDustVFX(pos.c2, pos, 0.78);
     mesh.flash?.(token2, { color: "#ffe29a", duration: 85, intensity: 0.5 });
@@ -4916,7 +5099,7 @@ const BLOCK_VARIANTS = [
       { duration: 120, easing: "easeInCubic" }
     );
 
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#ffe29a", duration: 85, intensity: 0.5 });
     shakeForEveryone(200, 17, ctx);
@@ -4971,7 +5154,7 @@ const BLOCK_VARIANTS = [
       { duration: 120, easing: "easeInCubic" }
     );
 
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     playGroundDustVFX(pos.c2, pos, 0.92);
     mesh.flash?.(token2, { color: "#ffe29a", duration: 95, intensity: 0.55 });
@@ -5005,7 +5188,7 @@ const BLOCK_VARIANTS = [
     playSwoosh(token1, ctx.isHeavy, ctx);
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 120, easing: "easeInCubic" });
 
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#ffe29a", duration: 75, intensity: 0.48 });
     await Promise.all([
@@ -5014,7 +5197,7 @@ const BLOCK_VARIANTS = [
     ]);
 
     // Shield slam counter
-    playWallSlamSound();
+    playWallSlamSound(ctx);
     await Promise.all([
       mesh.animate(token2, { x: -pos.dX * bashFwd, y: -pos.dY * bashFwd, scaleX: 0.06, scaleY: 0.04 }, { duration: 100, easing: "easeInCubic" }),
       mesh.animate(token1, { x: -pos.dX * rebound2, y: -pos.dY * rebound2, scale: -0.04, angle: -lean * 1.4 }, { duration: 130, easing: "easeOutCubic" })
@@ -5047,7 +5230,7 @@ const BLOCK_VARIANTS = [
       mesh.animate(token2, { x: -pos.dX * jumpFwd, y: -pos.dY * jumpFwd - jumpY, scale: 0.08 }, { duration: 125, easing: "easeOutCubic" })
     ]);
 
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#ffe29a", duration: 85, intensity: 0.5 });
     shakeForEveryone(230, 20, ctx);
@@ -5083,7 +5266,7 @@ const BLOCK_VARIANTS = [
     playSwoosh(token1, ctx.isHeavy, ctx);
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.09, angle: lean * 2 }, { duration: 115, easing: "easeInCubic" });
 
-    playBlockSound();
+    playBlockSound(ctx);
     playBlockVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#ffe29a", duration: 85, intensity: 0.52 });
     shakeForEveryone(215, 19, ctx);
@@ -5121,7 +5304,7 @@ const PARRY_VARIANTS = [
       x: pos.c1.x + pos.dX * atkStep,
       y: pos.c1.y + pos.dY * atkStep
     };
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx, clashPt);
     mesh.flash?.(token1, { color: "#fff1c2", duration: 75, intensity: 0.42 });
     mesh.flash?.(token2, { color: "#fff1c2", duration: 75, intensity: 0.48 });
@@ -5161,7 +5344,7 @@ const PARRY_VARIANTS = [
       mesh.animate(token2, { x: pos.perpX * defLat - pos.dX * pos.gridSize * 0.08, y: pos.perpY * defLat - pos.dY * pos.gridSize * 0.08, scale: 0.05, angle: -8 * side }, { duration: 115, easing: "easeOutCubic" })
     ]);
 
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#fff1c2", duration: 75, intensity: 0.45 });
     shakeForEveryone(195, 17, ctx);
@@ -5203,7 +5386,7 @@ const PARRY_VARIANTS = [
       mesh.animate(token2, { x: -pos.dX * stepForward, y: -pos.dY * stepForward, scale: 0.05, angle: -lean * 0.8 }, { duration: 110, easing: "easeOutCubic" })
     ]);
 
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#fff1c2", duration: 75, intensity: 0.48 });
     shakeForEveryone(200, 18, ctx);
@@ -5240,7 +5423,7 @@ const PARRY_VARIANTS = [
       mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 110, easing: "easeInCubic" }),
       mesh.animate(token2, { x: -pos.dX * step, y: -pos.dY * step, scale: 0.04, angle: -lean * 0.6 }, { duration: 110, easing: "easeOutCubic" })
     ]);
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#fff1c2", duration: 75, intensity: 0.45 });
     shakeForEveryone(205, 18, ctx);
@@ -5283,7 +5466,7 @@ const PARRY_VARIANTS = [
       mesh.animate(token1, { x: pos.dX * (w + r1) + pos.perpX * lat, y: pos.dY * (w + r1) + pos.perpY * lat, scale: 0.06, angle: lean * 1.8 }, { duration: 90, easing: "easeInCubic" }),
       mesh.animate(token2, { x: pos.perpX * (defLat * 0.4), y: pos.perpY * (defLat * 0.4), scale: 0.04, angle: -lean * 0.6 }, { duration: 90, easing: "easeOutCubic" })
     ]);
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#fff1c2", duration: 65, intensity: 0.4 });
 
@@ -5293,7 +5476,7 @@ const PARRY_VARIANTS = [
       mesh.animate(token1, { x: pos.dX * (recoil + rDiff) + pos.perpX * (lat * 2), y: pos.dY * (recoil + rDiff) + pos.perpY * (lat * 2), scale: 0.07, angle: lean * 2.2 }, { duration: 90, easing: "easeInCubic" }),
       mesh.animate(token2, { x: -pos.perpX * (defLat * 0.8), y: -pos.perpY * (defLat * 0.8), scale: 0.04, angle: lean * 1.2 }, { duration: 90, easing: "easeOutCubic" })
     ]);
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx);
     mesh.flash?.(token1, { color: "#fff1c2", duration: 65, intensity: 0.4 });
     mesh.flash?.(token2, { color: "#fff1c2", duration: 75, intensity: 0.5 });
@@ -5325,7 +5508,7 @@ const PARRY_VARIANTS = [
       mesh.animate(token2, { x: pos.perpX * defLat, y: pos.perpY * defLat - jumpY, scale: 0.08, angle: 14 * side }, { duration: 135, easing: "easeOutCubic" })
     ]);
 
-    playParrySound();
+    playParrySound(ctx);
     playParryVFX(pos, ctx);
     mesh.flash?.(token2, { color: "#fff1c2", duration: 75, intensity: 0.45 });
     shakeForEveryone(185, 16, ctx);
@@ -5357,7 +5540,7 @@ const ARMOR_GLANCE_VARIANTS = [
     playSwoosh(token1, ctx.isHeavy, ctx);
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.09, angle: lean * 2 }, { duration: 110, easing: "easeInCubic" });
 
-    playArmorClankSound();
+    playArmorClankSound(ctx);
     playArmorGlanceVFX(pos, ctx, side);
     mesh.flash?.(token2, { color: "#ffd391", duration: 85, intensity: 0.48 });
     shakeForEveryone(190, 17, ctx);
@@ -5387,7 +5570,7 @@ const ARMOR_GLANCE_VARIANTS = [
     playSwoosh(token1, ctx.isHeavy, ctx);
     await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 1.8 }, { duration: 110, easing: "easeInCubic" });
 
-    playArmorClankSound();
+    playArmorClankSound(ctx);
     playArmorGlanceVFX(pos, ctx, -side);
     mesh.flash?.(token2, { color: "#ffd391", duration: 85, intensity: 0.45 });
     shakeForEveryone(175, 15, ctx);
@@ -5430,7 +5613,7 @@ const MELEE_FUMBLE_VARIANTS = [
       await mesh.animate(token1, { x: pos.dX * w + dx, y: pos.dY * w + dy, scale: 0.08, angle: lean * 2.2 }, { duration: 120, easing: "easeInCubic" });
       playParryVFX(pos, ctx, wallHit.pt);
       playGroundDustVFX(wallHit.pt, pos, 0.95);
-      playWallSlamSound();
+      playWallSlamSound(ctx);
       mesh.flash?.(token1, { color: "#ffdca8", duration: 90, intensity: 0.45 });
       shakeForEveryone(240, 22, ctx);
 
@@ -5454,7 +5637,7 @@ const MELEE_FUMBLE_VARIANTS = [
       x: pos.c1.x + pos.dX * reach + pos.perpX * slamLat,
       y: pos.c1.y + pos.dY * reach + pos.perpY * slamLat
     };
-    playMeleeFumbleSound();
+    playMeleeFumbleSound(ctx);
     playGroundDustVFX(slamPt, pos, 1.0);
     shakeForEveryone(200, 18, ctx);
     await dodgeSide;
@@ -5490,7 +5673,7 @@ const MELEE_FUMBLE_VARIANTS = [
       { x: pos.dX * (w + overshoot) + pos.perpX * slipLat, y: pos.dY * (w + overshoot) + pos.perpY * slipLat, scale: 0.08, angle: lean * 2.8 },
       { duration: 130, easing: "easeIn" }
     );
-    playMissSound();
+    playMissSound(ctx);
     playGroundDustVFX({ x: pos.c1.x + pos.dX * overshoot + pos.perpX * slipLat, y: pos.c1.y + pos.dY * overshoot + pos.perpY * slipLat }, pos, 0.75);
     await defStep;
     await sleep(60 * recK);
@@ -5626,7 +5809,7 @@ const INVISIBLE_MISS_VARIANT = withImpactMs(300, async (mesh, token1, token2, po
   await mesh.animate(token1, { x: -pos.dX * w, y: -pos.dY * w, scale: -0.04, angle: -lean }, { duration: 165, easing: "easeOutCubic" });
   playSwoosh(token1, ctx.isHeavy, ctx);
   await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 135, easing: "easeIn" });
-  playMissSound();
+  playMissSound(ctx);
   // Confused look left & right while invisible defender stays completely still
   await mesh.animate(token1, { angle: -22 }, { duration: 135, easing: "easeOutCubic" });
   await mesh.animate(token1, { angle: 26 }, { duration: 155, easing: "easeOutCubic" });
@@ -5644,7 +5827,7 @@ const FLYING_MISS_VARIANT = withImpactMs(300, async (mesh, token1, token2, pos, 
   playSwoosh(token1, ctx.isHeavy, ctx);
   const soarUp = mesh.animate(token2, { y: -soarY, scale: 0.14, angle: 8 * pos.leanSign }, { duration: 185, easing: "easeOutCubic" });
   await mesh.animate(token1, { x: pos.dX * (w + reach), y: pos.dY * (w + reach), scale: 0.08, angle: lean * 2 }, { duration: 140, easing: "easeIn" });
-  playMissSound();
+  playMissSound(ctx);
   await soarUp;
   await sleep(60 * recK);
   await Promise.all([
@@ -5665,16 +5848,22 @@ async function playCleaveSplashExtras(mesh, token1, basePos, ctx) {
     const isHit = state === "hit" || state === "crit";
     if (!isHit) {
       if (state === "blocked") {
-        playBlockSound();
+        playBlockSound(ctx);
         playBlockVFX(ePos, ctx);
       } else if (state === "parried") {
-        playParrySound();
+        playParrySound(ctx);
         playParryVFX(ePos, ctx);
       } else if (state === "armorGlance") {
-        playArmorClankSound();
+        playArmorClankSound(ctx);
         playArmorGlanceVFX(ePos, ctx);
+      } else if (state === "closeDodge") {
+        const side = Math.random() < 0.5 ? 1 : -1;
+        mesh?.flash?.(tgt, { color: "#b8ecff", duration: 85, intensity: 0.48 });
+        playCloseDodgeReflexVFX(tgt, ePos, side);
+        playCloseDodgeGrazeVFX(tgt, ePos, side, { mode: "melee" });
+        playMissSound(ctx);
       } else {
-        playMissSound();
+        playMissSound(ctx);
       }
       if (mesh) {
         const d = ANIM_DIST.DODGE * 0.7 * ePos.gridSize;
@@ -5722,8 +5911,12 @@ async function playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCritDefault =
     const isHit = state === "hit" || state === "crit";
     const isCrit = state === "crit" || (isCritDefault && state === "hit");
     let missSide = Math.random() < 0.5 ? 1 : -1;
-    const toPt = state === "miss"
-      ? { x: ePos.c2.x + ePos.dX * ePos.gridSize * 0.65 - ePos.perpX * ePos.r2 * 1.15 * missSide, y: ePos.c2.y + ePos.dY * ePos.gridSize * 0.65 - ePos.perpY * ePos.r2 * 1.15 * missSide }
+    const isMissLike = state === "miss" || state === "closeDodge";
+    const toPt = isMissLike
+      ? {
+          x: ePos.c2.x + ePos.dX * ePos.gridSize * 0.65 - ePos.perpX * ePos.r2 * (state === "closeDodge" ? 0.64 : 1.15) * missSide,
+          y: ePos.c2.y + ePos.dY * ePos.gridSize * 0.65 - ePos.perpY * ePos.r2 * (state === "closeDodge" ? 0.64 : 1.15) * missSide
+        }
       : ePos.c2;
 
     let extraCueMediaMs: number | null = null;
@@ -5750,15 +5943,15 @@ async function playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCritDefault =
       await sleep((idx + 1) * 90);
       if (isGun) {
         playGunshotSound(ctx.firearmProfile ?? "light", ctx.isHeavy, ctx);
-        const wallHits = playFirearmShotVFX(fromPt, toPt, ePos, ctx, isCrit, { checkWall: state === "miss" });
-        if (state === "miss" && wallHits.length) {
-          setTimeout(() => playGunRicochetSound(), Math.min(...wallHits.map((w) => w.delayMs)));
+        const wallHits = playFirearmShotVFX(fromPt, toPt, ePos, ctx, isCrit, { checkWall: isMissLike });
+        if (isMissLike && wallHits.length) {
+          setTimeout(() => playGunRicochetSound(ctx), Math.min(...wallHits.map((w) => w.delayMs)));
         }
         const isPB = ePos.distance <= Math.max(60, ePos.gridSize) * 1.65;
         await sleep(isPB ? 75 : 155);
       } else {
         const flightMs = Math.round(Math.min(400, Math.max(210, (ePos.distance / Math.max(60, ePos.gridSize)) * 72)));
-        playSwoosh(token1, false, ctx);
+        playSwoosh(token1, false, { ...ctx, pos: ePos });
         launchProjectileVFX(fromPt, toPt, flightMs, ctx, isCrit);
         await sleep(flightMs);
       }
@@ -5772,6 +5965,14 @@ async function playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCritDefault =
     if (!isHit) {
       if (state === "blocked" || state === "armorGlance") {
         await runExtraCue(() => playRangedDeflection(mesh, tgt, ePos, ctx, state, 0.7));
+      } else if (state === "closeDodge") {
+        runExtraCue(() => {
+          mesh?.flash?.(tgt, { color: "#b8ecff", duration: 85, intensity: 0.48 });
+          playCloseDodgeReflexVFX(tgt, ePos, missSide);
+          playCloseDodgeGrazeVFX(tgt, ePos, missSide, { mode: isGun ? "firearm" : "ranged" });
+          playMissSound(ctx);
+        });
+        await runExtraCue(() => playRangedMissDodge(mesh, tgt, ePos, missSide, 0.7, isGun));
       } else {
         runExtraCue(() => playMissSound(ctx));
         await runExtraCue(() => playRangedMissDodge(mesh, tgt, ePos, missSide, 0.7, isGun));
@@ -5783,7 +5984,7 @@ async function playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCritDefault =
       playGunImpactVFX(ePos, ctx, isCrit);
       playGunExitBloodBurst(tgt, ePos, isCrit);
       runExtraCue(() => {
-        playImpact(tgt, "piercing", ctx);
+        playImpact(tgt, ctx.damageType, ctx);
         triggerHitFlash(mesh, tgt, ctx.damageType, isCrit);
       });
     } else {
@@ -5906,11 +6107,152 @@ async function playRangedMissDodge(mesh, token2, pos, missSide: number, recK: nu
   );
 }
 
+// Slow-motion bullet-time close dodge for ranged weapons, spells, and firearms
+async function playRangedCloseDodge(
+  mesh,
+  token2,
+  pos,
+  missSide: number,
+  recK: number,
+  isGun = false,
+  ctx: any = null
+) {
+  const slowMo = createCloseDodgeSession();
+  const slowScale = ctx?.fastRecovery ? (isGun ? 0.22 : 0.28) : (isGun ? 0.16 : 0.22);
+  const mode = Math.floor(Math.random() * 3);
+
+  try {
+    slowMo.enter({
+      scale: slowScale,
+      duration: isGun ? 70 : 85,
+      tint: isGun ? 0x3376d8 : 0x3d82d6,
+      tintAlpha: 0.34,
+      ttl: 2600,
+      sfx: true
+    });
+    mesh?.flash?.(token2, { color: "#b8ecff", duration: 100, intensity: 0.56 });
+    playCloseDodgeReflexVFX(token2, pos, missSide);
+    const grazeMode = isGun ? "firearm" : "ranged";
+    if (ctx?.aaRangedSync) {
+      void Promise.race([ctx.aaRangedSync.waitForImpact(420), simWait(40)]).then(() => {
+        playCloseDodgeGrazeVFX(token2, pos, missSide, { mode: grazeMode });
+      });
+    } else {
+      playCloseDodgeGrazeVFX(token2, pos, missSide, { mode: grazeMode });
+    }
+
+    if (!mesh) {
+      await simWait(isGun ? 95 : 115);
+      slowMo.snap({ peakScale: 1.80, duration: 230, sfx: true });
+      return;
+    }
+
+    const dodge = ANIM_DIST.DODGE * (isGun ? 1.12 : 1.05) * pos.gridSize;
+    if (mode === 1) {
+      // Matrix lean-back sidestep
+      const back = pos.gridSize * 0.12;
+      const lat = dodge * 0.72 * missSide;
+      await mesh.animate(
+        token2,
+        {
+          x: pos.perpX * lat + pos.dX * back,
+          y: pos.perpY * lat + pos.dY * back,
+          scaleX: -0.09,
+          scaleY: -0.13,
+          angle: 25 * missSide
+        },
+        { duration: isGun ? 102 : 116, easing: "easeOutQuart", arcY: pos.gridSize * 0.06 }
+      );
+      await simWait(28);
+      slowMo.snap({ peakScale: 1.82, duration: 230, sfx: true });
+      await mesh.animate(
+        token2,
+        {
+          x: -(pos.perpX * lat + pos.dX * back),
+          y: -(pos.perpY * lat + pos.dY * back),
+          scaleX: 0.09,
+          scaleY: 0.13,
+          angle: -25 * missSide
+        },
+        { duration: Math.round((isGun ? 420 : 470) * recK), easing: "easeOutQuart" }
+      );
+      playCloseDodgeLandingDust(pos, 0.72);
+      return;
+    }
+
+    if (mode === 2) {
+      // Low bullet-time slide-crouch under the grazing trajectory
+      const dropY = pos.gridSize * 0.19;
+      const lat = dodge * 0.78 * missSide;
+      await mesh.animate(
+        token2,
+        {
+          x: pos.perpX * lat,
+          y: pos.perpY * lat + dropY,
+          scaleX: 0.10,
+          scaleY: -0.16,
+          angle: -16 * missSide
+        },
+        { duration: isGun ? 98 : 112, easing: "easeOutExpo" }
+      );
+      await simWait(28);
+      slowMo.snap({ peakScale: 1.80, duration: 230, sfx: true });
+      await mesh.animate(
+        token2,
+        {
+          x: -pos.perpX * lat,
+          y: -pos.perpY * lat - dropY,
+          scaleX: -0.10,
+          scaleY: 0.16,
+          angle: 16 * missSide
+        },
+        { duration: Math.round((isGun ? 410 : 460) * recK), easing: "easeOutQuart" }
+      );
+      playCloseDodgeLandingDust(pos, 0.76);
+      return;
+    }
+
+    // Mode 0: Phantom vault-slip sideways with crisp mid-air poise
+    const lat = dodge * 1.05 * missSide;
+    await mesh.animate(
+      token2,
+      {
+        x: pos.perpX * lat,
+        y: pos.perpY * lat,
+        scale: 0.06,
+        angle: 14 * missSide
+      },
+      {
+        duration: isGun ? 105 : 118,
+        easing: "easeOutCubic",
+        jumpHeight: pos.gridSize * 0.22
+      }
+    );
+    await simWait(28);
+    slowMo.snap({ peakScale: 1.82, duration: 230, sfx: true });
+    await mesh.animate(
+      token2,
+      {
+        x: -pos.perpX * lat,
+        y: -pos.perpY * lat,
+        scale: -0.06,
+        angle: -14 * missSide
+      },
+      { duration: Math.round((isGun ? 430 : 480) * recK), easing: "easeOutQuart" }
+    );
+    playCloseDodgeLandingDust(pos, 0.8);
+  } finally {
+    slowMo.cleanup();
+  }
+}
+
 // --- Ranged & Spell Bolt Choreography ("rwak" / "rsak") ---
 async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attackState, ctx) {
   const mesh = ctx.mesh ?? showstopper.meshAnim;
   const isSpell = ctx.delivery === "rsak";
   const isCrit = attackState === "crit";
+  const isCloseDodge = attackState === "closeDodge";
+  const isMissLike = attackState === "miss" || isCloseDodge;
   const isHitOutcome = attackState === "hit" || isCrit;
   const recK = ctx.fastRecovery ? 0.58 : 1.0;
   const sync: AARangedSyncSession | null = ctx.aaRangedSync ?? null;
@@ -5950,6 +6292,27 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
     if (isCrit && !sync) await sleep(70);
   }
 
+  const fromPt = {
+    x: pos.c1.x + pos.dX * pos.r1 * 0.65,
+    y: pos.c1.y + pos.dY * pos.r1 * 0.65
+  };
+
+  let propPlan: any = null;
+  if (isMissLike) {
+    try {
+      propPlan = await _combatPropsAdapter?.planRangedMiss?.({
+        attacker: token1,
+        target: token2,
+        pos,
+        fromPt,
+        delivery: ctx.delivery,
+        isFirearm: false,
+        damageType: ctx.damageType,
+        settings: getAnimSettings()
+      });
+    } catch { propPlan = null; }
+  }
+
   // Wait for exact AA projectile launch frame (zero drift against preload, globalDelay, sourceFX, cast windup)
   const launchEv = sync ? await sync.waitForLaunch() : null;
 
@@ -5966,34 +6329,13 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
           Math.min(460, Math.max(240, (pos.distance / Math.max(60, pos.gridSize)) * (isCrit ? 65 : 78)))
         );
 
-  const fromPt = {
-    x: pos.c1.x + pos.dX * pos.r1 * 0.65,
-    y: pos.c1.y + pos.dY * pos.r1 * 0.65
-  };
-
-  let propPlan: any = null;
-  if (attackState === "miss") {
-    try {
-      propPlan = await _combatPropsAdapter?.planRangedMiss?.({
-        attacker: token1,
-        target: token2,
-        pos,
-        fromPt,
-        delivery: ctx.delivery,
-        isFirearm: false,
-        damageType: ctx.damageType,
-        settings: getAnimSettings()
-      });
-    } catch { propPlan = null; }
-  }
-
   let missSide = launchEv?.missSide ?? (propPlan ? propPlan.dodgeSide : (Math.random() < 0.5 ? 1 : -1));
-  const toPt = attackState === "miss"
+  const toPt = isMissLike
     ? (propPlan
         ? propPlan.impactPos
         : {
-            x: pos.c2.x + pos.dX * pos.gridSize * 0.55 - pos.perpX * pos.r2 * 1.15 * missSide,
-            y: pos.c2.y + pos.dY * pos.gridSize * 0.55 - pos.perpY * pos.r2 * 1.15 * missSide
+            x: pos.c2.x + pos.dX * pos.gridSize * (isCloseDodge ? 0.72 : 0.55) - pos.perpX * pos.r2 * (isCloseDodge ? 0.62 : 1.15) * missSide,
+            y: pos.c2.y + pos.dY * pos.gridSize * (isCloseDodge ? 0.72 : 0.55) - pos.perpY * pos.r2 * (isCloseDodge ? 0.62 : 1.15) * missSide
           })
     : (attackState === "blocked" || attackState === "armorGlance")
       ? {
@@ -6038,8 +6380,14 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
         }
       },
       onImpact(_idx, _eff, repMissSide) {
-        if (attackState === "miss") {
-          playMissSound();
+        if (isMissLike) {
+          playMissSound(ctx);
+          if (isCloseDodge) {
+            const side = repMissSide ?? missSide;
+            mesh?.flash?.(token2, { color: "#b8ecff", duration: 75, intensity: 0.42 });
+            playCloseDodgeReflexVFX(token2, pos, side);
+            playCloseDodgeGrazeVFX(token2, pos, side, { mode: "ranged" });
+          }
           void playRangedMissDodge(mesh, token2, pos, repMissSide ?? missSide, 0.55, false);
           return;
         }
@@ -6100,8 +6448,8 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
       })()
     : Promise.resolve();
 
-  // On a miss, the defender begins dodging slightly before the projectile arrives
-  if (attackState === "miss") {
+  // On a miss (or razor-edge close dodge), the defender begins dodging slightly before the projectile arrives
+  if (isMissLike) {
     if (sync) {
       const dodgeEv = await sync.waitForMissDodge();
       if (dodgeEv.missSide !== null) missSide = dodgeEv.missSide;
@@ -6111,25 +6459,35 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
       const propImpactTask = propAligned
         ? sync.waitForImpact().then(() => {
             propPlan.execute();
+            playPropBreakSound(ctx, ctx.damageType);
             shakeForEveryone(200, 16, ctx);
           })
         : null;
-      await playRangedMissDodge(mesh, token2, pos, missSide, hasRepeats ? 0.6 : recK, false);
+      if (isCloseDodge) {
+        await playRangedCloseDodge(mesh, token2, pos, missSide, hasRepeats ? 0.65 : recK, false, ctx);
+      } else {
+        await playRangedMissDodge(mesh, token2, pos, missSide, hasRepeats ? 0.6 : recK, false);
+      }
       await Promise.all([shooterKickAndSettle, volleyTask, boomTask, propImpactTask, sync.waitForRepeats()]);
       return;
     }
 
-    const preWait = Math.max(0, flightMs - 90);
+    const preWait = Math.max(0, flightMs - (isCloseDodge ? 115 : 90));
     await sleep(preWait);
-    playMissSound();
-    const boomTask = sleep(90).then(() => scheduleBoomerangReturn());
+    playMissSound(ctx);
+    const boomTask = simWait(isCloseDodge ? 115 : 90).then(() => scheduleBoomerangReturn());
     const propImpactTask = propPlan
-      ? sleep(Math.max(0, flightMs - preWait)).then(() => {
+      ? simWait(Math.max(0, flightMs - preWait)).then(() => {
           propPlan.execute();
+          playPropBreakSound(ctx, ctx.damageType);
           shakeForEveryone(200, 16, ctx);
         })
       : null;
-    await playRangedMissDodge(mesh, token2, pos, missSide, recK, false);
+    if (isCloseDodge) {
+      await playRangedCloseDodge(mesh, token2, pos, missSide, recK, false, ctx);
+    } else {
+      await playRangedMissDodge(mesh, token2, pos, missSide, recK, false);
+    }
     await Promise.all([shooterKickAndSettle, volleyTask, boomTask, propImpactTask]);
     return;
   }
@@ -6203,13 +6561,15 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
   const isHeavyShot = profile === "heavy";
   const isCrit = attackState === "crit";
   const isFumble = attackState === "fumble";
+  const isCloseDodge = attackState === "closeDodge";
+  const isMissLike = attackState === "miss" || isCloseDodge;
   const isHitOutcome = attackState === "hit" || isCrit;
   const recK = ctx.fastRecovery ? 0.58 : 1.0;
   const sync: AARangedSyncSession | null = (!isFumble && ctx.aaRangedSync) ? ctx.aaRangedSync : null;
 
   const baseWaitMs = ctx.isFollowUp ? 18 : (animDuration / CFG.WINDUP_DIVISOR);
   const aimMs = mesh ? (ctx.isFollowUp ? 24 : (isCrit ? 115 : 70)) : 0;
-  const reloadMs = (ctx.isFollowUp && (isHeavyShot || isScatter)) ? 65 : 0;
+  const reloadMs = (ctx.isFollowUp && (isHeavyShot || isScatter)) ? 190 : 0;
   let waitMs = baseWaitMs;
   if (isFumble && ctx.hasAA && ctx.aaTicket) {
     // Misfire: abort AA projectile so no phantom bullet flies on a natural 1
@@ -6231,9 +6591,9 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
   const lean = 6 * pos.leanSign;
 
   if (ctx.isFollowUp && (isHeavyShot || isScatter)) {
-    playGunReloadSound();
+    playGunReloadSound(ctx);
     mesh?.flash?.(token1, { color: "#e8e2d5", duration: 45, intensity: 0.26 });
-    await sleep(65);
+    await sleep(reloadMs);
   }
 
   // 1. Crisp weapon raise (instant hip-fire alternation on follow-up shots)
@@ -6282,16 +6642,8 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
     return;
   }
 
-  // Wait for exact AA muzzle/bullet launch frame
-  const launchEv = sync ? await sync.waitForLaunch() : null;
-
-  // 2. Discharge: muzzle flash + near-instant ballistic tracer + gunpowder crack
-  triggerDynamicItemAttack(token1, token2, ctx.item, attackState, ctx);
-  playGunshotSound(profile, isCrit || ctx.isHeavy, ctx);
-  mesh?.flash?.(token1, { color: "#ffd47e", duration: 65, intensity: isScatter ? 0.68 : 0.55 });
-
   let propPlan: any = null;
-  if (attackState === "miss") {
+  if (isMissLike) {
     try {
       propPlan = await _combatPropsAdapter?.planRangedMiss?.({
         attacker: token1,
@@ -6306,13 +6658,21 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
     } catch { propPlan = null; }
   }
 
+  // Wait for exact AA muzzle/bullet launch frame
+  const launchEv = sync ? await sync.waitForLaunch() : null;
+
+  // 2. Discharge: muzzle flash + near-instant ballistic tracer + gunpowder crack
+  triggerDynamicItemAttack(token1, token2, ctx.item, attackState, ctx);
+  playGunshotSound(profile, isCrit || ctx.isHeavy, ctx);
+  mesh?.flash?.(token1, { color: "#ffd47e", duration: 65, intensity: isScatter ? 0.68 : 0.55 });
+
   let missSide = launchEv?.missSide ?? (propPlan ? propPlan.dodgeSide : (Math.random() < 0.5 ? 1 : -1));
-  const toPt = attackState === "miss"
+  const toPt = isMissLike
     ? (propPlan
         ? propPlan.impactPos
         : {
-            x: pos.c2.x + pos.dX * pos.gridSize * 1.5 - pos.perpX * pos.r2 * 1.25 * missSide,
-            y: pos.c2.y + pos.dY * pos.gridSize * 1.5 - pos.perpY * pos.r2 * 1.25 * missSide
+            x: pos.c2.x + pos.dX * pos.gridSize * 1.5 - pos.perpX * pos.r2 * (isCloseDodge ? 0.66 : 1.25) * missSide,
+            y: pos.c2.y + pos.dY * pos.gridSize * 1.5 - pos.perpY * pos.r2 * (isCloseDodge ? 0.66 : 1.25) * missSide
           })
     : (attackState === "blocked" || attackState === "armorGlance")
       ? {
@@ -6322,7 +6682,7 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
       : pos.c2;
 
   const wallHits = playFirearmShotVFX(fromPt, toPt, pos, ctx, isCrit, {
-    checkWall: attackState === "miss" && !propPlan
+    checkWall: isMissLike && !propPlan
   });
   const volleyTask = ctx.extraTargets?.length
     ? playRangedVolleyExtras(mesh, token1, fromPt, ctx, isCrit, true)
@@ -6351,8 +6711,14 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
         }
       },
       onImpact(_idx, _eff, repMissSide) {
-        if (attackState === "miss") {
-          playGunMissSound();
+        if (isMissLike) {
+          playGunMissSound(ctx);
+          if (isCloseDodge) {
+            const side = repMissSide ?? missSide;
+            mesh?.flash?.(token2, { color: "#b8ecff", duration: 75, intensity: 0.42 });
+            playCloseDodgeReflexVFX(token2, pos, side);
+            playCloseDodgeGrazeVFX(token2, pos, side, { mode: "firearm" });
+          }
           void playRangedMissDodge(mesh, token2, pos, repMissSide ?? missSide, 0.55, true);
           return;
         }
@@ -6361,7 +6727,7 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
           return;
         }
         playGunExitBloodBurst(token2, pos, false);
-        playImpact(token2, "piercing", ctx);
+        playImpact(token2, ctx.damageType, ctx);
         triggerHitFlash(mesh, token2, ctx.damageType, isCrit);
         shakeForEveryone(170, 18, ctx);
         if (mesh) {
@@ -6418,10 +6784,10 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
       : (isPointBlank ? 75 : 155);
 
   // 4. Target outcome
-  if (attackState === "miss") {
+  if (isMissLike) {
     if (wallHits.length) {
       const firstRicDelay = Math.min(...wallHits.map((w) => w.delayMs));
-      setTimeout(() => playGunRicochetSound(), firstRicDelay);
+      void simWait(firstRicDelay).then(() => playGunRicochetSound(ctx));
     }
     if (sync) {
       const dodgeEv = await sync.waitForMissDodge();
@@ -6431,26 +6797,36 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
       const propImpactTask = propAligned
         ? sync.waitForImpact().then(() => {
             propPlan.execute();
+            playPropBreakSound(ctx, ctx.damageType);
             playGunImpactVFX({ ...pos, c2: toPt }, ctx, false);
             shakeForEveryone(220, 19, ctx);
           })
         : null;
-      await playRangedMissDodge(mesh, token2, pos, missSide, hasRepeats ? 0.6 : recK, true);
+      if (isCloseDodge) {
+        await playRangedCloseDodge(mesh, token2, pos, missSide, hasRepeats ? 0.65 : recK, true, ctx);
+      } else {
+        await playRangedMissDodge(mesh, token2, pos, missSide, hasRepeats ? 0.6 : recK, true);
+      }
       await Promise.all([shooterRecoilAndSettle, volleyTask, propImpactTask, sync.waitForRepeats()]);
       return;
     }
 
-    const preWait = Math.max(0, impactMs - 40);
+    const preWait = Math.max(0, impactMs - (isCloseDodge ? 55 : 40));
     await sleep(preWait);
-    if (!wallHits.length && !propPlan) playGunMissSound();
+    if (!wallHits.length && !propPlan) playGunMissSound(ctx);
     const propImpactTask = propPlan
-      ? sleep(Math.max(0, impactMs - preWait)).then(() => {
+      ? simWait(Math.max(0, impactMs - preWait)).then(() => {
           propPlan.execute();
+          playPropBreakSound(ctx, ctx.damageType);
           playGunImpactVFX({ ...pos, c2: toPt }, ctx, false);
           shakeForEveryone(220, 19, ctx);
         })
       : null;
-    await playRangedMissDodge(mesh, token2, pos, missSide, recK, true);
+    if (isCloseDodge) {
+      await playRangedCloseDodge(mesh, token2, pos, missSide, recK, true, ctx);
+    } else {
+      await playRangedMissDodge(mesh, token2, pos, missSide, recK, true);
+    }
     await Promise.all([shooterRecoilAndSettle, volleyTask, propImpactTask]);
     return;
   }
@@ -6496,7 +6872,7 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
   playGunImpactVFX(pos, ctx, false);
   playGunExitBloodBurst(token2, pos, false);
   if (hasConcentration(token2?.actor)) playConcentrationDisruptVFX(mesh, token2, pos, ctx);
-  playImpact(token2, "piercing", ctx);
+  playImpact(token2, ctx.damageType, ctx);
   triggerHitFlash(mesh, token2, ctx.damageType, false);
   shakeForEveryone(isScatter ? 300 : 250, isScatter ? 34 : isHeavyShot ? 30 : 24, ctx);
   if (mesh) {
@@ -6542,6 +6918,12 @@ async function animateMeleeAttack(token1, token2, pos, animDuration, attackState
     chosenFn = pickVariant(BLOCK_VARIANTS, "block");
   } else if (attackState === "fumble") {
     chosenFn = pickVariant(MELEE_FUMBLE_VARIANTS, "meleeFumble");
+  } else if (attackState === "closeDodge") {
+    if (status.isInvisible) {
+      chosenFn = INVISIBLE_MISS_VARIANT;
+    } else {
+      chosenFn = pickVariant(CLOSE_DODGE_VARIANTS, "closeDodge");
+    }
   } else {
     if (status.isInvisible) {
       chosenFn = INVISIBLE_MISS_VARIANT;
@@ -6552,7 +6934,21 @@ async function animateMeleeAttack(token1, token2, pos, animDuration, attackState
     }
   }
 
-  if (!isHitOutcome && mesh) {
+  if (attackState === "closeDodge" && !status.isInvisible) {
+    try {
+      ctx.closeDodgePropPlan = await _combatPropsAdapter?.planMeleeCloseDodgeCollateral?.({
+        attacker: token1,
+        target: token2,
+        pos,
+        delivery: ctx.delivery,
+        damageType: ctx.damageType,
+        isHeavy: ctx.isHeavy,
+        settings: getAnimSettings()
+      });
+    } catch {
+      ctx.closeDodgePropPlan = null;
+    }
+  } else if (!isHitOutcome && attackState !== "closeDodge" && mesh) {
     try {
       const propPlan = await _combatPropsAdapter?.planMeleeMiss?.({
         attacker: token1,
@@ -6572,6 +6968,7 @@ async function animateMeleeAttack(token1, token2, pos, animDuration, attackState
           playBlockSound,
           playParrySound,
           playMissSound,
+          playWallSlamSound,
           playBlockVFX,
           playGroundDustVFX,
           shakeForEveryone,
@@ -6582,9 +6979,21 @@ async function animateMeleeAttack(token1, token2, pos, animDuration, attackState
   }
 
   const baseWaitMs = ctx.isFollowUp ? 45 : (animDuration / CFG.WINDUP_DIVISOR);
-  const aaStrikePeakMs = Math.round((ctx.isHeavy ? 480 : 410) / (ctx.aaPlaybackRate || 1)) + (ctx.aaPrimaryDelayMs || 0) + (ctx.aaSourceWaitMs || 0);
-  const waitMs = syncAAReleaseWithChoreo(ctx, token2, isHitOutcome, baseWaitMs, chosenFn?.impactMs ?? 300, aaStrikePeakMs);
-  await sleep(waitMs);
+  const meleeSync: AAMeleeSyncSession | null = ctx.aaMeleeSync ?? null;
+  if (meleeSync && ctx.aaTicket) {
+    if (attackState === "fumble") {
+      ctx.aaTicket.release({ abort: true });
+      await sleep(baseWaitMs);
+    } else {
+      meleeSync.markReleased();
+      ctx.aaTicket.release({ isHit: isHitOutcome, target: token2, forceMiss: !isHitOutcome });
+      await meleeSync.waitForChoreoStart(chosenFn?.impactMs ?? 280);
+    }
+  } else {
+    const aaStrikePeakMs = Math.round((ctx.isHeavy ? 480 : 410) / (ctx.aaPlaybackRate || 1)) + (ctx.aaPrimaryDelayMs || 0) + (ctx.aaSourceWaitMs || 0);
+    const waitMs = syncAAReleaseWithChoreo(ctx, token2, isHitOutcome, baseWaitMs, chosenFn?.impactMs ?? 300, aaStrikePeakMs);
+    await sleep(waitMs);
+  }
 
   if (ctx.delivery === "msak") {
     playCastAuraVFX(pos, ctx);
@@ -6604,11 +7013,24 @@ async function animateMeleeAttack(token1, token2, pos, animDuration, attackState
       playHitVFX(pos, ctx);
       playMeleeBloodBurst(token2, pos, ctx);
       if (hasConcentration(token2?.actor)) playConcentrationDisruptVFX(null, token2, pos, ctx);
-    } else if (attackState === "parried") { playParrySound(); playParryVFX(pos, ctx); }
-    else if (attackState === "armorGlance") { playArmorClankSound(); playArmorGlanceVFX(pos, ctx); }
-    else if (attackState === "blocked") { playBlockSound(); playBlockVFX(pos, ctx); }
-    else if (attackState === "fumble") { playMeleeFumbleSound(); playGroundDustVFX(pos.c1, pos, 0.9); }
-    else playMissSound();
+    } else if (attackState === "parried") { playParrySound(ctx); playParryVFX(pos, ctx); }
+    else if (attackState === "armorGlance") { playArmorClankSound(ctx); playArmorGlanceVFX(pos, ctx); }
+    else if (attackState === "blocked") { playBlockSound(ctx); playBlockVFX(pos, ctx); }
+    else if (attackState === "fumble") { playMeleeFumbleSound(ctx); playGroundDustVFX(pos.c1, pos, 0.9); }
+    else if (attackState === "closeDodge") {
+      const slowMo = createCloseDodgeSession();
+      try {
+        slowMo.enter({ scale: 0.22, duration: 80, ttl: 1800, sfx: true });
+        playCloseDodgeReflexVFX(token2, pos, 1);
+        playCloseDodgeGrazeVFX(token2, pos, 1, { mode: "melee" });
+        playMissSound(ctx);
+        await simWait(120);
+        slowMo.snap({ peakScale: 1.75, duration: 220, sfx: true });
+      } finally {
+        slowMo.cleanup();
+      }
+    }
+    else playMissSound(ctx);
     if (ctx.extraTargets?.length) await playCleaveSplashExtras(null, token1, pos, ctx);
     return;
   }
@@ -6706,14 +7128,94 @@ function hasDualDynamicItemWeapons(token1, attackItem = null): boolean {
   return false;
 }
 
-function getItemAnimContext(item, delivery = "mwak", attackerActor = null, attackerToken = null) {
+function extractFirstDamageType(types: any): string | null {
+  if (!types) return null;
+  if (typeof types === "string") {
+    const clean = types.trim().toLowerCase();
+    return clean || null;
+  }
+  if (typeof types.first === "function") {
+    const first = types.first();
+    if (typeof first === "string" && first.trim()) return first.trim().toLowerCase();
+  }
+  if (typeof types[Symbol.iterator] === "function") {
+    for (const t of types) {
+      if (typeof t === "string" && t.trim()) return t.trim().toLowerCase();
+    }
+  }
+  return null;
+}
+
+function extractActivityDamageType(activity: any): string | null {
+  const parts = activity?.damage?.parts;
+  if (!parts) return null;
+  const iterable = typeof parts.values === "function" ? parts.values() : parts;
+  if (typeof iterable?.[Symbol.iterator] !== "function") return null;
+  for (const part of iterable) {
+    if (!part) continue;
+    const fromTypes = extractFirstDamageType(part.types ?? part.type);
+    if (fromTypes) return fromTypes;
+    if (Array.isArray(part)) {
+      const legacy = extractFirstDamageType(part[1]);
+      if (legacy) return legacy;
+    }
+  }
+  return null;
+}
+
+export function resolveItemDamageType(item: any, activity: any = null, delivery = "mwak"): string {
+  const fallbackDmg = (delivery === "msak" || delivery === "rsak")
+    ? "force"
+    : delivery === "rwak"
+      ? "piercing"
+      : "bludgeoning";
+
+  let targetActivity = activity ?? null;
+  if (!targetActivity) {
+    const activities = item?.system?.activities;
+    if (activities) {
+      const iterable = typeof activities.values === "function" ? activities.values() : activities;
+      if (typeof iterable?.[Symbol.iterator] === "function") {
+        const wantRange = (delivery === "rwak" || delivery === "rsak") ? "ranged" : "melee";
+        let fallbackAct: any = null;
+        for (const act of iterable) {
+          if (!act) continue;
+          const actType = act.attack?.type?.value ?? act.actionType;
+          if (act.type === "attack" && (actType === wantRange || actType === delivery)) {
+            targetActivity = act;
+            break;
+          }
+          if (!fallbackAct && (act.type === "attack" || extractActivityDamageType(act))) {
+            fallbackAct = act;
+          }
+        }
+        if (!targetActivity) targetActivity = fallbackAct;
+      }
+    }
+  }
+
+  const actType = extractActivityDamageType(targetActivity);
+  const baseType = extractFirstDamageType(item?.system?.damage?.base?.types);
+  const legacyType = extractFirstDamageType(item?.system?.damage?.parts?.[0]?.[1]);
+
+  if (targetActivity?.damage?.includeBase === false && actType) {
+    return actType;
+  }
+  if (delivery === "msak" || delivery === "rsak" || item?.type === "spell") {
+    return actType ?? baseType ?? legacyType ?? fallbackDmg;
+  }
+  return baseType ?? actType ?? legacyType ?? fallbackDmg;
+}
+
+function getItemAnimContext(item, delivery = "mwak", attackerActor = null, attackerToken = null, activity = null) {
   const itemProps = item?.system?.properties;
   const isFirearm = isFirearmItem(item, delivery);
   const firearmProfile: FirearmProfile = isFirearm ? getFirearmProfile(item) : "light";
   const isFinesse = itemProps?.has?.("fin") ?? false;
   const isReach = itemProps?.has?.("rch") ?? false;
   const isLight = hasLightWeaponProp(item);
-  const isThrown = (itemProps?.has?.("thr") ?? false) && delivery === "rwak" && !isFirearm;
+  const isThrown = (itemProps?.has?.("thr") ?? false) && delivery === "rwak" && !isFirearm && !isDedicatedRangedWeaponItem(item);
+  const isBowOrCrossbow = isBowOrCrossbowItem(item, delivery, isFirearm, isThrown);
   const isReturningThrown = isThrown && (
     (itemProps?.has?.("mgc") ?? false)
     || /\b(returning|boomerang|dwarven thrower)\b|возвращ|бумеранг/i.test(String(item?.name ?? ""))
@@ -6726,19 +7228,10 @@ function getItemAnimContext(item, delivery = "mwak", attackerActor = null, attac
     (isLight && hasDualLightWeaponsEquipped(attackerActor))
     || hasDualDynamicItemWeapons(attackerToken, item)
   );
-  const baseTypes = item?.system?.damage?.base?.types;
-  const firstType = baseTypes
-    ? (typeof baseTypes.first === "function" ? baseTypes.first() : [...baseTypes][0])
-    : null;
-  const fallbackDmg = (delivery === "msak" || delivery === "rsak")
-    ? "force"
-    : delivery === "rwak"
-      ? "piercing"
-      : "bludgeoning";
-  const damageType = item?.system?.damage?.parts?.[0]?.[1] ?? firstType ?? fallbackDmg;
+  const damageType = resolveItemDamageType(item, activity, delivery);
   return {
     itemProps, isHeavy, isFinesse, isReach, isLight, isDualWield,
-    isThrown, isReturningThrown, isUnarmed, isFirearm, firearmProfile, damageType
+    isThrown, isBowOrCrossbow, isReturningThrown, isUnarmed, isFirearm, firearmProfile, damageType
   };
 }
 
@@ -6754,7 +7247,8 @@ export async function playAttackAnimation({
   attackState,
   attackStates = null,
   item = null,
-  delivery = null
+  delivery = null,
+  activity = null
 }: any) {
   const list = Array.isArray(targets) && targets.length
     ? targets.map((t) => resolveToken(t)).filter(Boolean)
@@ -6790,12 +7284,13 @@ export async function playAttackAnimation({
       attackState,
       item,
       delivery: resolvedDelivery,
+      activity,
       settings
     });
   });
 }
 
-async function runAttackChoreography({ attacker, target, extraTargets = [], pos, attackState, item, delivery, settings }) {
+async function runAttackChoreography({ attacker, target, extraTargets = [], pos, attackState, item, delivery, activity = null, settings }) {
   const token1 = attacker;
   const token2 = target;
   let darkenName = null;
@@ -6821,18 +7316,9 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
   const aaSourceWaitMs = hasAA && aaData?.source?.enable && aaData?.source?.options?.isWait
     ? Math.max(0, 650 + (Number(aaData?.source?.options?.delay) || 0))
     : 0;
-  const hasPlayableAASound = (snd: any) => Boolean(snd?.enable && snd?.file && canPlaySequencerFile(snd.file));
-  const aaHasPrimarySound = hasAA && (
-    hasPlayableAASound(aaData?.primary?.sound) ||
-    hasPlayableAASound(aaData?.soundOnly?.sound) ||
-    hasPlayableAASound(aaData?.data?.sound) ||
-    hasPlayableAASound(aaData?.data?.projectile?.sound)
-  );
-  const aaHasSecondarySound = hasAA && (
-    (aaData?.secondary?.enable && hasPlayableAASound(aaData?.secondary?.sound)) ||
-    (aaData?.target?.enable && hasPlayableAASound(aaData?.target?.sound)) ||
-    hasPlayableAASound(aaData?.data?.explosion?.sound)
-  );
+  const { aaHasPrimarySound, aaHasSecondarySound } = hasAA
+    ? resolveAASoundFlags(aaData, delivery, pos)
+    : { aaHasPrimarySound: false, aaHasSecondarySound: false };
   const aaHasMotionSource = hasAA && Boolean(aaData?.motion?.source?.enable);
   const aaHasMotionTarget = hasAA && Boolean(aaData?.motion?.target?.enable);
   const aaHasScreenShake = hasAA && Boolean(aaData?.screenShake?.enable);
@@ -6840,6 +7326,8 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
   const rawMesh = showstopper.meshAnim;
   let animCtx: any = null;
   let aaRangedSync: AARangedSyncSession | null = null;
+  let aaMeleeSync: AAMeleeSyncSession | null = null;
+  const getActiveSync = () => aaRangedSync ?? aaMeleeSync;
 
   const choreoMesh = !rawMesh
     ? null
@@ -6849,24 +7337,27 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
           if ((aaHasMotionSource && id === token1.id) || (aaHasMotionTarget && id === token2.id)) {
             return sleep(opts?.duration || 0);
           }
-          if (aaRangedSync?.isRemoteCueActive() && id && !opts?.local) {
-            aaRangedSync.broadcastCueAction({ kind: "meshAnim", tokenId: id, props, options: opts });
+          const activeSync = getActiveSync();
+          if (activeSync?.isRemoteCueActive() && id && !opts?.local) {
+            activeSync.broadcastCueAction({ kind: "meshAnim", tokenId: id, props, options: opts });
             return rawMesh.animate(tok, props, { ...opts, local: true });
           }
           return rawMesh.animate(tok, props, opts);
         },
         flash(tok, opts: any = {}) {
           const id = tok?.id ?? tok?.document?.id;
-          if (aaRangedSync?.isRemoteCueActive() && id && !opts?.local) {
-            aaRangedSync.broadcastCueAction({ kind: "meshFlash", tokenId: id, options: opts });
+          const activeSync = getActiveSync();
+          if (activeSync?.isRemoteCueActive() && id && !opts?.local) {
+            activeSync.broadcastCueAction({ kind: "meshFlash", tokenId: id, options: opts });
             return rawMesh.flash?.(tok, { ...opts, local: true });
           }
           return rawMesh.flash?.(tok, opts);
         },
         reset(tok, dur, opts: any = {}) {
           const id = tok?.id ?? tok?.document?.id;
-          if (aaRangedSync?.isRemoteCueActive() && id && !opts?.local) {
-            aaRangedSync.broadcastCueAction({ kind: "meshReset", tokenId: id, duration: dur }, { afterCue: true });
+          const activeSync = getActiveSync();
+          if (activeSync?.isRemoteCueActive() && id && !opts?.local) {
+            activeSync.broadcastCueAction({ kind: "meshReset", tokenId: id, duration: dur }, { afterCue: true });
             return rawMesh.reset?.(tok, dur, { ...opts, local: true });
           }
           return rawMesh.reset?.(tok, dur, opts);
@@ -6883,8 +7374,8 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
 
     const {
       itemProps, isHeavy, isFinesse, isReach, isLight, isDualWield,
-      isThrown, isReturningThrown, isUnarmed, isFirearm, firearmProfile, damageType
-    } = getItemAnimContext(item, delivery, token1.actor, token1);
+      isThrown, isBowOrCrossbow, isReturningThrown, isUnarmed, isFirearm, firearmProfile, damageType
+    } = getItemAnimContext(item, delivery, token1.actor, token1, activity);
     const animDuration = getAnimDuration(itemProps, delivery, isFirearm);
     if (aaHasVisual && aaTicket && (delivery === "rwak" || delivery === "rsak")) {
       aaRangedSync = new AARangedSyncSession({
@@ -6897,6 +7388,16 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
         isFirearm,
         isSpell: delivery === "rsak"
       });
+    } else if (aaHasVisual && aaTicket && (delivery === "mwak" || delivery === "msak")) {
+      aaMeleeSync = new AAMeleeSyncSession({
+        attackerId: token1.id,
+        targetId: token2.id,
+        extraTargetIds: (extraTargets ?? []).map((e) => e?.target?.id).filter(Boolean),
+        pos,
+        attackState,
+        aaData,
+        isHeavy
+      });
     }
     const aaExtraEnvelopeMs = hasAA
       ? Math.max(0, getAAGlobalDelayMs() - 100) +
@@ -6905,18 +7406,21 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
         (aaPlaybackRate < 1 ? Math.round(500 / aaPlaybackRate - 500) : 0)
       : 0;
     const baseEnvelopeMs = getCinematicEnvelopeDuration(animDuration, attackState, isFollowUp) + aaExtraEnvelopeMs;
-    const envelopeMs = aaRangedSync
-      ? Math.max(baseEnvelopeMs, aaRangedSync.estimate.expectedSpanMs + (attackState === "crit" ? 650 : 0))
+    const activeSyncForEnvelope = aaRangedSync ?? aaMeleeSync;
+    const envelopeMs = activeSyncForEnvelope
+      ? Math.max(baseEnvelopeMs, activeSyncForEnvelope.estimate.expectedSpanMs + (attackState === "crit" ? 650 : 0))
       : baseEnvelopeMs;
     animCtx = {
       item,
       delivery,
+      pos,
       isHeavy,
       isFinesse,
       isReach,
       isLight,
       isDualWield,
       isThrown,
+      isBowOrCrossbow,
       isReturningThrown,
       isUnarmed,
       isFirearm,
@@ -6930,6 +7434,7 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
       aaTicket,
       aaData,
       aaRangedSync,
+      aaMeleeSync,
       hasAA,
       aaHasVisual,
       aaPlaybackRate,
@@ -6947,7 +7452,7 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
     };
 
     if (settings.enableBars !== false) {
-      showstopper.cinematicBars?.show(envelopeMs, CFG.BAR_HEIGHT);
+      showstopper.cinematicBars?.show(envelopeMs, null, { aspect: 2.39 });
     }
     const camTokens = extraTargets?.length ? [token1, token2, ...extraTargets.map((e) => e.target)] : [token1, token2];
     panToFitTokensForEveryone(
@@ -7004,12 +7509,13 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
     }
 
     const mesh = showstopper.meshAnim;
-    const remoteCueStillActive = Boolean(aaRangedSync?.isRemoteCueActive());
+    const finalActiveSync = getActiveSync();
+    const remoteCueStillActive = Boolean(finalActiveSync?.isRemoteCueActive());
     const resetTokenFinal = (tok: any) => {
       if (!mesh || !tok) return;
       const id = tok?.id ?? tok?.document?.id;
       if (remoteCueStillActive && id) {
-        aaRangedSync.broadcastCueAction({ kind: "meshReset", tokenId: id, duration: 220 }, { afterCue: true });
+        finalActiveSync.broadcastCueAction({ kind: "meshReset", tokenId: id, duration: 220 }, { afterCue: true });
         mesh.reset(tok, 220, { local: true }).catch(() => {});
       } else {
         mesh.reset(tok, 220).catch(() => {});
@@ -7038,6 +7544,10 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
     if (aaRangedSync) {
       aaRangedSync.dispose();
       aaRangedSync = null;
+    }
+    if (aaMeleeSync) {
+      aaMeleeSync.dispose();
+      aaMeleeSync = null;
     }
 
     const isLastQueuedAttack = (pendingTokenJobs.get(token1.id) ?? 0) <= 1;
@@ -7080,20 +7590,6 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
       </div>`;
   }
 
-  _selectRow(key, value, options, label, hint) {
-    const optsHtml = options
-      .map((o) => `<option value="${o.value}" ${o.value === value ? "selected" : ""}>${o.label}</option>`)
-      .join("");
-    return `
-      <div class="form-group" data-field-type="select">
-        <label>${label}</label>
-        <div class="form-fields">
-          <select name="${key}">${optsHtml}</select>
-        </div>
-        <p class="field-hint">${hint}</p>
-      </div>`;
-  }
-
   _rangeRow(key, value, { min = 0, max = 100, step = 5, suffix = "" }: any, label, hint, extraClass = "") {
     return `
       <div class="form-group ${extraClass}" data-field-type="range">
@@ -7109,12 +7605,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
   async _renderHTML() {
     const settings = game.settings.get("showstopper", "sAnimSettings");
     const L = (key) => game.i18n.localize(`showstopper.sanim.${key}`);
-    const finisherMode = resolveAutoFinisherMode(settings);
-    const finisherModeOptions = [
-      { value: "off", label: L("autoFinisherMode.options.off") },
-      { value: "prompt", label: L("autoFinisherMode.options.prompt") },
-      { value: "auto", label: L("autoFinisherMode.options.auto") }
-    ];
+    const autoFinisherEnabled = isAutoFinisherEnabled(settings);
     const propsAvailable = hasCombatPropsAdapter();
     const propEnabled = settings.enablePropDestruction !== false;
     const propChance = Math.max(5, Math.min(100, Number(settings.propDestructionChance ?? 40) || 40));
@@ -7122,6 +7613,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
     const html = document.createElement("div");
     html.className = "effect-settings-form";
     html.innerHTML = `
+      <div class="effect-settings-body">
       <fieldset class="settings-fieldset">
         <legend><i class="fas fa-sliders-h" aria-hidden="true"></i> ${L("general.legend")}</legend>
         ${this._checkboxRow("enableAnim", settings.enableAnim, L("enableAnim.label"), L("enableAnim.hint"))}
@@ -7133,6 +7625,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         ${this._checkboxRow("enableRangedAnim", settings.enableRangedAnim !== false, L("rangedAnim.label"), L("rangedAnim.hint"))}
         ${this._checkboxRow("enableSpellAnim", settings.enableSpellAnim !== false, L("spellAnim.label"), L("spellAnim.hint"))}
         ${this._checkboxRow("enableCrit", settings.enableCrit !== false, L("crit.label"), L("crit.hint"))}
+        ${this._checkboxRow("enableCloseDodge", settings.enableCloseDodge !== false, L("closeDodge.label"), L("closeDodge.hint"))}
       </fieldset>
       <fieldset class="settings-fieldset">
         <legend><i class="fas fa-video" aria-hidden="true"></i> ${L("scene.legend")}</legend>
@@ -7147,9 +7640,9 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         <legend><i class="fas fa-plug" aria-hidden="true"></i> ${L("integrations.legend")}</legend>
         ${this._checkboxRow("midiTrigger", settings.midiTrigger !== false, L("midiTrigger.label"), L("midiTrigger.hint"))}
         ${this._checkboxRow("aaSync", settings.aaSync !== false, L("aaSync.label"), L("aaSync.hint"))}
-        ${_autoFinisherAvailable ? this._selectRow("autoFinisherMode", finisherMode, finisherModeOptions, L("autoFinisherMode.label"), L("autoFinisherMode.hint")) : ""}
-        ${_autoFinisherAvailable ? this._checkboxRow("autoFinisherPromptGM", settings.autoFinisherPromptGM !== false, L("autoFinisherPromptGM.label"), L("autoFinisherPromptGM.hint")) : ""}
+        ${_autoFinisherAvailable ? this._checkboxRow("autoFinisher", autoFinisherEnabled, L("autoFinisher.label"), L("autoFinisher.hint")) : ""}
       </fieldset>
+      </div>
       <footer class="form-footer">
         <button type="button" class="form-btn btn-primary sweety-save-btn">
           <i class="fas fa-save" aria-hidden="true"></i>
@@ -7181,6 +7674,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         "enableRangedAnim",
         "enableSpellAnim",
         "enableCrit",
+        "enableCloseDodge",
         "combatOnly",
         "enableBars",
         "enableDarken",
@@ -7189,7 +7683,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         "enablePropDestruction",
         "midiTrigger",
         "aaSync",
-        "autoFinisherPromptGM"
+        "autoFinisher"
       ]) {
         const input = html.querySelector(`input[name="${key}"]`);
         if (input) setting[key] = (input as any).checked;
@@ -7197,11 +7691,9 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
       if (propRange) {
         setting.propDestructionChance = Math.max(5, Math.min(100, Number(propRange.value) || 40));
       }
-      const modeSelect = html.querySelector('select[name="autoFinisherMode"]') as any;
-      if (modeSelect) {
-        const mode = modeSelect.value;
-        setting.autoFinisherMode = (mode === "off" || mode === "prompt" || mode === "auto") ? mode : "prompt";
-        setting.autoFinisher = setting.autoFinisherMode === "auto";
+      if (_autoFinisherAvailable) {
+        setting.autoFinisherMode = setting.autoFinisher ? "auto" : "off";
+        delete setting.autoFinisherPromptGM;
       }
       game.settings.set("showstopper", "sAnimSettings", setting);
       this.close();
@@ -7242,6 +7734,7 @@ Hooks.once("init", () => {
       enableRangedAnim: true,
       enableSpellAnim: true,
       enableCrit: true,
+      enableCloseDodge: true,
       combatOnly: false,
       enableBars: true,
       enableDarken: true,
@@ -7251,29 +7744,37 @@ Hooks.once("init", () => {
       propDestructionChance: 40,
       midiTrigger: true,
       aaSync: true,
-      autoFinisher: false,
-      autoFinisherMode: "",
-      autoFinisherPromptGM: true
+      autoFinisher: true,
+      autoFinisherMode: "auto"
     }
   });
 
   registerSocketHandler("panToFitTokens", panToFitTokensLocal);
   registerSocketHandler("returnCameraToPosition", returnToPositionLocal);
   registerSocketHandler("attackShake", shakeLocal);
-  registerSocketHandler(ATTACK_SFX_SOCKET_HANDLER, playAttackSynthSfxLocal);
   registerSocketHandler(DARKEN_SOCKET_HANDLER, darkenSceneLocal);
   registerSocketHandler(UNDARKEN_SOCKET_HANDLER, (data) => {
     clearDarkenEffectLocal(data?.name ?? null);
   });
+  registerCloseDodgeHandlers();
   registerRemoteCueHandlers({
-    shake: (duration, strength) => shakeLocal({ duration, strength }),
-    sfx: (payload) => playAttackSynthSfxLocal(payload)
+    shake: (duration, strength) => shakeLocal({ duration, strength })
   });
 
   registerAPI("attacks", {
     /** Programmatic attack cinematic entry point: play({ attacker, target, attackState, item, delivery }). */
     play: playAttackAnimation,
+    isEnabled: () => shouldPlayAnimation(getAnimSettings()),
+    getSettings: () => ({ ...getAnimSettings() }),
     vfx: { ...ATTACK_VFX },
+    getVfx: () => ({ ...ATTACK_VFX }),
+    registerVfx(key: string, assetPath: string) {
+      if (!key || typeof key !== "string" || !assetPath || typeof assetPath !== "string") {
+        throw new Error("showstopper | attacks.registerVfx: key and assetPath strings are required");
+      }
+      ATTACK_VFX[key] = assetPath;
+      return assetPath;
+    },
     clearAARangedCache: clearRangedTimingCache,
     setAutoFinisherAvailable,
     hasAutoFinisher,
@@ -7303,6 +7804,7 @@ Hooks.on("canvasTearDown", () => {
   cinemaDepth = 0;
   cameraReturnGen++;
   clearDarkenEffectLocal();
+  resetAllCloseDodgeLayers();
   minimizedSheetsByToken.clear();
   for (const sheet of minimizedSheets) {
     try {
@@ -7392,66 +7894,17 @@ Hooks.on("dnd5e.postRollAttack", async (rolls, data) => {
     await waitForAATicket(token1.id, 90);
   }
 
-  await playAttackAnimation({ attacker: token1, target: token2, extraTargets, attackState, item, delivery });
+  await playAttackAnimation({ attacker: token1, target: token2, extraTargets, attackState, item, delivery, activity: subject });
 });
 
 Hooks.on("dnd5e.rollDamageV2", async (rolls, data) => {
   if (!isDnd5e()) return;
   const settings = getAnimSettings();
-  if (!shouldPlayAnimation(settings) || !aaSyncActive(settings) || !aaPlaysOnDamageCore()) return;
-
-  pruneExpiredDeferredHits();
-  if (!_deferredDamageHits.length) return;
+  if (!shouldPlayAnimation(settings) || midiTriggerActive(settings) || !aaSyncActive(settings) || !aaPlaysOnDamageCore()) return;
 
   const activity = data?.subject ?? null;
   const item = activity?.item ?? activity?.parent?.parent ?? null;
-  const attackerToken = resolveToken(
-    activity?.token ?? item?.parent?.getActiveTokens?.()?.[0] ?? activity?.actor?.getActiveTokens?.()?.[0]
-  );
-  const activityUuid = activity?.uuid ?? null;
-  const itemId = item?.id ?? null;
-
-  let idx = -1;
-  if (activityUuid) {
-    idx = _deferredDamageHits.findIndex((e) => e.activityUuid && e.activityUuid === activityUuid);
-  }
-  if (idx < 0 && attackerToken) {
-    if (itemId) {
-      idx = _deferredDamageHits.findIndex((e) => e.attackerId === attackerToken.id && e.itemId === itemId);
-    }
-    if (idx < 0) {
-      idx = _deferredDamageHits.findIndex((e) => e.attackerId === attackerToken.id);
-    }
-  }
-  if (idx < 0 && itemId) {
-    idx = _deferredDamageHits.findIndex((e) => e.itemId === itemId);
-  }
-  if (idx < 0) return;
-
-  const [entry] = _deferredDamageHits.splice(idx, 1);
-  let attackState = entry.attackState;
-  if (rolls?.[0] && detectCritical(rolls[0])) {
-    attackState = "crit";
-  }
-
-  // Allow AA's async `dnd5e.rollDamageV2` handler to finish registering its deferral ticket
-  const waitTokenId = attackerToken?.id ?? entry.attackerId;
-  if (waitTokenId) await waitForAATicket(waitTokenId, 90);
-
-  const attacker = attackerToken ?? resolveToken(entry.attackerId);
-  const target = resolveToken(entry.targetId);
-  if (!attacker || !target || attacker.id === target.id) {
-    if (attacker) flushUnclaimedAATicketsForToken(attacker.id);
-    return;
-  }
-
-  const resolvedExtras = Array.isArray(entry.extraTargets)
-    ? entry.extraTargets
-        .map((e) => ({ target: resolveToken(e.targetId), attackState: e.attackState }))
-        .filter((e) => Boolean(e.target && e.target.id !== attacker.id && e.target.id !== target.id))
-    : undefined;
-
-  await playAttackAnimation({ attacker, target, extraTargets: resolvedExtras, attackState, item: entry.item ?? item, delivery: entry.delivery });
+  await consumeDeferredDamageAttack({ activity, item, rolls, aaWaitMs: 90 });
 });
 
 Hooks.on("dnd5e.postUseActivity", async (activity) => {
@@ -7501,7 +7954,7 @@ Hooks.on("dnd5e.postUseActivity", async (activity) => {
 
   await enqueueTokenJob(token1.id, async () => {
     try {
-      playHealBuffSound(isHeal);
+      playHealBuffSound(isHeal, { aaHasPrimarySound: syncAA && itemHasPlayableAASound(item) });
       if (isTouchRange && resolvedTargets[0].id !== token1.id && mesh) {
         const pos = computePosBetween(token1, resolvedTargets[0]);
         await mesh.animate(token1, { x: pos.dX * pos.gridHalf, y: pos.dY * pos.gridHalf, scale: 0.04 }, { duration: 240, easing: "easeOutCubic" });

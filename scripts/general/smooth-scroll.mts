@@ -1347,10 +1347,12 @@ class SmoothScrollConfig extends HandlebarsApplicationMixin(ApplicationV2) {
 
     const tabBtns = el.querySelectorAll("[data-iv-tab]");
     const tabPanels = el.querySelectorAll("[data-iv-panel]");
+    const scrollBody = el.querySelector(".effect-settings-body");
     const setTab = (tab: string) => {
       this._activeTab = tab;
       tabBtns.forEach((b: any) => b.classList.toggle("active", b.dataset.ivTab === tab));
       tabPanels.forEach((p: any) => p.classList.toggle("hidden", p.dataset.ivPanel !== tab));
+      if (scrollBody) scrollBody.scrollTop = 0;
     };
     tabBtns.forEach((btn: any) => {
       btn.addEventListener("click", (ev: any) => {

@@ -1,4 +1,5 @@
 import { getEffectSettings, getEffectSetting } from './utils/effect-settings.mjs';
+import { getActorDisplayPortrait } from './utils/actor-intro-data.mjs';
 import { preloadAssets } from '../utils/preload.mjs';
 import { getSocket } from '../core/socket-manager.mjs';
 
@@ -70,8 +71,7 @@ const BUILTIN_LOCALIZATION_KEYS: Record<string, string> = {
   'tbc-ending': 'tbc',
   'directed-by-ending': 'directedBy',
   'michael-bay-ending': 'michaelBay',
-  'battle-stats-ending': 'battleStats',
-  'heroes-ending': 'heroes'
+  'battle-stats-ending': 'battleStats'
 };
 
 export class BaseEffect {
@@ -267,7 +267,7 @@ export class BaseEffect {
       const token = canvas?.tokens?.controlled?.[0];
       const actor = token?.actor;
       if (actor) {
-        const portrait = token.document?.texture?.src || actor.img;
+        const portrait = getActorDisplayPortrait(actor, token.document);
         if (portrait) images.push(portrait);
       }
     }
@@ -308,13 +308,13 @@ export class BaseEffect {
     if (!soundPath) return null;
 
     const finalVolume = volume ?? this.getSoundVolume();
+    if (!(finalVolume > 0)) return null;
 
     try {
-      const interfaceVolume = game.settings.get("core", "globalInterfaceVolume") ?? 0.5;
       const epoch = ++_soundEpoch;
       const sound = await foundry.audio.AudioHelper.play({
         src: soundPath,
-        volume: finalVolume * interfaceVolume,
+        volume: finalVolume,
         autoplay: true,
         loop: false
       }, false);
@@ -331,6 +331,25 @@ export class BaseEffect {
       console.warn(`showstopper | Failed to play sound for ${this.id}:`, error);
       return null;
     }
+  }
+
+  /** Smoothly fades out the active intro sound during overlay exit animation. */
+  static fadeOutIntroSound(duration = 400) {
+    _soundEpoch++;
+    const sound = _lastIntroSound;
+    _lastIntroSound = null;
+    if (!sound) return;
+    try {
+      if (duration > 0 && typeof sound.fade === 'function' && sound.playing) {
+        Promise.resolve(sound.fade(0, { duration }))
+          .catch(() => {})
+          .finally(() => {
+            try { sound.stop(); } catch { /* already stopped */ }
+          });
+        return;
+      }
+    } catch { /* fallback to immediate stop */ }
+    try { sound.stop(); } catch { /* already stopped */ }
   }
 
   /** Stops the active intro sound on overlay close, skip, or scene change. */

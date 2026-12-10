@@ -807,27 +807,36 @@ function snowDot(ctx, x, y, r, a) {
  */
 function snowPillow(ctx, rng, cx, cy, radius, _lobes = 5, _baseAlpha = 0.48) {
     const stretchA = rng.angle();
-    const stretchK = rng.range(0.06, 0.11);
-    // Smooth painterly wind-sculpted drift contour (clean low harmonics k=2..5, no ragged noise)
-    const baseWob = makeWobble(rng, [[2, 0.085], [3, 0.055], [4, 0.030], [5, 0.014]]);
+    const stretchK = rng.range(0.05, 0.11);
+    // Smooth painterly wind-sculpted drift contour (clean low harmonics k=2..5, no ragged angles)
+    const baseWob = makeWobble(rng, [[2, 0.065], [3, 0.040], [4, 0.020], [5, 0.008]]);
     const sharedWob = (a) => baseWob(a) + Math.cos(2 * (a - stretchA)) * stretchK;
-    // Wide silky dome feather (0.68..1.00 * R) so stacked 3D passes (ao -> bank -> terrace -> plateau -> crest)
-    // blend into ONE continuous, velvety, pillowy 3D mound with zero stair-stepped contour rings!
+    // Gentle windward/leeward crest offset (~2.5% of radius) so drifts read as natural wind-swept mounds
+    // without making any flank overly steep while keeping mass centered on the cursor.
+    const crestA = stretchA + rng.range(-0.5, 0.5);
+    const crestMax = radius * rng.range(0.015, 0.035);
+    const crestDx = Math.cos(crestA) * crestMax;
+    const crestDy = Math.sin(crestA) * crestMax;
+    // Full-radius continuous dome density profile (r = 1.00 -> 0.08 * radius):
+    // sin(t * PI/2)^2.15 keeps a gentle tapering foot and a true rounded ridge even when 2-3 brush
+    // stamps overlap along a stroke (eliminates flat tabletop pucks and steep cliff walls).
     ctx.fillStyle = '#ffffff';
-    const steps = 20;
+    const steps = 36;
+    let acc = 0;
     for (let s = 0; s < steps; s++) {
-        const t = s / (steps - 1); // 0 (outer rim 1.00) -> 1 (core 0.68)
-        const rMul = 1.00 - t * 0.32;
-        ctx.globalAlpha = 0.04 + t * t * 0.16;
+        const t = (s + 1) / steps; // 0 -> 1 from outer rim (1.00) to rounded crown (0.08)
+        const rMul = 1.00 - (s / (steps - 1)) * 0.92;
+        const target = Math.pow(Math.sin(t * Math.PI * 0.5), 2.15);
+        const stepA = acc < 0.999 ? Math.min(1, Math.max(0.004, (target - acc) / (1 - acc))) : 1;
+        acc = acc + stepA * (1 - acc);
+        const ox = cx + crestDx * (s / (steps - 1));
+        const oy = cy + crestDy * (s / (steps - 1));
+        ctx.globalAlpha = stepA;
         ctx.beginPath();
-        blobSubpath(ctx, cx, cy, radius * rMul, sharedWob, { points: 96, jitter: 0 });
+        blobSubpath(ctx, ox, oy, radius * rMul, sharedWob, { points: 96, jitter: 0 });
         ctx.fill();
     }
-    // Opaque velvety core (0..0.68 * radius)
     ctx.globalAlpha = 1;
-    ctx.beginPath();
-    blobSubpath(ctx, cx, cy, radius * 0.68, sharedWob, { points: 96, jitter: 0 });
-    ctx.fill();
 }
 /** Protective radial fade-out of the farthest corners of the 256×256 cell (r = 118..126) beyond the stamp. */
 function clipSnowCellRadius(ctx, cx = 128, cy = 128) {

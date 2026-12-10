@@ -8,15 +8,19 @@ import { pathToFileURL } from 'node:url';
 
 function fakeCtx2d() {
   const stub = () => {};
-  return {
+  const ctx = {
     fillStyle: '', strokeStyle: '', lineWidth: 1, lineCap: '',
-    fillRect: stub, beginPath: stub, arc: stub, fill: stub, stroke: stub,
+    globalCompositeOperation: 'source-over',
+    _ops: [],
+    fillRect: stub, beginPath: stub, arc: stub, stroke: stub,
+    fill() { ctx._ops.push({ op: 'fill', gco: ctx.globalCompositeOperation }); },
     moveTo: stub, lineTo: stub, closePath: stub,
     save: stub, restore: stub, clip: stub, translate: stub, scale: stub,
     drawImage: stub,
     createRadialGradient: () => ({ addColorStop: stub }),
     createLinearGradient: () => ({ addColorStop: stub })
   };
+  return ctx;
 }
 
 class FakeRect { constructor(x, y, w, h) { this.x = x; this.y = y; this.width = w; this.height = h; } }
@@ -28,8 +32,18 @@ class FakeTexture {
     this.width = this.frame?.width ?? 100;
     this.height = this.frame?.height ?? 100;
     this.valid = true;
+    // Only attach baseTexture when constructed from an actual canvas/source (e.g. PIXI.Texture.from(cv)).
+    if (a && typeof a === 'object' && !('source' in a)) {
+      this.baseTexture = {
+        resolution: 1,
+        resource: { source: a },
+        _updates: 0,
+        update() { this._updates++; }
+      };
+    }
   }
-  static from() { return new FakeTexture(); }
+  destroy() { this.destroyed = true; }
+  static from(src) { return new FakeTexture(src); }
 }
 
 class FakeObservable {
@@ -126,6 +140,8 @@ const fakeDocument = {
     if (tag !== 'canvas') return { style: {}, classList: { add: stub, remove: stub }, remove: stub, appendChild: stub };
     return { width: 0, height: 0, getContext: () => fakeCtx2d() };
   },
+  getElementById: () => null,
+  querySelector: () => null,
   body: { appendChild: stub, removeChild: stub }
 };
 function stub() {}
@@ -208,10 +224,19 @@ const strings = new Map([
   ['showstopper.cut-ins.ui.comingSoon', 'soon']
 ]);
 // "Fatality" caption localization keys: smoke also exercises the caption() path
-for (const key of ['slashing', 'piercing', 'fire', 'cold', 'thunder',
-  'force', 'soul', 'glitch', 'singularity',
-  'smite', 'blackhole', 'starward',
-  'executioner', 'flurry', 'volley', 'deadeye', 'buckshot', 'sniper', 'fall']) {
+for (const key of [
+  'slashing', 'starward', 'sword-cross', 'sword-judgment', 'sword-sever',
+  'flurry', 'dagger-backstab', 'dagger-eviscerate',
+  'executioner', 'axe-behead', 'axe-cleave',
+  'piercing', 'fall',
+  'thrown-impale', 'thrown-barrage',
+  'volley', 'bow-pierce', 'bow-rain',
+  'deadeye', 'pistol-ricochet', 'pistol-gunfu',
+  'buckshot', 'sniper', 'rifle-burst',
+  'fire', 'cold', 'lightning', 'thunder', 'acid', 'poison',
+  'force', 'smite', 'soul', 'singularity',
+  'blackhole', 'glitch'
+]) {
   strings.set(`showstopper.cut-ins.finisher.${key}.caption`, 'FINISHED');
 }
 globalThis.game = {
@@ -228,11 +253,17 @@ globalThis.Hooks = {
   on: (name, fn) => {
     if (!hookListeners.has(name)) hookListeners.set(name, []);
     hookListeners.get(name).push(fn);
+    return fn;
   },
   once: stub,
-  off: stub,
+  off: (name, fn) => {
+    const arr = hookListeners.get(name);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  },
   callAll: (name, ...args) => {
-    for (const fn of hookListeners.get(name) ?? []) fn(...args);
+    for (const fn of [...(hookListeners.get(name) ?? [])]) fn(...args);
   }
 };
 globalThis.foundry = {
@@ -320,7 +351,7 @@ if (hasPlus) {
   const allEndings = effectRegistry.getByCategory('endings').length;
   const allFinishers = effectRegistry.getByCategory('finishers').length;
   console.log(`with showstopper-plus: intros=${allIntros} openings=${allOpenings} endings=${allEndings} finishers=${allFinishers}`);
-  if (allIntros !== 11 || allOpenings !== 2 || allEndings !== 5 || allFinishers !== 19) {
+  if (allIntros !== 11 || allOpenings !== 4 || allEndings !== 7 || allFinishers !== 36) {
     console.error('FAIL: unexpected Plus effect counts');
     process.exit(1);
   }
@@ -344,7 +375,7 @@ if (hasPlus) {
   syntheticFinisherRegistered = true;
 }
 
-const expectedFinishers = hasPlus ? 19 : 1;
+const expectedFinishers = hasPlus ? 36 : 1;
 const classes = effectRegistry.getByCategory('finishers');
 console.log('finishers:', classes.length);
 if (classes.length < expectedFinishers) { console.error(`FAIL: expected ${expectedFinishers}`); process.exit(1); }
@@ -353,7 +384,9 @@ let failures = 0;
 
 // Background frame pump: the ticker must spin concurrently with choreography,
 // just like rAF in a browser (runner timers/tweens live on the ticker)
+let pumpPaused = false;
 const pump = setInterval(() => {
+  if (pumpPaused) return;
   for (const fn of [...tickers]) fn({ deltaMS: 16 });
 }, 2);
 
@@ -491,85 +524,126 @@ for (const cls of classes) {
   }
 }
 
-/* Weapon-specific finisher matching checks (`starward-finisher`: all swords EXCEPT two-handed) */
+/* Weapon-specific finisher matching checks across all 8 weapon families (36 finishers) */
 if (hasPlus) {
   try {
-    const starward = classes.find(c => c.id === 'starward-finisher');
-    if (!starward) throw new Error('starward-finisher not registered');
-    if (starward.damageType !== null) throw new Error(`expected damageType=null, got ${starward.damageType}`);
-
-    const positive = [
-      { baseItem: 'shortsword', props: ['fin', 'lgt'], name: 'Shortsword' },
-      { baseItem: 'longsword', props: ['ver'], name: 'Longsword' },
-      { baseItem: 'rapier', props: ['fin'], name: 'Rapier' },
-      { baseItem: 'scimitar', props: ['fin', 'lgt'], name: 'Scimitar' },
-      { baseItem: 'katana', props: ['fin', 'ver'], name: 'Katana' },
-      { baseItem: 'sabre', props: ['fin'], name: 'Sabre' },
-      { baseItem: 'knightlySword', props: ['ver'], name: 'Knightly Sword' },
-      { baseItem: '', typeValue: 'martialM', props: [], name: 'Клинок Зари' }
-    ];
-    for (const w of positive) {
-      if (!starward.matchesWeapon(w)) {
-        throw new Error(`expected starward.matchesWeapon=true for ${JSON.stringify(w)}`);
-      }
-    }
-
-    const negative = [
-      { baseItem: 'greatsword', props: ['hvy', 'two'], name: 'Greatsword' },
-      { baseItem: 'claymore', props: ['hvy', 'two'], name: 'Claymore' },
-      { baseItem: 'doubleBlade', props: ['two'], name: 'Double-Bladed Scimitar' },
-      { baseItem: 'longsword', props: ['two', 'mgc'], name: 'Heavy Two-Handed Longsword' },
-      { baseItem: 'dagger', props: ['fin', 'lgt', 'thr'], name: 'Dagger' },
-      { baseItem: 'battleaxe', props: ['ver'], name: 'Battleaxe' },
-      { baseItem: 'longbow', typeValue: 'martialR', props: ['amm', 'two'], name: 'Longbow' },
-      { baseItem: '', typeValue: 'martialM', props: [], name: 'Двуручный меч +1' }
-    ];
-    for (const w of negative) {
-      if (starward.matchesWeapon(w)) {
-        throw new Error(`expected starward.matchesWeapon=false for ${JSON.stringify(w)}`);
-      }
-    }
-
+    const { getThrownWeaponKind } = await import(`${root}/plus/scripts/cut-ins/finishers/weapon-match.mjs`);
     const api = globalThis.showstopper?.finishers;
-    const byLongsword = api?.getByWeapon?.({ baseItem: 'longsword', props: ['ver'] }) ?? [];
-    const byGreatsword = api?.getByWeapon?.({ baseItem: 'greatsword', props: ['two', 'hvy'] }) ?? [];
-    const byGreataxe = api?.getByWeapon?.({ baseItem: 'greataxe', props: ['two', 'hvy'] }) ?? [];
-    const byDagger = api?.getByWeapon?.({ baseItem: 'dagger', props: ['fin', 'lgt', 'thr'] }) ?? [];
-    const byHandaxe = api?.getByWeapon?.({ baseItem: 'handaxe', props: ['lgt', 'thr'] }) ?? [];
-    const byLongbow = api?.getByWeapon?.({ baseItem: 'longbow', typeValue: 'martialR', props: ['amm', 'hvy', 'two'] }) ?? [];
-    const byCrossbow = api?.getByWeapon?.({ baseItem: 'heavycrossbow', typeValue: 'martialR', props: ['amm', 'hvy', 'lod', 'two'] }) ?? [];
-    const byPistol = api?.getByWeapon?.({ baseItem: 'pistol', typeValue: 'martialR', props: ['amm', 'lod'] }) ?? [];
-    const byRevolver = api?.getByWeapon?.({ baseItem: 'revolver', typeValue: 'martialR', props: ['amm', 'rel'] }) ?? [];
-    const byShotgun = api?.getByWeapon?.({ baseItem: 'shotgun', typeValue: 'martialR', props: ['amm', 'two'] }) ?? [];
-    const byBlunderbuss = api?.getByWeapon?.({ baseItem: 'blunderbuss', typeValue: 'martialR', props: ['amm', 'two'] }) ?? [];
-    const byRifle = api?.getByWeapon?.({ baseItem: 'huntingRifle', typeValue: 'martialR', props: ['amm', 'two'] }) ?? [];
-    const byMusket = api?.getByWeapon?.({ baseItem: 'musket', typeValue: 'martialR', props: ['amm', 'lod', 'two'] }) ?? [];
 
-    if (byLongsword[0]?.id !== 'starward-finisher' || !byLongsword.some(f => f.id === 'flurry-finisher')) {
-      throw new Error(`longsword priority mismatch: ${byLongsword.map(f => f.id).join(',')}`);
+    const SWORD_POOL = ['slashing-finisher', 'starward-finisher', 'sword-cross-finisher', 'sword-judgment-finisher', 'sword-sever-finisher'];
+    const FAST_BLADE_POOL = ['flurry-finisher', 'dagger-backstab-finisher', 'dagger-eviscerate-finisher'];
+    const AXE_POOL = ['executioner-finisher', 'axe-behead-finisher', 'axe-cleave-finisher'];
+    const THROWN_POOL = ['thrown-impale-finisher', 'thrown-barrage-finisher'];
+    const BOW_POOL = ['volley-finisher', 'bow-pierce-finisher', 'bow-rain-finisher'];
+    const PISTOL_POOL = ['deadeye-finisher', 'pistol-ricochet-finisher', 'pistol-gunfu-finisher'];
+    const SHOTGUN_POOL = ['buckshot-finisher'];
+    const RIFLE_POOL = ['sniper-finisher', 'rifle-burst-finisher'];
+
+    const assertExactPool = (label, weapon, expected) => {
+      const actual = (api?.getByWeapon?.(weapon) ?? []).map(f => f.id);
+      const aSorted = [...actual].sort().join(',');
+      const eSorted = [...expected].sort().join(',');
+      if (aSorted !== eSorted) {
+        throw new Error(`${label} pool mismatch: expected [${eSorted}], got [${aSorted}]`);
+      }
+    };
+
+    // 5 swords: 1H, versatile, finesse, and 2H swords all match the 5-sword pool
+    for (const [label, w] of [
+      ['shortsword', { baseItem: 'shortsword', props: ['fin', 'lgt'] }],
+      ['longsword', { baseItem: 'longsword', props: ['ver'] }],
+      ['rapier', { baseItem: 'rapier', props: ['fin'] }],
+      ['scimitar', { baseItem: 'scimitar', props: ['fin', 'lgt'] }],
+      ['katana', { baseItem: 'katana', props: ['fin', 'ver'] }],
+      ['greatsword', { baseItem: 'greatsword', props: ['hvy', 'two'] }],
+      ['claymore', { baseItem: 'claymore', props: ['hvy', 'two'] }]
+    ]) {
+      assertExactPool(label, w, SWORD_POOL);
     }
-    if (byGreatsword[0]?.id !== 'executioner-finisher' || byGreatsword.some(f => f.id === 'starward-finisher' || f.id === 'flurry-finisher')) {
-      throw new Error(`greatsword mismatch: ${byGreatsword.map(f => f.id).join(',')}`);
+
+    // 3 fast blades: daggers & generic finesse/light melee (non-sword, non-axe, non-thrown)
+    for (const [label, w] of [
+      ['dagger', { baseItem: 'dagger', props: ['fin', 'lgt', 'thr'] }],
+      ['kukri', { baseItem: 'kukri', props: ['fin', 'lgt'] }],
+      ['finesseTag', { baseItem: '', typeValue: 'martialM', props: ['fin'] }],
+      ['lightTag', { baseItem: '', typeValue: 'simpleM', props: ['lgt'] }]
+    ]) {
+      assertExactPool(label, w, FAST_BLADE_POOL);
     }
-    if (byGreataxe[0]?.id !== 'executioner-finisher') {
-      throw new Error(`greataxe mismatch: ${byGreataxe.map(f => f.id).join(',')}`);
+
+    // 3 axes: battleaxe, greataxe, melee handaxe, halberd
+    for (const [label, w] of [
+      ['battleaxe', { baseItem: 'battleaxe', typeValue: 'martialM', props: ['ver'] }],
+      ['greataxe', { baseItem: 'greataxe', props: ['two', 'hvy'] }],
+      ['handaxe', { baseItem: 'handaxe', props: ['lgt', 'thr'] }],
+      ['halberd', { baseItem: 'halberd', props: ['hvy', 'rch', 'two'] }]
+    ]) {
+      assertExactPool(label, w, AXE_POOL);
     }
-    if (byDagger[0]?.id !== 'flurry-finisher' || byHandaxe[0]?.id !== 'flurry-finisher') {
-      throw new Error(`1H/dual mismatch: dagger=${byDagger.map(f => f.id)} handaxe=${byHandaxe.map(f => f.id)}`);
+
+    // Heavy non-sword non-axe two-handed melee -> executioner-finisher
+    assertExactPool('twoHandTag', { baseItem: '', typeValue: 'martialM', props: ['two'] }, ['executioner-finisher']);
+    assertExactPool('heavyTag', { baseItem: '', typeValue: 'martialM', props: ['hvy'] }, ['executioner-finisher']);
+
+    // Generic piercing melee (spear) & plain bludgeoning (mace)
+    assertExactPool('meleeSpear', { baseItem: 'spear', typeValue: 'simpleM', props: ['thr', 'ver'] }, ['piercing-finisher']);
+    assertExactPool('mace', { baseItem: 'mace', typeValue: 'simpleM', props: [] }, []);
+
+    // 2 thrown: thrown attackMode overrides melee predicates; inherently thrown weapons always match thrown
+    for (const [label, w, expectedKind] of [
+      ['thrownHandaxe', { baseItem: 'handaxe', props: ['lgt', 'thr'], attackMode: 'thrown' }, 'axe'],
+      ['thrownDagger', { baseItem: 'dagger', props: ['fin', 'lgt', 'thr'], attackMode: 'thrown' }, 'dagger'],
+      ['thrownSpear', { baseItem: 'spear', props: ['thr', 'ver'], attackMode: 'thrown' }, 'spear'],
+      ['javelin', { baseItem: 'javelin', props: ['thr'] }, 'javelin'],
+      ['dart', { baseItem: 'dart', typeValue: 'simpleR', props: ['fin', 'thr'] }, 'dart'],
+      ['thrownTrident', { baseItem: 'trident', props: ['thr', 'ver'], isThrown: true }, 'trident'],
+      ['thrownHammer', { baseItem: 'lighthammer', props: ['lgt', 'thr'], attackMode: 'thrown' }, 'hammer'],
+      ['shuriken', { baseItem: 'shuriken', props: ['thr'] }, 'shuriken']
+    ]) {
+      assertExactPool(label, w, THROWN_POOL);
+      const kind = getThrownWeaponKind(w);
+      if (kind !== expectedKind) {
+        throw new Error(`getThrownWeaponKind(${label}) expected '${expectedKind}', got '${kind}'`);
+      }
     }
-    if (byLongbow[0]?.id !== 'volley-finisher' || byLongbow.some(f => f.id === 'executioner-finisher') || byCrossbow[0]?.id !== 'volley-finisher') {
-      throw new Error(`bow/crossbow mismatch: bow=${byLongbow.map(f => f.id)} xbow=${byCrossbow.map(f => f.id)}`);
+
+    // 3 bows/crossbows
+    for (const [label, w] of [
+      ['longbow', { baseItem: 'longbow', typeValue: 'martialR', props: ['amm', 'hvy', 'two'] }],
+      ['heavycrossbow', { baseItem: 'heavycrossbow', typeValue: 'martialR', props: ['amm', 'hvy', 'lod', 'two'] }],
+      ['bowTag', { baseItem: '', typeValue: 'martialR', props: ['amm', 'two'] }]
+    ]) {
+      assertExactPool(label, w, BOW_POOL);
     }
-    if (byPistol[0]?.id !== 'deadeye-finisher' || byRevolver[0]?.id !== 'deadeye-finisher') {
-      throw new Error(`pistol mismatch: ${byPistol.map(f => f.id)} / ${byRevolver.map(f => f.id)}`);
+
+    // 3 pistols
+    for (const [label, w] of [
+      ['pistol', { baseItem: 'pistol', typeValue: 'martialR', props: ['amm', 'lod', 'fir'] }],
+      ['revolver', { baseItem: 'revolver', typeValue: 'martialR', props: ['amm', 'rel'] }],
+      ['pistolTag', { baseItem: '', typeValue: 'martialR', props: ['fir', 'amm'] }]
+    ]) {
+      assertExactPool(label, w, PISTOL_POOL);
     }
-    if (byShotgun[0]?.id !== 'buckshot-finisher' || byBlunderbuss[0]?.id !== 'buckshot-finisher' || byShotgun.some(f => f.id === 'executioner-finisher')) {
-      throw new Error(`shotgun mismatch: ${byShotgun.map(f => f.id)} / ${byBlunderbuss.map(f => f.id)}`);
+
+    // 1 shotgun
+    for (const [label, w] of [
+      ['shotgun', { baseItem: 'shotgun', typeValue: 'martialR', props: ['amm', 'two', 'fir'] }],
+      ['blunderbuss', { baseItem: 'blunderbuss', typeValue: 'martialR', props: ['amm', 'two'] }],
+      ['scatterTag', { baseItem: '', typeValue: 'martialR', props: ['fir', 'sct', 'two'] }]
+    ]) {
+      assertExactPool(label, w, SHOTGUN_POOL);
     }
-    if (byRifle[0]?.id !== 'sniper-finisher' || byMusket[0]?.id !== 'sniper-finisher' || byRifle.some(f => f.id === 'executioner-finisher')) {
-      throw new Error(`rifle mismatch: ${byRifle.map(f => f.id)} / ${byMusket.map(f => f.id)}`);
+
+    // 2 rifles
+    for (const [label, w] of [
+      ['huntingRifle', { baseItem: 'huntingRifle', typeValue: 'martialR', props: ['amm', 'two', 'fir'] }],
+      ['musket', { baseItem: 'musket', typeValue: 'martialR', props: ['amm', 'lod', 'two'] }],
+      ['rifleTag', { baseItem: '', typeValue: 'martialR', props: ['fir', 'two'] }]
+    ]) {
+      assertExactPool(label, w, RIFLE_POOL);
     }
-    console.log('OK   weapon-matching          all 7 weapon families match cleanly with strict priority');
+
+    console.log('OK   weapon-matching          all 8 weapon families & thrown kinds match cleanly by D&D 5e tags');
 
     // Massive fall-damage instant-death check (`curHP + maxHP`, respecting temp HP & dnd5e falling markers)
     const { isInstantFallKill, damagesHaveFalling, rollsHaveFalling, FALL_FINISHER_ID } = await import(`${root}/plus/scripts/animations/auto-finisher.mjs`);
@@ -642,134 +716,6 @@ if (hasPlus) {
 
 if (syntheticFinisherRegistered) {
   mod.unregisterFinisher('ci-synthetic-finisher');
-}
-
-/* REGRESSION for SHADER OVERLAYS (frozenTint + 7 SHADER_EFFECTS modes):
-   syncToken builds/switches/removes PIXI.Filter with the matching uMode, and
-   resolveTokenShaderEffect detects flags and active status effects. */
-{
-  const { SHADER_EFFECTS, SHADER_EFFECT_IDS, resolveTokenShaderEffect, syncToken } = await import(`${root}/scripts/cut-ins/finishers/token-shaders.mjs`);
-  try {
-    if (SHADER_EFFECT_IDS.length !== 7) throw new Error(`expected 7 shader effects, got ${SHADER_EFFECT_IDS.length}`);
-    for (const removed of ['spectral', 'magma', 'prismatic', 'poisoned', 'shocked']) {
-      if (removed in SHADER_EFFECTS) throw new Error(`${removed} should be removed`);
-    }
-    const flags = {};
-    token.document.flags = { showstopper: flags };
-    token.document.getFlag = (ns, k) => (ns === 'showstopper' ? flags[k] : undefined);
-
-    // 1. frozenTint backward compatibility
-    flags.frozenTint = '#ffffff';
-    if (resolveTokenShaderEffect(token) !== 'frozen') throw new Error('frozenTint did not resolve to frozen');
-    syncToken(token);
-    const child0 = token.mesh.children.find(c => c.name === 'showstopperShader');
-    if (!child0) throw new Error('frozen overlay container not attached');
-
-    // 2. All 7 modes via shaderEffect
-    delete flags.frozenTint;
-    for (const id of SHADER_EFFECT_IDS) {
-      flags.shaderEffect = id;
-      if (resolveTokenShaderEffect(token) !== id) throw new Error(`shaderEffect=${id} not resolved`);
-      syncToken(token);
-      const cont = token.mesh.children.find(c => c.name === 'showstopperShader');
-      const spr = cont?.children?.[0];
-      const uMode = spr?.filters?.[0]?.uniforms?.uMode;
-      if (uMode !== SHADER_EFFECTS[id].mode) throw new Error(`mode mismatch for ${id}: ${uMode}`);
-    }
-
-    // 3. Auto-detect strictly by status ID on an ActiveEffect (a spell name like "Fire Shield" must not match)
-    delete flags.shaderEffect;
-    token.actor = {
-      effects: [
-        { disabled: false, statuses: new Set(), name: 'Огненный щит (Fire Shield)' },
-        { disabled: false, statuses: new Set(['fire']), name: 'Горение' }
-      ]
-    };
-    if (resolveTokenShaderEffect(token) !== null) {
-      throw new Error('effect matched by name or non-strict status ID');
-    }
-    token.actor = { effects: [{ disabled: false, statuses: new Set(['petrified']), name: ' Произвольное имя ' }] };
-    if (resolveTokenShaderEffect(token) !== 'petrified') throw new Error('status petrified did not auto-resolve');
-    syncToken(token);
-
-    // 4. Detaching the overlay
-    token.actor = null;
-    syncToken(token);
-    if (token.mesh.children.some(c => c.name === 'showstopperShader')) {
-      throw new Error('overlay was not detached after clearing flags/statuses');
-    }
-
-    // 5. Native integration with TokenRing / ring.effects (analogous to Spectral Pulse 0x10)
-    const {
-      RING_SHADER_MODE_SHIFT,
-      RING_SHADER_STATE_MASK,
-      patchRingShaderClass,
-      installRingShaderIntegration
-    } = await import(`${root}/scripts/cut-ins/finishers/token-shaders.mjs`);
-    class StubRingShader {
-      static _batchFragmentShader = `
-        const uint STATE_COLOR_OVER_SUBJECT = 0x20U;
-        vec4 colorizeTokenRing(in vec4 tokenRing, in float dist) { return tokenRing; }
-        vec4 processTokenColor(in vec4 finalColor) {
-          if ( !hasState(STATE_INVISIBLE) ) return finalColor;
-          return finalColor;
-        }
-        vec4 _main() {
-          vec2 scaledDistVec = vec2(0.0);
-          float rectangularMask = 1.0;
-          vec4 processedColor = processTokenColor(vec4(1.0));
-          vec4 blendedResult = processedColor * rectangularMask;
-          vec4 result;
-          result = blendedResult * vColor.a;
-          return result;
-        }
-      `;
-    }
-    class StubTokenRing {
-      constructor(t) { this.token = t; this.effects = 0x01 | 0x10 | 0x40; }
-      configureVisuals() { this.effects = 0x01 | 0x10 | 0x40; }
-    }
-    globalThis.foundry.canvas = {
-      placeables: { tokens: { TokenRing: StubTokenRing } },
-      rendering: { shaders: { TokenRingSamplerShader: StubRingShader } }
-    };
-    installRingShaderIntegration();
-    if (!patchRingShaderClass(StubRingShader)) throw new Error('patchRingShaderClass returned false');
-    for (const marker of ['STATE_COLOR_OVER_SUBJECT', 'rectangularMask', 'colorizeTokenRing', 'STATE_INVISIBLE', 'ssApplyTokenShader(blendedResult, processedColor.a, scaledDistVec, rectangularMask)']) {
-      if (!StubRingShader._batchFragmentShader.includes(marker)) {
-        throw new Error(`patched shader missing marker ${marker}`);
-      }
-    }
-    token.hasDynamicRing = true;
-    token.ring = new StubTokenRing(token);
-    for (const id of SHADER_EFFECT_IDS) {
-      flags.shaderEffect = id;
-      syncToken(token);
-      if (token.mesh.children.some(c => c.name === 'showstopperShader')) {
-        throw new Error(`ring token should not attach child sprite for ${id}`);
-      }
-      // Lower bits (0x01 ENABLED | 0x10 INVISIBILITY Spectral Pulse | 0x40 TOP_LAYER) must be preserved
-      if ((token.ring.effects & 0x51) !== 0x51) {
-        throw new Error(`ring.effects lower bits clobbered for ${id}: 0x${token.ring.effects.toString(16)}`);
-      }
-      const modeBits = (token.ring.effects >> RING_SHADER_MODE_SHIFT) & 0xF;
-      if (modeBits !== SHADER_EFFECTS[id].mode + 1) {
-        throw new Error(`ring.effects mode bits mismatch for ${id}: got ${modeBits}`);
-      }
-    }
-    delete flags.shaderEffect;
-    syncToken(token);
-    if ((token.ring.effects & RING_SHADER_STATE_MASK) !== 0 || (token.ring.effects & 0x51) !== 0x51) {
-      throw new Error(`ring.effects not cleanly cleared: 0x${token.ring.effects.toString(16)}`);
-    }
-    token.hasDynamicRing = false;
-    token.ring = null;
-
-    console.log(`OK   shader-overlays        ${SHADER_EFFECT_IDS.length} modes + native TokenRing (ring.effects)`);
-  } catch (e) {
-    failures++;
-    console.error('FAIL shader-overlays:', e.message);
-  }
 }
 
 // 7) Public Extension API: declarative intros/openings/endings/finishers + custom categories + playActorIntro
@@ -876,6 +822,2590 @@ if (syntheticFinisherRegistered) {
   } catch (e) {
     failures++;
     console.error('FAIL extension-api:', e.message);
+  }
+}
+
+// 8) Regressions for audit fixes: photosensitiveMode, empty-fade skip, bloodDisabled/color helpers,
+//    natural/unarmed exclusion, elemental auto-match priority, unique icons, and piercing lockRotation
+{
+  try {
+    const { FinisherRunner, Ease } = await import(`${root}/scripts/cut-ins/finishers/finisher-engine.mjs`);
+    const { sequencerShake } = await import(`${root}/scripts/cut-ins/finishers/finisher-integrations.mjs`);
+
+    // 8a. photosensitiveMode suppresses screenFlash, shake, and sequencerShake
+    globalThis.canvas.photosensitiveMode = true;
+    try {
+      const r = new FinisherRunner({ effectId: 'photo-test', token, options: { intensity: 1, camera: false } });
+      try {
+        const sf = r.screenFlash({ color: '#ffffff', duration: 200, peak: 0.6 });
+        if (sf !== null) throw new Error('screenFlash must return null in photosensitiveMode');
+        r.shake({ duration: 200, strength: 25 });
+        if (r._shake) throw new Error('shake must be suppressed in photosensitiveMode');
+      } finally {
+        r._halt();
+      }
+      if (sequencerShake({ duration: 200, strength: 20 }) !== false) {
+        throw new Error('sequencerShake must return false in photosensitiveMode');
+      }
+    } finally {
+      globalThis.canvas.photosensitiveMode = false;
+    }
+
+    // 8b. Empty 450ms fade skip when all capture sprites already have alpha <= 0.01
+    //     (both direct children AND sprites wrapped inside nested PIXI.Containers)
+    {
+      const r = new FinisherRunner({ effectId: 'fade-skip-test', token, options: { intensity: 1, camera: false } });
+      await r.run(async ctx => {
+        const cap = ctx.capture({ cols: 2, rows: 2 });
+        const wrap = new PIXI.Container();
+        cap?.eachTile(t => {
+          if (t.sprite) {
+            t.sprite.alpha = 0;
+            wrap.addChild(t.sprite);
+          }
+        });
+        cap?.container.addChild(wrap);
+      });
+      if (r.clock >= 300) {
+        throw new Error(`expected empty nested-container fade to be skipped (<300ms), got clock=${r.clock}ms`);
+      }
+    }
+
+    // 8b2. TokenCapture.ghost({ circular: true }) Canvas2D radial mask + HiDPI resolution + no double-flip
+    {
+      const ops = [];
+      const origCreate = globalThis.document.createElement;
+      const origScaleX = token.document.texture.scaleX;
+      const origBT = token.mesh.texture.baseTexture;
+      const origFrame = token.mesh.texture.frame;
+      try {
+        token.document.texture.scaleX = -1;
+        token.mesh.texture.baseTexture = {
+          resolution: 2,
+          resource: { source: { naturalWidth: 200, naturalHeight: 200, width: 200, height: 200 } }
+        };
+        token.mesh.texture.frame = new FakeRect(10, 20, 80, 80);
+        globalThis.document.createElement = (tag) => {
+          if (tag !== 'canvas') return origCreate(tag);
+          const cv = {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              ...fakeCtx2d(),
+              set globalCompositeOperation(v) { ops.push(['gco', v]); },
+              scale(x, y) { ops.push(['scale', x, y]); },
+              drawImage(...args) { ops.push(['drawImage', ...args.slice(1)]); },
+              createRadialGradient(...args) { ops.push(['radial', ...args]); return { addColorStop: stub }; }
+            })
+          };
+          return cv;
+        };
+        const r = new FinisherRunner({ effectId: 'ghost-mask-test', token, options: { intensity: 1, camera: false } });
+        let ghostSprite = null;
+        await r.run(async ctx => {
+          const cap = ctx.capture({ cols: 2, rows: 2 });
+          ghostSprite = cap?.ghost({ tint: 0xbbeeff, alpha: 0.8, circular: true });
+          cap?.eachTile(t => { if (t.sprite) t.sprite.alpha = 0; });
+        });
+        if (!ghostSprite) throw new Error('circular ghost returned null');
+        if (ghostSprite.scale.x < 0) throw new Error('circular ghost double-flipped scale.x after Canvas2D flip');
+        const drawOp = ops.find(o => o[0] === 'drawImage');
+        if (!drawOp || drawOp[1] !== 20 || drawOp[2] !== 40 || drawOp[3] !== 160 || drawOp[4] !== 160) {
+          throw new Error(`circular ghost did not scale frame by baseTexture.resolution: ${JSON.stringify(drawOp)}`);
+        }
+        if (!ops.some(o => o[0] === 'gco' && o[1] === 'destination-in')) {
+          throw new Error('circular ghost did not apply destination-in radial mask');
+        }
+        if (!ghostSprite.texture?.destroyed) {
+          throw new Error('circular ghost masked texture was not destroyed on cleanup');
+        }
+      } finally {
+        globalThis.document.createElement = origCreate;
+        token.document.texture.scaleX = origScaleX;
+        token.mesh.texture.baseTexture = origBT;
+        token.mesh.texture.frame = origFrame;
+      }
+    }
+
+    if (hasPlus) {
+      // 8c. Unique icons across all 36 built-in Plus finishers
+      const icons = new Map();
+      for (const cls of classes) {
+        if (icons.has(cls.icon)) {
+          throw new Error(`duplicate finisher icon '${cls.icon}' on ${icons.get(cls.icon)} and ${cls.id}`);
+        }
+        icons.set(cls.icon, cls.id);
+      }
+      if (icons.size !== 36) {
+        throw new Error(`expected 36 unique finisher icons, got ${icons.size}`);
+      }
+
+      // 8d. bloodDisabled & non-red blood helpers
+      const {
+        isBloodDisabled,
+        resolveTokenBloodPalette,
+        bloodParticleTints,
+        jb2aBloodSplash,
+        jb2aBloodImpact
+      } = await import(`${root}/plus/scripts/cut-ins/finishers/helpers.mjs`);
+
+      const bloodlessTok = {
+        document: {
+          flags: { showstopper: { bloodDisabled: true } },
+          getFlag: (ns, k) => (ns === 'showstopper' && k === 'bloodDisabled' ? true : undefined)
+        }
+      };
+      if (!isBloodDisabled(bloodlessTok)) throw new Error('isBloodDisabled did not detect bloodDisabled=true');
+      const palOff = resolveTokenBloodPalette(bloodlessTok);
+      if (!palOff.disabled) throw new Error('palette.disabled should be true');
+      if (jb2aBloodSplash(palOff, { at: { x: 0, y: 0 } }) !== null) {
+        throw new Error('jb2aBloodSplash must return null when bloodDisabled');
+      }
+      const impOff = jb2aBloodImpact(palOff, { at: { x: 0, y: 0 } });
+      if (impOff.file.includes('dark_red')) {
+        throw new Error(`jb2aBloodImpact leaked red clip when bloodDisabled: ${impOff.file}`);
+      }
+      const tintsOff = bloodParticleTints(palOff);
+      if (tintsOff.includes(palOff.base)) {
+        throw new Error('bloodParticleTints must not emit blood.base when bloodDisabled');
+      }
+
+      // Non-red blood (e.g. green ooze) uses grey splash + hex6 tint
+      const origBlood = globalThis.showstopper.blood;
+      try {
+        globalThis.showstopper.blood = { tokenColor: () => ({ r: 40, g: 210, b: 60, a: 0.9 }) };
+        const greenPal = resolveTokenBloodPalette({ document: {} });
+        if (greenPal.isRed || greenPal.hex6 !== '#28d23c') {
+          throw new Error(`green blood palette mismatch: ${JSON.stringify(greenPal)}`);
+        }
+        const greenSplash = jb2aBloodSplash(greenPal, { side: true });
+        if (!greenSplash || greenSplash.file !== 'jb2a.liquid.splash_side.grey' || greenSplash.tint !== '#28d23c') {
+          throw new Error(`non-red JB2A splash mismatch: ${JSON.stringify(greenSplash)}`);
+        }
+      } finally {
+        globalThis.showstopper.blood = origBlood;
+      }
+
+      // 8e. Natural/unarmed/improvised attacks must NOT match blade-based FlurryFinisher
+      const { isOneHandedOrDualMelee } = await import(`${root}/plus/scripts/cut-ins/finishers/weapon-match.mjs`);
+      for (const nonBlade of [
+        { typeValue: 'natural', name: 'Claw' },
+        { typeValue: 'unarmed', name: 'Unarmed Strike' },
+        { typeValue: 'improv', name: 'Broken Bottle' }
+      ]) {
+        if (isOneHandedOrDualMelee(nonBlade)) {
+          throw new Error(`non-blade weapon matched flurry: ${JSON.stringify(nonBlade)}`);
+        }
+      }
+
+      // 8f. Strict weapon priority over elemental/magical damage overlays, anti-repeat randomized
+      //     pool selection, and 1-to-1 sequential magic finisher mapping for all 10 non-physical types.
+      const { _pickAutoFinisherId, rankFinishersForDamage } = await import(`${root}/plus/scripts/animations/auto-finisher.mjs`);
+      const swordSet = new Set(['slashing-finisher', 'starward-finisher', 'sword-cross-finisher', 'sword-judgment-finisher', 'sword-sever-finisher']);
+      const fastBladeSet = new Set(['flurry-finisher', 'dagger-backstab-finisher', 'dagger-eviscerate-finisher']);
+      const axeSet = new Set(['executioner-finisher', 'axe-behead-finisher', 'axe-cleave-finisher']);
+      const thrownSet = new Set(['thrown-impale-finisher', 'thrown-barrage-finisher']);
+      const bowSet = new Set(['volley-finisher', 'bow-pierce-finisher', 'bow-rain-finisher']);
+      const pistolSet = new Set(['deadeye-finisher', 'pistol-ricochet-finisher', 'pistol-gunfu-finisher']);
+      const rifleSet = new Set(['sniper-finisher', 'rifle-burst-finisher']);
+
+      const pistolCtx = { baseItem: 'pistol', props: ['fir', 'amm', 'lod'] };
+      const firePistol = _pickAutoFinisherId(['fire'], pistolCtx);
+      const firePiercingPistol = _pickAutoFinisherId(['fire', 'piercing'], { baseItem: 'pistol', props: ['fir', 'amm'] });
+      const fireShotgun = _pickAutoFinisherId(['fire'], { baseItem: 'shotgun', props: ['fir', 'sct'] });
+      const lightningRifle = _pickAutoFinisherId(['lightning'], { baseItem: 'rifle', props: ['fir', 'two'] });
+      const frostBow = _pickAutoFinisherId(['cold', 'piercing'], { baseItem: 'longbow', props: ['amm', 'two'] });
+      const flameLongsword = _pickAutoFinisherId(['fire', 'slashing'], { baseItem: 'longsword', props: ['ver'] });
+      const smiteGreatsword = _pickAutoFinisherId(['radiant', 'slashing'], { baseItem: 'greatsword', props: ['two', 'hvy'] });
+      const fireBattleaxe = _pickAutoFinisherId(['fire', 'slashing'], { baseItem: 'battleaxe', props: ['ver'] });
+      const poisonDagger = _pickAutoFinisherId(['poison', 'piercing'], { baseItem: 'dagger', props: ['fin', 'lgt', 'thr'] });
+      const fireThrownAxe = _pickAutoFinisherId(['fire', 'slashing'], { baseItem: 'handaxe', props: ['lgt', 'thr'], attackMode: 'thrown' });
+      const poisonDart = _pickAutoFinisherId(['poison', 'piercing'], { baseItem: 'dart', typeValue: 'simpleR', props: ['fin', 'thr'] });
+      const fireSpear = _pickAutoFinisherId(['fire', 'piercing'], { baseItem: 'spear', props: ['thr', 'ver'] });
+      const clawSlash = _pickAutoFinisherId(['slashing'], { typeValue: 'natural', damageTypes: ['slashing'] });
+
+      if (!pistolSet.has(firePistol)) throw new Error(`Fire pistol expected pistol pool, got ${firePistol}`);
+      if (!pistolSet.has(firePiercingPistol)) throw new Error(`Fire+piercing pistol expected pistol pool, got ${firePiercingPistol}`);
+      if (fireShotgun !== 'buckshot-finisher') throw new Error(`Fire shotgun expected buckshot-finisher, got ${fireShotgun}`);
+      if (!rifleSet.has(lightningRifle)) throw new Error(`Lightning rifle expected rifle pool, got ${lightningRifle}`);
+      if (!bowSet.has(frostBow)) throw new Error(`Frost bow expected bow pool, got ${frostBow}`);
+      if (!swordSet.has(flameLongsword)) throw new Error(`Flame Tongue expected sword pool, got ${flameLongsword}`);
+      if (!swordSet.has(smiteGreatsword)) throw new Error(`Divine Smite greatsword expected sword pool, got ${smiteGreatsword}`);
+      if (!axeSet.has(fireBattleaxe)) throw new Error(`Fire battleaxe expected axe pool, got ${fireBattleaxe}`);
+      if (!fastBladeSet.has(poisonDagger)) throw new Error(`Poison dagger expected fast-blade pool, got ${poisonDagger}`);
+      if (!thrownSet.has(fireThrownAxe)) throw new Error(`Fire thrown handaxe expected thrown pool, got ${fireThrownAxe}`);
+      if (!thrownSet.has(poisonDart)) throw new Error(`Poison dart expected thrown pool, got ${poisonDart}`);
+      if (fireSpear !== 'piercing-finisher') throw new Error(`Fire melee spear expected piercing-finisher, got ${fireSpear}`);
+      if (clawSlash !== 'slashing-finisher') throw new Error(`Natural claw expected slashing-finisher, got ${clawSlash}`);
+
+      // Randomized anti-repeat selection across multi-finisher pools
+      for (const [label, dmg, w, pool] of [
+        ['pistol', ['fire'], pistolCtx, pistolSet],
+        ['sword', ['slashing'], { baseItem: 'longsword', props: ['ver'] }, swordSet],
+        ['thrown', ['piercing'], { baseItem: 'javelin', props: ['thr'] }, thrownSet]
+      ]) {
+        let prev = null;
+        const seen = new Set();
+        for (let i = 0; i < 10; i++) {
+          const picked = _pickAutoFinisherId(dmg, w);
+          if (!pool.has(picked)) throw new Error(`anti-repeat ${label} leaked outside pool: ${picked}`);
+          if (picked === prev) throw new Error(`anti-repeat ${label} repeated '${picked}' consecutively`);
+          prev = picked;
+          seen.add(picked);
+        }
+        if (seen.size < 2) throw new Error(`anti-repeat ${label} did not vary across 10 picks`);
+      }
+
+      // All 10 non-physical damage types map 1-to-1 to their sequential=true magic finisher
+      const MAGIC_MAP = {
+        fire: 'fire-finisher',
+        cold: 'cold-finisher',
+        lightning: 'lightning-finisher',
+        thunder: 'thunder-finisher',
+        acid: 'acid-finisher',
+        poison: 'poison-finisher',
+        force: 'force-finisher',
+        radiant: 'smite-finisher',
+        necrotic: 'soul-finisher',
+        psychic: 'singularity-finisher'
+      };
+      for (const [dt, expectedId] of Object.entries(MAGIC_MAP)) {
+        const picked = _pickAutoFinisherId([dt], null);
+        if (picked !== expectedId) {
+          throw new Error(`Magic damage '${dt}' expected '${expectedId}', got '${picked}'`);
+        }
+        const cls = classes.find(c => c.id === expectedId);
+        if (!cls || cls.sequential !== true) {
+          throw new Error(`Magic finisher '${expectedId}' must have static sequential === true`);
+        }
+      }
+      const magicIdSet = new Set(Object.values(MAGIC_MAP));
+      for (const cls of classes) {
+        if (!magicIdSet.has(cls.id) && cls.sequential === true) {
+          throw new Error(`Non-magic finisher '${cls.id}' must NOT set sequential === true`);
+        }
+      }
+
+      const pistolRank = rankFinishersForDamage(['fire'], { baseItem: 'pistol', props: ['fir', 'amm'] });
+      if (!pistolRank.recommendedIds.slice(0, 3).every(id => pistolSet.has(id))) {
+        throw new Error(`Ranking for fire pistol expected all 3 pistol finishers first, got ${pistolRank.recommendedIds.slice(0, 4).join(',')}`);
+      }
+      const flameRank = rankFinishersForDamage(['fire', 'slashing'], { baseItem: 'longsword', props: ['ver'] });
+      if (!flameRank.recommendedIds.slice(0, 5).every(id => swordSet.has(id))) {
+        throw new Error(`Ranking for Flame Tongue expected all 5 sword finishers first, got ${flameRank.recommendedIds.slice(0, 6).join(',')}`);
+      }
+
+      // 8g. PiercingFinisher: lockRotation=true must NOT write doc.rotation, and meshAnim queue stays balanced (zero drift)
+      const piercingCls = classes.find(c => c.id === 'piercing-finisher');
+      let rotWriteAttempted = false;
+      const origLock = token.document.lockRotation;
+      const origUpdate = token.document.update;
+      const origMeshAnim = globalThis.showstopper.meshAnim;
+      const meshLog = [];
+      try {
+        token.document.lockRotation = true;
+        token.document.update = async (patch) => {
+          if (patch && 'rotation' in patch) rotWriteAttempted = true;
+        };
+        let offX = 0, offY = 0;
+        globalThis.showstopper.meshAnim = {
+          animate: async (tok, props) => {
+            offX += props.x ?? 0;
+            offY += props.y ?? 0;
+            meshLog.push({ op: 'animate', tok: tok.id, dx: props.x ?? 0, dy: props.y ?? 0 });
+          },
+          reset: async (tok, dur) => {
+            offX = 0; offY = 0;
+            meshLog.push({ op: 'reset', tok: tok.id, dur });
+          }
+        };
+        await piercingCls.runLocal({
+          id: piercingCls.id,
+          tokenIds: [token.id],
+          seed: 777,
+          options: { intensity: 1, camera: false, removeAfter: false, preview: false, attackerId: attackerTok.id }
+        });
+        for (let i = 0; i < 30 && tickers.length; i++) await new Promise(r => setTimeout(r, 2));
+        if (rotWriteAttempted) {
+          throw new Error('piercing-finisher attempted doc.rotation update when lockRotation=true');
+        }
+        const animCalls = meshLog.filter(m => m.op === 'animate').length;
+        const lastOp = meshLog[meshLog.length - 1];
+        if (animCalls < 12 || lastOp?.op !== 'reset' || offX !== 0 || offY !== 0) {
+          throw new Error(`piercing meshAnim queue invalid: animCalls=${animCalls}, lastOp=${JSON.stringify(lastOp)}, off=(${offX},${offY})`);
+        }
+      } finally {
+        token.document.lockRotation = origLock;
+        token.document.update = origUpdate;
+        globalThis.showstopper.meshAnim = origMeshAnim;
+      }
+
+      // 8h. Canvas2D baking paths: ThunderFinisher 16 tight-bbox shards + BuckshotFinisher 3-chunk slice
+      {
+        const bakedSizes = [];
+        const origCreate = globalThis.document.createElement;
+        const origBT = token.mesh.texture.baseTexture;
+        const origFrame = token.mesh.texture.frame;
+        try {
+          token.mesh.texture.baseTexture = {
+            resolution: 1,
+            resource: { source: { naturalWidth: 256, naturalHeight: 256, width: 256, height: 256 } }
+          };
+          token.mesh.texture.frame = new FakeRect(0, 0, 256, 256);
+          globalThis.document.createElement = (tag) => {
+            if (tag !== 'canvas') return origCreate(tag);
+            const cv = { width: 0, height: 0, getContext: () => fakeCtx2d() };
+            bakedSizes.push(cv);
+            return cv;
+          };
+          const thunderCls = classes.find(c => c.id === 'thunder-finisher');
+          const tThunder0 = Date.now();
+          await thunderCls.runLocal({
+            id: thunderCls.id,
+            tokenIds: [token.id],
+            seed: 42,
+            options: { intensity: 1, camera: false, removeAfter: false, preview: true }
+          });
+          const thunderElapsed = Date.now() - tThunder0;
+          if (thunderElapsed > 4500) {
+            throw new Error(`thunder-finisher with prebaked shards stalled (likely leaked shardGroup transient): ${thunderElapsed}ms`);
+          }
+          for (let i = 0; i < 30 && tickers.length; i++) await new Promise(r => setTimeout(r, 2));
+          const shardCanvases = bakedSizes.filter(c => c.width > 0 && c.height > 0);
+          if (shardCanvases.length < 12) {
+            throw new Error(`thunder tight-bbox baking expected >=12 shard canvases, got ${shardCanvases.length}`);
+          }
+          // Every tight-bbox shard canvas must be strictly smaller in area than a full 200*Q x 200*Q canvas
+          const fullMaxArea = 256 * 256;
+          if (!shardCanvases.some(c => c.width * c.height < fullMaxArea * 0.5)) {
+            throw new Error(`thunder shards were not cropped to tight bounding boxes: ${JSON.stringify(shardCanvases.slice(0, 4))}`);
+          }
+
+          bakedSizes.length = 0;
+          const swordCrossCls = classes.find(c => c.id === 'sword-cross-finisher');
+          await swordCrossCls.runLocal({
+            id: swordCrossCls.id,
+            tokenIds: [token.id],
+            seed: 42,
+            options: { intensity: 1, camera: false, removeAfter: false, preview: true }
+          });
+          for (let i = 0; i < 30 && tickers.length; i++) await new Promise(r => setTimeout(r, 2));
+          const quadCanvases = bakedSizes.filter(c => c.width > 0 && c.height > 0);
+          if (quadCanvases.length < 4) {
+            throw new Error(`sword-cross 4-quadrant baking expected >=4 canvases, got ${quadCanvases.length}`);
+          }
+
+          // Buckshot now uses intact perforatable Canvas2D body with a massive destination-out crater + rim pellets
+          bakedSizes.length = 0;
+          const buckshotOps = [];
+          const origCreate2 = globalThis.document.createElement;
+          globalThis.document.createElement = (tag) => {
+            if (tag !== 'canvas') return origCreate(tag);
+            const c2 = fakeCtx2d();
+            const origFill = c2.fill;
+            c2.fill = () => { origFill(); buckshotOps.push(c2.globalCompositeOperation); };
+            const cv = { width: 0, height: 0, getContext: () => c2 };
+            bakedSizes.push(cv);
+            return cv;
+          };
+          try {
+            const buckshotCls = classes.find(c => c.id === 'buckshot-finisher');
+            await buckshotCls.runLocal({
+              id: buckshotCls.id,
+              tokenIds: [token.id],
+              seed: 42,
+              options: { intensity: 1, camera: false, removeAfter: false, preview: true }
+            });
+            for (let i = 0; i < 30 && tickers.length; i++) await new Promise(r => setTimeout(r, 2));
+            const destOutCount = buckshotOps.filter(g => g === 'destination-out').length;
+            if (destOutCount < 6) {
+              throw new Error(`buckshot crater + pellets expected >=6 destination-out cutouts, got ${destOutCount}`);
+            }
+          } finally {
+            globalThis.document.createElement = origCreate2;
+          }
+        } finally {
+          globalThis.document.createElement = origCreate;
+          token.mesh.texture.baseTexture = origBT;
+          token.mesh.texture.frame = origFrame;
+        }
+      }
+    }
+
+    // 8i. Default hideToken aftermath: hides token from players instead of leaving ring-blank.png
+    if (hasPlus) {
+      const slashCls = globalThis.showstopper.finishers.get('slashing-finisher');
+      const coldCls = globalThis.showstopper.finishers.get('cold-finisher');
+      const slashHideDef = slashCls.getSettingsSchema().find(s => s.name === 'hideToken')?.default;
+      const coldHideDef = coldCls.getSettingsSchema().find(s => s.name === 'hideToken')?.default;
+      if (slashHideDef !== true || coldHideDef !== false) {
+        throw new Error(`hideToken defaults mismatch: slash=${slashHideDef}, cold=${coldHideDef}`);
+      }
+      const updates = [];
+      const fakeTok = {
+        destroyed: false,
+        document: {
+          hidden: false,
+          ring: { enabled: true, subject: { texture: 'art.webp' } },
+          flags: {},
+          update: async (u) => { updates.push(u); }
+        }
+      };
+      const origRingCfg = globalThis.CONFIG?.Token?.ring;
+      try {
+        globalThis.CONFIG = globalThis.CONFIG ?? {};
+        globalThis.CONFIG.Token = globalThis.CONFIG.Token ?? {};
+        globalThis.CONFIG.Token.ring = { spritesheet: 'mock.json' };
+        await slashCls.applyRingOnly(fakeTok, { preview: false });
+        await slashCls.applyRingOnly(fakeTok, { preview: false, hideAfter: false });
+      } finally {
+        if (globalThis.CONFIG?.Token) globalThis.CONFIG.Token.ring = origRingCfg;
+      }
+      if (updates[0]?.hidden !== true || updates[0]?.['ring.subject.texture']) {
+        throw new Error(`expected hidden:true by default, got ${JSON.stringify(updates[0])}`);
+      }
+      if (updates[1]?.['ring.subject.texture'] !== 'modules/showstopper/assets/ring-blank.png') {
+        throw new Error(`expected ringOnly fallback when hideAfter=false, got ${JSON.stringify(updates[1])}`);
+      }
+    }
+
+    // 8j. Hitstop & Impact Frame engine contracts: clock freeze, zero-drift jitter reset,
+    //     halt cleanup, raw-time phase flip, RNG isolation, photosensitiveMode suppression,
+    //     and piercing hideAfter=true vs hideAfter=false aftermath
+    {
+      const r = new FinisherRunner({ effectId: 'hitstop-test', token, seed: 1337, options: { intensity: 1, camera: false } });
+      canvas.app.ticker.remove(r._tickFn); // manual deterministic stepping
+      try {
+        const rngBefore = r._rng.state;
+        // Zero / negative hitstop resolves immediately without arming state
+        await r.hitstop(0);
+        await r.hitstop(-20);
+        if (r._hitstop) throw new Error('zero/negative hitstop should not arm _hitstop');
+
+        const clock0 = r.clock;
+        let hsResolved = false;
+        const hsPromise = r.hitstop(80, { timeScale: 0, jitter: 8, dir: { x: 1, y: 0 } }).then(() => { hsResolved = true; });
+        const impNode = r.impactFrame({ style: 'slash', duration: 80, accent: 0xfef08a, invert: true });
+        if (!impNode || impNode.parent !== r.uiLayer) {
+          throw new Error('impactFrame did not mount root container in uiLayer');
+        }
+        // RNG must remain completely untouched by hitstop + impactFrame
+        if (r._rng.state !== rngBefore) {
+          throw new Error('hitstop/impactFrame mutated shared choreography _rng');
+        }
+
+        // Step 2 frames (32ms < 80ms): clock frozen at clock0, jitter displaced layer, impactFrame alive
+        r._tick({ deltaMS: 16 });
+        r._tick({ deltaMS: 16 });
+        if (r.clock !== clock0) throw new Error(`expected clock frozen at ${clock0}, got ${r.clock}`);
+        if (r.layer.x === 0 && r.layer.y === 0) throw new Error('hitstop did not apply micro-shudder offset');
+        if (impNode.destroyed) throw new Error('impactFrame destroyed prematurely at 32ms');
+
+        // Step past 44% threshold (48ms) and past 80ms end (96ms total)
+        r._tick({ deltaMS: 16 });
+        r._tick({ deltaMS: 16 });
+        r._tick({ deltaMS: 16 });
+        await hsPromise;
+        if (!hsResolved) throw new Error('hitstop did not resolve after 80ms');
+        if (r.layer.x !== 0 || r.layer.y !== 0) {
+          throw new Error(`hitstop left residual layer offset (${r.layer.x}, ${r.layer.y})`);
+        }
+        if (!impNode.destroyed || r._rawTickerFns.size !== 0) {
+          throw new Error(`impactFrame leaked node/rawTicker after completion (destroyed=${impNode.destroyed}, rawFns=${r._rawTickerFns.size})`);
+        }
+
+        // All 4 impactFrame styles (with & without silhouette) render cleanly
+        for (const st of ['slash', 'cross', 'pierce', 'smash']) {
+          const n = r.impactFrame({ style: st, duration: 32, silhouette: st !== 'smash' });
+          if (!n) throw new Error(`impactFrame style=${st} returned null`);
+          r._tick({ deltaMS: 16 });
+          r._tick({ deltaMS: 20 });
+          if (!n.destroyed) throw new Error(`impactFrame style=${st} did not self-clean`);
+        }
+
+        // Halt mid-hitstop must resolve pending promise and zero out layer offset
+        let haltResolved = false;
+        const haltP = r.hitstop(200, { timeScale: 0, jitter: 10, dir: { x: 0, y: 1 } }).then(() => { haltResolved = true; });
+        r._tick({ deltaMS: 16 });
+        if (r.layer.y === 0) throw new Error('expected non-zero y shudder before halt');
+        r._halt();
+        await haltP;
+        if (!haltResolved || r.layer.x !== 0 || r.layer.y !== 0) {
+          throw new Error(`halt mid-hitstop failed cleanup (resolved=${haltResolved}, pos=${r.layer.x},${r.layer.y})`);
+        }
+      } finally {
+        if (!r._disposed) r._halt();
+      }
+
+      // 8j-2. ColorMatrixFilter lifecycle, silhouette hitstop sync, shake pause during hitstop,
+      //       overlap replacement, low-FPS phase-2 guarantee, and fog-of-war visibility guard
+      const origCMF = globalThis.PIXI.ColorMatrixFilter;
+      const createdFilters = [];
+      globalThis.PIXI.ColorMatrixFilter = class FakeColorMatrixFilter {
+        constructor() {
+          this.matrix = null;
+          this.destroyed = false;
+          createdFilters.push(this);
+        }
+        destroy() { this.destroyed = true; }
+      };
+      const origPivotX = canvas.stage.pivot.x;
+      const origPivotY = canvas.stage.pivot.y;
+      const r2 = new FinisherRunner({ effectId: 'hitstop-cmf', token, seed: 2026, options: { intensity: 1, camera: false } });
+      canvas.app.ticker.remove(r2._tickFn);
+      try {
+        canvas.stage.pivot.x = 0;
+        canvas.stage.pivot.y = 0;
+        r2.shake({ duration: 400, strength: 25 });
+        const hs2 = r2.hitstop(80, { timeScale: 0, jitter: 8, dir: { x: 1, y: 0 } });
+        const n1 = r2.impactFrame({ style: 'slash', duration: 80, darkBg: 0x05060a, invert: true });
+        if (!n1) throw new Error('impactFrame with CMF returned null');
+        const sil = n1.children.find(c => c instanceof FakeSprite);
+        if (!sil) throw new Error('impactFrame did not create silhouette sprite');
+        if (sil.filters != null || sil.tint !== 0x05060a) {
+          throw new Error(`phase 1 silhouette state mismatch: filters=${sil.filters}, tint=${sil.tint}`);
+        }
+        if (createdFilters.length !== 1 || createdFilters[0].matrix?.length !== 20) {
+          throw new Error(`expected 1 ColorMatrixFilter with 20-element matrix, got ${createdFilters.length}`);
+        }
+        const silX0 = sil.position.x;
+
+        // Tick 1 & 2 (32ms): camera shake must stay paused at pivot (0,0), silhouette tracks hitstop jitter
+        r2._tick({ deltaMS: 16 });
+        if (canvas.stage.pivot.x !== 0 || canvas.stage.pivot.y !== 0) {
+          throw new Error(`shake leaked during hitstop: pivot=(${canvas.stage.pivot.x},${canvas.stage.pivot.y})`);
+        }
+        if (sil.position.x === silX0) {
+          throw new Error('impactFrame silhouette did not track live hitstop micro-shudder');
+        }
+        r2._tick({ deltaMS: 16 });
+
+        // Tick 3 (48ms >= 35.2ms): flips to dark phase -> ColorMatrixFilter attached & tint white
+        r2._tick({ deltaMS: 16 });
+        if (!Array.isArray(sil.filters) || sil.filters[0] !== createdFilters[0] || sil.tint !== 0xffffff) {
+          throw new Error(`phase 2 silhouette did not activate ColorMatrixFilter (tint=${sil.tint})`);
+        }
+
+        // Complete hitstop + impactFrame (ticks 4 & 5 -> 80ms)
+        r2._tick({ deltaMS: 16 });
+        r2._tick({ deltaMS: 16 });
+        await hs2;
+        if (sil.filters !== null || !createdFilters[0].destroyed || !n1.destroyed || r2._rawTickerFns.size !== 0) {
+          throw new Error('impactFrame CMF cleanup failed on completion');
+        }
+
+        // Low-FPS single hitch frame (90ms > 70ms dur): phase 2 must still render for 1 frame before cleanup
+        const nLag = r2.impactFrame({ style: 'pierce', duration: 70, invert: true });
+        r2._tick({ deltaMS: 90 });
+        if (nLag.destroyed) {
+          throw new Error('low-FPS hitch skipped impactFrame phase 2 completely');
+        }
+        r2._tick({ deltaMS: 16 });
+        if (!nLag.destroyed || r2._rawTickerFns.size !== 0) {
+          throw new Error('low-FPS impactFrame did not clean up after rendering phase 2');
+        }
+
+        // Overlapping impactFrame must replace & destroy the previous one cleanly
+        const fCountBefore = createdFilters.length;
+        const nA = r2.impactFrame({ style: 'slash', duration: 100 });
+        const nB = r2.impactFrame({ style: 'cross', duration: 100 });
+        if (!nA.destroyed || nB.destroyed || !createdFilters[fCountBefore]?.destroyed || r2._rawTickerFns.size !== 1) {
+          throw new Error('overlapping impactFrame did not cleanly replace previous instance');
+        }
+
+        // Halt mid-impactFrame must detach filter and destroy it cleanly
+        const fB = createdFilters[fCountBefore + 1];
+        r2._halt();
+        if (!nB.destroyed || !fB?.destroyed || r2._rawTickerFns.size !== 0) {
+          throw new Error('halt mid-impactFrame leaked filter or rawTicker');
+        }
+      } finally {
+        if (!r2._disposed) r2._halt();
+        canvas.stage.pivot.x = origPivotX;
+        canvas.stage.pivot.y = origPivotY;
+        globalThis.PIXI.ColorMatrixFilter = origCMF;
+      }
+
+      // Fog-of-war / invisible token must NOT render unlit impactFrame in uiLayer
+      {
+        const origVis = token.isVisible;
+        token.isVisible = false;
+        const rInv = new FinisherRunner({ effectId: 'hitstop-invis', token, options: { intensity: 1, camera: false } });
+        canvas.app.ticker.remove(rInv._tickFn);
+        try {
+          if (rInv.impactFrame({ style: 'slash', duration: 80 }) !== null) {
+            throw new Error('impactFrame must return null for invisible (fog-of-war) tokens');
+          }
+        } finally {
+          if (!rInv._disposed) rInv._halt();
+          token.isVisible = origVis;
+        }
+      }
+
+      // photosensitiveMode suppresses impactFrame and hitstop micro-shudder
+      globalThis.canvas.photosensitiveMode = true;
+      const rp = new FinisherRunner({ effectId: 'hitstop-photo', token, options: { intensity: 1, camera: false } });
+      canvas.app.ticker.remove(rp._tickFn);
+      try {
+        if (rp.impactFrame({ style: 'slash', duration: 80 }) !== null) {
+          throw new Error('impactFrame must return null in photosensitiveMode');
+        }
+        const pHs = rp.hitstop(32, { timeScale: 0, jitter: 12 });
+        rp._tick({ deltaMS: 16 });
+        if (rp.layer.x !== 0 || rp.layer.y !== 0) {
+          throw new Error('hitstop must suppress micro-shudder in photosensitiveMode');
+        }
+        rp._tick({ deltaMS: 20 });
+        await pHs;
+      } finally {
+        if (!rp._disposed) rp._halt();
+        globalThis.canvas.photosensitiveMode = false;
+      }
+
+      // PiercingFinisher with default hideAfter=true hides token instead of mutating rotation
+      if (hasPlus) {
+        const piercingCls = classes.find(c => c.id === 'piercing-finisher');
+        const origLock = token.document.lockRotation;
+        const origUpdate = token.document.update;
+        const origHidden = token.document.hidden;
+        const patches = [];
+        try {
+          token.document.lockRotation = false;
+          token.document.hidden = false;
+          token.document.update = async (u) => {
+            patches.push(u);
+            if (u && 'hidden' in u) token.document.hidden = u.hidden;
+          };
+          await piercingCls.runLocal({
+            id: piercingCls.id,
+            tokenIds: [token.id],
+            seed: 5150,
+            options: { intensity: 1, camera: false, removeAfter: false, preview: false, hideAfter: true }
+          });
+          for (let i = 0; i < 30 && tickers.length; i++) await new Promise(res => setTimeout(res, 2));
+          if (!patches.some(p => p?.hidden === true)) {
+            throw new Error(`piercing-finisher with hideAfter=true did not hide token: ${JSON.stringify(patches)}`);
+          }
+          if (patches.some(p => p && 'rotation' in p)) {
+            throw new Error(`piercing-finisher with hideAfter=true should not mutate rotation: ${JSON.stringify(patches)}`);
+          }
+
+          // PiercingFinisher with removeAfter=true must dissolve corpse (never leave cap.hold=true)
+          const rRem = new FinisherRunner({
+            effectId: 'piercing-remove-check',
+            token,
+            seed: 5151,
+            options: { intensity: 1, camera: false, removeAfter: true, preview: false, hideAfter: false }
+          });
+          try {
+            await piercingCls.play(rRem);
+            if ((rRem._captures ?? []).some(c => c?.hold === true)) {
+              throw new Error('piercing-finisher set cap.hold=true when removeAfter=true');
+            }
+          } finally {
+            if (!rRem._disposed) rRem._halt();
+          }
+        } finally {
+          token.document.lockRotation = origLock;
+          token.document.update = origUpdate;
+          token.document.hidden = origHidden;
+        }
+      }
+      // 8k. Smoothness package contracts: hitstop slow-mo ramp-out, refresh-rate-independent
+      //     time-based micro-shudder, interpolated trauma shake, impactFrame bright-phase contrast,
+      //     and pre-baked deferred body pieces (`prepareClippedBodyPieces`).
+      {
+        // 8k-1. Slow-mo ramp-out after hitstop + rampOut:0 opt-out + halt cleanup
+        const rRamp = new FinisherRunner({ effectId: 'ramp-test', token, seed: 4242, options: { intensity: 1, camera: false } });
+        canvas.app.ticker.remove(rRamp._tickFn);
+        try {
+          const p1 = rRamp.hitstop(80, { timeScale: 0, jitter: 0, rampOut: 160 });
+          for (let i = 0; i < 5; i++) rRamp._tick({ deltaMS: 16 });
+          await p1;
+          if (!rRamp._timeRamp) throw new Error('expected _timeRamp armed after hitstop release');
+          const c0 = rRamp.clock;
+          rRamp._tick({ deltaMS: 20 });
+          const step1 = rRamp.clock - c0;
+          if (!(step1 > 0 && step1 < 12)) {
+            throw new Error(`expected slow-mo first ramp step (<12ms for 20ms raw), got ${step1}`);
+          }
+          // Step past 160ms rampOut -> full speed restored & _timeRamp cleared
+          for (let i = 0; i < 8; i++) rRamp._tick({ deltaMS: 20 });
+          if (rRamp._timeRamp !== null) throw new Error('_timeRamp did not clear after rampOut duration');
+          const cFull = rRamp.clock;
+          rRamp._tick({ deltaMS: 20 });
+          if (Math.abs((rRamp.clock - cFull) - 20) > 1e-6) {
+            throw new Error(`expected full 20ms step after rampOut, got ${rRamp.clock - cFull}`);
+          }
+
+          // Explicit rampOut: 0 disables ramp-out
+          const p0 = rRamp.hitstop(32, { timeScale: 0, jitter: 0, rampOut: 0 });
+          rRamp._tick({ deltaMS: 16 });
+          rRamp._tick({ deltaMS: 16 });
+          await p0;
+          if (rRamp._timeRamp !== null) throw new Error('rampOut: 0 should not arm _timeRamp');
+
+          // Halt clears active _timeRamp
+          const p2 = rRamp.hitstop(32, { timeScale: 0, jitter: 0, rampOut: 200 });
+          rRamp._tick({ deltaMS: 32 });
+          await p2;
+          if (!rRamp._timeRamp) throw new Error('expected _timeRamp armed before halt');
+          rRamp._halt();
+          if (rRamp._timeRamp !== null) throw new Error('_halt did not clear _timeRamp');
+        } finally {
+          if (!rRamp._disposed) rRamp._halt();
+        }
+
+        // 8k-2. Refresh-rate-independent hitstop micro-shudder (60Hz vs 120Hz produce identical offset at same elapsed ms)
+        const r60 = new FinisherRunner({ effectId: 'hz-60', token, seed: 10, options: { intensity: 1, camera: false } });
+        const r120 = new FinisherRunner({ effectId: 'hz-120', token, seed: 10, options: { intensity: 1, camera: false } });
+        canvas.app.ticker.remove(r60._tickFn);
+        canvas.app.ticker.remove(r120._tickFn);
+        try {
+          r60.hitstop(100, { timeScale: 0, jitter: 8, dir: { x: 1, y: 0 } });
+          r120.hitstop(100, { timeScale: 0, jitter: 8, dir: { x: 1, y: 0 } });
+          r60._tick({ deltaMS: 16 });
+          r120._tick({ deltaMS: 8 });
+          r120._tick({ deltaMS: 8 });
+          if (r60.layer.x !== r120.layer.x || r60.layer.y !== r120.layer.y) {
+            throw new Error(`hitstop shudder drifted between 60Hz (${r60.layer.x},${r60.layer.y}) and 120Hz (${r120.layer.x},${r120.layer.y})`);
+          }
+          r60._tick({ deltaMS: 16 });
+          r120._tick({ deltaMS: 8 });
+          r120._tick({ deltaMS: 8 });
+          if (r60.layer.x !== r120.layer.x || r60.layer.y !== r120.layer.y) {
+            throw new Error(`hitstop shudder drifted at 32ms between 60Hz and 120Hz`);
+          }
+        } finally {
+          if (!r60._disposed) r60._halt();
+          if (!r120._disposed) r120._halt();
+        }
+
+        // 8k-3. Interpolated trauma shake settles back to exact (0,0), supersedes seamlessly
+        //       without snapping to (0,0), and is not cut short by mid-shake hitstop
+        const origPx = canvas.stage.pivot.x;
+        const origPy = canvas.stage.pivot.y;
+        const rSh = new FinisherRunner({ effectId: 'shake-test', token, seed: 77, options: { intensity: 1, camera: false } });
+        canvas.app.ticker.remove(rSh._tickFn);
+        try {
+          canvas.stage.pivot.x = 0;
+          canvas.stage.pivot.y = 0;
+          rSh.shake({ duration: 160, strength: 20 });
+          rSh._tick({ deltaMS: 16 });
+          if (canvas.stage.pivot.x === 0 && canvas.stage.pivot.y === 0) {
+            throw new Error('interpolated shake produced zero displacement on active tick');
+          }
+          const midX = canvas.stage.pivot.x;
+          const midY = canvas.stage.pivot.y;
+          // Superseding an active shake must carry over pivot offset rather than snapping to (0,0)
+          rSh.shake({ duration: 160, strength: 18 });
+          if (canvas.stage.pivot.x !== midX || canvas.stage.pivot.y !== midY) {
+            throw new Error(`superseding shake snapped pivot from (${midX},${midY}) to (${canvas.stage.pivot.x},${canvas.stage.pivot.y})`);
+          }
+          // Mid-shake hitstop with non-zero timeScale must not cause premature timer kill
+          const hsMid = rSh.hitstop(100, { timeScale: 0.5, jitter: 0, rampOut: 0 });
+          for (let i = 0; i < 7; i++) rSh._tick({ deltaMS: 16 });
+          await hsMid;
+          if (!rSh._shake) throw new Error('shake was prematurely killed during hitstop');
+          for (let i = 0; i < 12; i++) rSh._tick({ deltaMS: 16 });
+          if (rSh._shake !== null || canvas.stage.pivot.x !== 0 || canvas.stage.pivot.y !== 0) {
+            throw new Error(`shake did not self-clean back to (0,0): shake=${Boolean(rSh._shake)}, pivot=(${canvas.stage.pivot.x},${canvas.stage.pivot.y})`);
+          }
+        } finally {
+          if (!rSh._disposed) rSh._halt();
+          canvas.stage.pivot.x = origPx;
+          canvas.stage.pivot.y = origPy;
+        }
+
+        // 8k-4. impactFrame adaptive contrast on BOTH phases (pale gold/cyan/green on lightBg + dark accent on darkBg)
+        {
+          const fillColors = [];
+          const origBeginFill = FakeGraphics.prototype.beginFill;
+          FakeGraphics.prototype.beginFill = function (col, a) {
+            fillColors.push(col);
+            return origBeginFill.call(this, col, a);
+          };
+          const rImp = new FinisherRunner({ effectId: 'imp-contrast', token, seed: 88, options: { intensity: 1, camera: false } });
+          canvas.app.ticker.remove(rImp._tickFn);
+          try {
+            for (const [acc, lightBg] of [[0xfef08a, 0xf8fafc], [0x38bdf8, 0xf0f9ff], [0x39d97a, 0xe6fff0]]) {
+              fillColors.length = 0;
+              rImp.impactFrame({ style: 'slash', duration: 100, accent: acc, darkBg: 0x05060a, lightBg, invert: true });
+              if (fillColors.includes(acc)) {
+                throw new Error(`impactFrame bright phase leaked low-contrast accent 0x${acc.toString(16)} against lightBg`);
+              }
+              fillColors.length = 0;
+              rImp._tick({ deltaMS: 50 }); // flip to dark phase (>= 38ms)
+              if (!fillColors.includes(acc)) {
+                throw new Error(`impactFrame dark phase did not render original bright accent 0x${acc.toString(16)}`);
+              }
+              rImp._tick({ deltaMS: 60 });
+            }
+            // Very dark accent on darkBg must be lifted on dark phase 2
+            fillColors.length = 0;
+            rImp.impactFrame({ style: 'slash', duration: 100, accent: 0x111827, darkBg: 0x05060a, lightBg: 0xf8fafc, invert: true });
+            fillColors.length = 0;
+            rImp._tick({ deltaMS: 50 });
+            if (fillColors.includes(0x111827)) {
+              throw new Error('impactFrame dark phase leaked un-lifted dark accent 0x111827 against darkBg');
+            }
+          } finally {
+            FakeGraphics.prototype.beginFill = origBeginFill;
+            if (!rImp._disposed) rImp._halt();
+          }
+        }
+
+        // 8k-6. screenFlash advances fade-out on REAL time (never trapped at peak during slow-mo _timeRamp)
+        {
+          const rSf = new FinisherRunner({ effectId: 'sf-ramp-test', token, seed: 101, options: { intensity: 1, camera: false } });
+          canvas.app.ticker.remove(rSf._tickFn);
+          try {
+            const pHs = rSf.hitstop(100, { timeScale: 0, jitter: 0, rampOut: 220 });
+            for (let i = 0; i < 7; i++) rSf._tick({ deltaMS: 16 });
+            await pHs;
+            const div = rSf.screenFlash({ color: '#ffffff', duration: 160, peak: 0.4 });
+            if (!div) throw new Error('screenFlash returned null');
+            // Advance 64ms real time (sim clock only moves ~12ms under slow-mo rampOut,
+            // yet attackMs + 20 = 42ms real time has passed -> opacity must already be fading to '0')
+            for (let i = 0; i < 4; i++) rSf._tick({ deltaMS: 16 });
+            if (div.style.opacity !== '0') {
+              throw new Error(`screenFlash stalled at peak during slow-mo rampOut (opacity=${div.style.opacity})`);
+            }
+            // Advance past removeAt (~272ms real time) -> DOM node self-removed & raw ticker cleaned
+            for (let i = 0; i < 16; i++) rSf._tick({ deltaMS: 16 });
+            if (rSf._domNodes.length !== 0 || rSf._rawTickerFns.size !== 0) {
+              throw new Error(`screenFlash leaked DOM/rawTicker (dom=${rSf._domNodes.length}, raw=${rSf._rawTickerFns.size})`);
+            }
+          } finally {
+            if (!rSf._disposed) rSf._halt();
+          }
+        }
+
+        // 8k-7. tweenTileTint honors its ease function (Ease.inQuad at k=0.5 -> e=0.25, not linear 0.5)
+        {
+          const rTint = new FinisherRunner({ effectId: 'tint-ease-test', token, seed: 102, options: { intensity: 1, camera: false } });
+          canvas.app.ticker.remove(rTint._tickFn);
+          try {
+            const fakeTile = { sprite: { tint: 0x000000, destroyed: false } };
+            const pTint = rTint.tweenTileTint(fakeTile, 0xffffff, { duration: 100, ease: Ease.inQuad, from: 0x000000 });
+            rTint._tick({ deltaMS: 50 }); // k = 0.5 -> Ease.inQuad(0.5) = 0.25 -> ~64 per channel
+            const rChan = (fakeTile.sprite.tint >> 16) & 255;
+            if (Math.abs(rChan - 64) > 2) {
+              throw new Error(`tweenTileTint ignored Ease.inQuad at k=0.5: expected red~64, got ${rChan}`);
+            }
+            rTint._tick({ deltaMS: 50 });
+            await pTint;
+            if (fakeTile.sprite.tint !== 0xffffff) {
+              throw new Error(`tweenTileTint did not reach target color: got 0x${fakeTile.sprite.tint.toString(16)}`);
+            }
+          } finally {
+            if (!rTint._disposed) rTint._halt();
+          }
+        }
+
+        // 8k-8. 60 Hz hitstop shudder avoids Nyquist beat null at ~116ms
+        {
+          const rBeat = new FinisherRunner({ effectId: 'hz60-beat', token, seed: 103, options: { intensity: 1, camera: false } });
+          canvas.app.ticker.remove(rBeat._tickFn);
+          try {
+            rBeat.hitstop(150, { timeScale: 0, jitter: 8, dir: { x: 1, y: 0 } });
+            for (let i = 0; i < 7; i++) rBeat._tick({ deltaMS: 16.6667 }); // ~116.67ms
+            if (Math.abs(rBeat.layer.x) < 2.5) {
+              throw new Error(`60 Hz hitstop shudder nulled out at 116.7ms (x=${rBeat.layer.x})`);
+            }
+          } finally {
+            if (!rBeat._disposed) rBeat._halt();
+          }
+        }
+
+        // 8k-5. prepareClippedBodyPieces defers visibility swap until reveal() and is idempotent
+        if (hasPlus) {
+          const { prepareClippedBodyPieces } = await import(`${root}/plus/scripts/cut-ins/finishers/helpers.mjs`);
+          const origCreate = globalThis.document.createElement;
+          const origBT = token.mesh.texture.baseTexture;
+          const origFrame = token.mesh.texture.frame;
+          const rPre = new FinisherRunner({ effectId: 'prebake-test', token, seed: 99, options: { intensity: 1, camera: false } });
+          canvas.app.ticker.remove(rPre._tickFn);
+          try {
+            token.mesh.texture.baseTexture = {
+              resolution: 1,
+              resource: { source: { naturalWidth: 128, naturalHeight: 128, width: 128, height: 128 } }
+            };
+            token.mesh.texture.frame = new FakeRect(0, 0, 128, 128);
+            globalThis.document.createElement = (tag) => (tag === 'canvas' ? { width: 0, height: 0, getContext: () => fakeCtx2d() } : origCreate(tag));
+            const cap = rPre.capture({ cols: 2, rows: 2 });
+            const prep = prepareClippedBodyPieces(rPre, cap, [
+              { cog: { x: -10, y: 0 }, clip: () => {}, tileMatch: () => true },
+              { cog: { x: 10, y: 0 }, clip: () => {}, tileMatch: () => false }
+            ]);
+            if (prep.pieces.length !== 2) throw new Error(`expected 2 prebaked pieces, got ${prep.pieces.length}`);
+            if (prep.pieces.some(p => p.holder.visible !== false)) {
+              throw new Error('prebaked pieces must stay hidden before reveal()');
+            }
+            if (cap.tiles.some(t => !t.isRing && t.sprite.visible !== true)) {
+              throw new Error('body tiles must remain visible before reveal()');
+            }
+            const rev1 = prep.reveal();
+            const rev2 = prep.reveal();
+            if (rev1 !== rev2 || rev1.some(p => p.holder.visible !== true)) {
+              throw new Error('reveal() did not show prebaked pieces idempotently');
+            }
+            if (cap.tiles.some(t => !t.isRing && t.sprite.visible !== false)) {
+              throw new Error('reveal() did not hide body tiles');
+            }
+          } finally {
+            if (!rPre._disposed) rPre._halt();
+            globalThis.document.createElement = origCreate;
+            token.mesh.texture.baseTexture = origBT;
+            token.mesh.texture.frame = origFrame;
+          }
+        }
+      }
+    }
+
+    // 8l. Unified cinema camera controller (zoom + shake compose cleanly, focusShift attacker->target,
+    //     cameraPunch +zoom/Dutch-angle/kick, dolly-in/pull-back, refcount overlap, photosensitiveMode,
+    //     options.camera===false, and cinema atmosphere vignette + 7.5% letterbox + settings schema)
+    {
+      const { FinisherEffect } = await import(`${root}/scripts/cut-ins/finishers/finisher-effect.mjs`);
+      const schema = FinisherEffect.getSettingsSchema();
+      const cinField = schema.find(f => f.name === 'cinematic');
+      if (!cinField || cinField.type !== 'checkbox' || cinField.default !== true) {
+        throw new Error(`FinisherEffect missing default-true cinematic checkbox setting: ${JSON.stringify(cinField)}`);
+      }
+
+      const origPx = canvas.stage.pivot.x;
+      const origPy = canvas.stage.pivot.y;
+      const origSx = canvas.stage.scale.x;
+      const origSy = canvas.stage.scale.y;
+      const origRot = canvas.stage.rotation;
+      const origBars = globalThis.showstopper?.cinematicBars;
+      pumpPaused = true;
+      try {
+        const stepBoth = (runners, dms = 16, n = 1) => {
+          for (let i = 0; i < n; i++) {
+            for (const rn of runners) rn._tick({ deltaMS: dms });
+            FinisherRunner._tickCamera(dms);
+          }
+        };
+
+        // 8l-1. zoomCamera + shake compose simultaneously and return to exact origin with 0 drift
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const r1 = new FinisherRunner({ effectId: 'cam-compose', token, seed: 301, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(r1._tickFn);
+        try {
+          const zP = r1.zoomCamera({ scale: 1.5, ms: 160, holdMs: 160, returnMs: 160 });
+          r1.shake({ duration: 240, strength: 16 });
+          stepBoth([r1], 16, 5); // 80ms mid-pan + active shake
+          if (canvas.stage.scale.x <= 1.08) {
+            throw new Error(`zoomCamera did not advance scale mid-pan (scale=${canvas.stage.scale.x})`);
+          }
+          if (r1._shake === null) {
+            throw new Error('shake stopped prematurely during concurrent zoomCamera');
+          }
+          // Step through pan + hold + return (total ~480ms + shake tail)
+          for (let i = 0; i < 45; i++) {
+            stepBoth([r1], 16, 1);
+            await Promise.resolve();
+          }
+          await zP;
+          const st1 = FinisherRunner._getCinemaState();
+          if (st1.cameraActive || st1.cameraAttached || st1.cameraDepth !== 0) {
+            throw new Error(`camera did not fully detach after return: ${JSON.stringify(st1)}`);
+          }
+          if (canvas.stage.pivot.x !== 200 || canvas.stage.pivot.y !== 150 || canvas.stage.scale.x !== 1 || canvas.stage.rotation !== 0) {
+            throw new Error(`camera return drifted: pivot=(${canvas.stage.pivot.x},${canvas.stage.pivot.y}) scale=${canvas.stage.scale.x} rot=${canvas.stage.rotation}`);
+          }
+        } finally {
+          if (!r1._disposed) r1._halt();
+          FinisherRunner._tickCamera(1000);
+        }
+
+        // 8l-2. focusShift attacker -> target whip-pan, plus no-attacker fallback
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rFs = new FinisherRunner({
+          effectId: 'cam-focus', token, seed: 302,
+          options: { intensity: 1, camera: true, attackerId: attackerTok.id }
+        });
+        canvas.app.ticker.remove(rFs._tickFn);
+        try {
+          const fsP = rFs.focusShift({ fromScale: 1.34, toScale: 1.5, focusMs: 80, holdFromMs: 48, panMs: 96, holdMs: 64, returnMs: 80 });
+          stepBoth([rFs], 16, 5); // 80ms: should be focused near attacker (x=1000 with lead toward 600 -> ~944)
+          await Promise.resolve();
+          if (canvas.stage.pivot.x < 850) {
+            throw new Error(`focusShift Beat A did not pan toward attacker (x=${canvas.stage.pivot.x}, expected >850)`);
+          }
+          // Advance holdFromMs (48) + panMs (96) = 144ms
+          for (let i = 0; i < 10; i++) {
+            stepBoth([rFs], 16, 1);
+            await Promise.resolve();
+          }
+          if (Math.abs(canvas.stage.pivot.x - token.center.x) > 12 || Math.abs(canvas.stage.scale.x - 1.5) > 0.05) {
+            throw new Error(`focusShift Beat B did not arrive at victim (x=${canvas.stage.pivot.x}, scale=${canvas.stage.scale.x})`);
+          }
+          // Finish hold + return
+          for (let i = 0; i < 14; i++) {
+            stepBoth([rFs], 16, 1);
+            await Promise.resolve();
+          }
+          await fsP;
+          if (canvas.stage.pivot.x !== 200 || canvas.stage.pivot.y !== 150 || canvas.stage.scale.x !== 1) {
+            throw new Error(`focusShift return mismatch: (${canvas.stage.pivot.x},${canvas.stage.pivot.y},s=${canvas.stage.scale.x})`);
+          }
+        } finally {
+          if (!rFs._disposed) rFs._halt();
+          FinisherRunner._tickCamera(1000);
+        }
+
+        // 8l-3. cameraPunch (+zoom, Dutch angle stage.rotation, directional kick, elastic settle)
+        //       + dollyCamera (dolly-in -> sharp pull-back)
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rP = new FinisherRunner({ effectId: 'cam-punch', token, seed: 303, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rP._tickFn);
+        try {
+          const zP2 = rP.zoomCamera({ scale: 1.5, ms: 64, holdMs: 1200, returnMs: 64 });
+          for (let i = 0; i < 5; i++) { stepBoth([rP], 16, 1); await Promise.resolve(); }
+          rP.cameraPunch({ zoom: 0.18, tiltDeg: 2.4, kick: 24, dir: { x: 1, y: 0 }, attackMs: 48, holdMs: 80, releaseMs: 240 });
+          stepBoth([rP], 16, 3); // 48ms peak!
+          if (canvas.stage.scale.x <= 1.7) {
+            throw new Error(`cameraPunch did not boost zoom on peak (scale=${canvas.stage.scale.x})`);
+          }
+          if (canvas.stage.rotation <= 0.03) {
+            throw new Error(`cameraPunch did not apply Dutch angle tilt (rot=${canvas.stage.rotation})`);
+          }
+          if (canvas.stage.pivot.x <= token.center.x + 8) {
+            throw new Error(`cameraPunch did not apply directional kick (pivot.x=${canvas.stage.pivot.x})`);
+          }
+          // Let impulse settle completely (hold 80 + release 240 = 320ms -> 22 ticks)
+          stepBoth([rP], 16, 22);
+          if (canvas.stage.rotation !== 0) {
+            throw new Error(`cameraPunch did not settle rotation back to 0 (rot=${canvas.stage.rotation})`);
+          }
+
+          // dolly-in (1.5 -> 1.74) then sharp pull-back (1.74 -> 1.34)
+          const dIn = rP.dollyCamera({ scale: 1.74, x: token.center.x, y: token.center.y, ms: 96, ease: Ease.inOutSine });
+          for (let i = 0; i < 7; i++) { stepBoth([rP], 16, 1); await Promise.resolve(); }
+          await dIn;
+          if (Math.abs(canvas.stage.scale.x - 1.74) > 0.03) {
+            throw new Error(`dollyCamera dolly-in missed target 1.74 (scale=${canvas.stage.scale.x})`);
+          }
+          const dOut = rP.dollyCamera({ scale: 1.34, x: token.center.x, y: token.center.y, ms: 64, ease: Ease.outCubic });
+          for (let i = 0; i < 5; i++) { stepBoth([rP], 16, 1); await Promise.resolve(); }
+          await dOut;
+          if (Math.abs(canvas.stage.scale.x - 1.34) > 0.03) {
+            throw new Error(`dollyCamera pull-back missed target 1.34 (scale=${canvas.stage.scale.x})`);
+          }
+
+          rP._halt();
+          for (let i = 0; i < 10; i++) { FinisherRunner._tickCamera(16); await Promise.resolve(); }
+          await zP2;
+          if (canvas.stage.pivot.x !== 200 || canvas.stage.scale.x !== 1 || canvas.stage.rotation !== 0) {
+            throw new Error(`halt return after punch/dolly drifted: x=${canvas.stage.pivot.x} s=${canvas.stage.scale.x} r=${canvas.stage.rotation}`);
+          }
+        } finally {
+          if (!rP._disposed) rP._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-4. photosensitiveMode suppresses cameraPunch tilt/zoom/kick; options.camera===false skips camera completely
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        globalThis.canvas.photosensitiveMode = true;
+        const rPhotoCam = new FinisherRunner({ effectId: 'cam-photo', token, seed: 304, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rPhotoCam._tickFn);
+        try {
+          rPhotoCam.cameraPunch({ zoom: 0.2, tiltDeg: 2.8, kick: 30 });
+          stepBoth([rPhotoCam], 16, 3);
+          if (canvas.stage.rotation !== 0 || FinisherRunner._getCinemaState().cameraImpulses !== 0) {
+            throw new Error('photosensitiveMode did not suppress cameraPunch');
+          }
+        } finally {
+          if (!rPhotoCam._disposed) rPhotoCam._halt();
+          globalThis.canvas.photosensitiveMode = false;
+          Hooks.callAll('canvasTearDown');
+        }
+
+        const rCamOff = new FinisherRunner({ effectId: 'cam-off', token, seed: 305, options: { intensity: 1, camera: false } });
+        canvas.app.ticker.remove(rCamOff._tickFn);
+        try {
+          await rCamOff.zoomCamera({ scale: 1.6, ms: 64, holdMs: 64, returnMs: 64 });
+          await rCamOff.focusShift({ toScale: 1.6, focusMs: 64, panMs: 64 });
+          await rCamOff.dollyCamera({ scale: 1.8, ms: 64 });
+          rCamOff.cameraPunch({ zoom: 0.2, tiltDeg: 2.5, kick: 24 });
+          if (FinisherRunner._getCinemaState().cameraActive || canvas.stage.scale.x !== 1 || canvas.stage.rotation !== 0) {
+            throw new Error('options.camera===false must leave camera untouched');
+          }
+        } finally {
+          if (!rCamOff._disposed) rCamOff._halt();
+        }
+
+        // 8l-5. Refcount across overlapping camera runners: origin preserved until last runner exits
+        canvas.stage.pivot.set(100, 120);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rA = new FinisherRunner({ effectId: 'cam-ref-a', token, seed: 306, options: { intensity: 1, camera: true } });
+        const rB = new FinisherRunner({ effectId: 'cam-ref-b', token: attackerTok, seed: 307, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rA._tickFn);
+        canvas.app.ticker.remove(rB._tickFn);
+        try {
+          const pA = rA.zoomCamera({ scale: 1.5, ms: 64, holdMs: 600, returnMs: 64 });
+          stepBoth([rA, rB], 16, 4);
+          const pB = rB.zoomCamera({ scale: 1.6, ms: 64, holdMs: 600, returnMs: 64 });
+          stepBoth([rA, rB], 16, 4);
+          if (FinisherRunner._getCinemaState().cameraDepth !== 2) {
+            throw new Error(`expected cameraDepth=2, got ${FinisherRunner._getCinemaState().cameraDepth}`);
+          }
+          rA._halt();
+          await pA;
+          stepBoth([rB], 16, 4);
+          if (FinisherRunner._getCinemaState().cameraDepth !== 1 || !FinisherRunner._getCinemaState().cameraActive) {
+            throw new Error('first runner exit released camera while second runner was still active');
+          }
+          rB._halt();
+          for (let i = 0; i < 8; i++) { FinisherRunner._tickCamera(16); await Promise.resolve(); }
+          await pB;
+          if (FinisherRunner._getCinemaState().cameraActive || canvas.stage.pivot.x !== 100 || canvas.stage.pivot.y !== 120 || canvas.stage.scale.x !== 1) {
+            throw new Error(`refcount return did not restore original (100,120,1): (${canvas.stage.pivot.x},${canvas.stage.pivot.y},${canvas.stage.scale.x})`);
+          }
+        } finally {
+          if (!rA._disposed) rA._halt();
+          if (!rB._disposed) rB._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-6. Cinema atmosphere: dynamic vignette + 7.5% letterbox bars + refcount + cinematic:false opt-out
+        const barCalls = [];
+        globalThis.showstopper = globalThis.showstopper ?? {};
+        globalThis.showstopper.cinematicBars = {
+          showLocal: (dur, h) => barCalls.push({ op: 'show', dur, h }),
+          hideLocal: () => barCalls.push({ op: 'hide' })
+        };
+        const rAtmo1 = new FinisherRunner({ effectId: 'atmo-1', token, seed: 308, options: { intensity: 1, camera: false, cinematic: true } });
+        const rAtmo2 = new FinisherRunner({ effectId: 'atmo-2', token: attackerTok, seed: 309, options: { intensity: 1, camera: false, cinematic: true } });
+        canvas.app.ticker.remove(rAtmo1._tickFn);
+        canvas.app.ticker.remove(rAtmo2._tickFn);
+        try {
+          rAtmo1.startCinematicAtmosphere({ duration: 3000, barHeight: 7.5, bars: true, vignette: true });
+          const stA1 = FinisherRunner._getCinemaState();
+          if (stA1.atmoDepth !== 1 || !stA1.atmoVignette) {
+            throw new Error('startCinematicAtmosphere did not mount dynamic vignette');
+          }
+          if (barCalls.length !== 1 || barCalls[0].op !== 'show' || barCalls[0].h !== 7.5) {
+            throw new Error(`expected 7.5% letterbox showLocal call, got ${JSON.stringify(barCalls)}`);
+          }
+          rAtmo1.vignettePulse({ peak: 0.34, holdMs: 80, releaseMs: 200 });
+          if (stA1.atmoVignette.style.opacity !== '0.34') {
+            throw new Error(`vignettePulse did not deepen vignette opacity to 0.34 (got ${stA1.atmoVignette.style.opacity})`);
+          }
+          rAtmo2.startCinematicAtmosphere({ duration: 3000, barHeight: 7.5, bars: true, vignette: true });
+          rAtmo1._halt();
+          if (barCalls.some(c => c.op === 'hide') || FinisherRunner._getCinemaState().atmoDepth !== 1) {
+            throw new Error('first runner exit hid letterbox bars while second runner was active');
+          }
+          rAtmo2._halt();
+          if (!barCalls.some(c => c.op === 'hide') || FinisherRunner._getCinemaState().atmoDepth !== 0) {
+            throw new Error('last runner exit did not hide letterbox bars');
+          }
+          if (stA1.atmoVignette.style.opacity !== '0') {
+            throw new Error(`vignette did not fade to 0 on release (opacity=${stA1.atmoVignette.style.opacity})`);
+          }
+          Hooks.callAll('canvasTearDown');
+          if (FinisherRunner._getCinemaState().atmoVignette !== null) {
+            throw new Error('canvasTearDown did not immediately remove vignette node');
+          }
+        } finally {
+          if (!rAtmo1._disposed) rAtmo1._halt();
+          if (!rAtmo2._disposed) rAtmo2._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-8. Standalone cameraPunch promoted cleanly by dollyCamera / zoomCamera (no premature release(0))
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rProm = new FinisherRunner({ effectId: 'cam-promote', token, seed: 310, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rProm._tickFn);
+        try {
+          rProm.cameraPunch({ zoom: 0.15, tiltDeg: 2.0, kick: 12, attackMs: 32, holdMs: 32, releaseMs: 64 });
+          stepBoth([rProm], 16, 2); // 32ms
+          const dP = rProm.dollyCamera({ scale: 1.7, x: token.center.x, y: token.center.y, ms: 320, ease: Ease.linear });
+          // Step past punch total (128ms) while dollyCamera is still mid-flight (160ms of 320ms)
+          for (let i = 0; i < 10; i++) { stepBoth([rProm], 16, 1); await Promise.resolve(); }
+          const stMid = FinisherRunner._getCinemaState();
+          if (!stMid.cameraActive || stMid.cameraDepth !== 1 || canvas.stage.scale.x < 1.25) {
+            throw new Error(`punch expiry clobbered dollyCamera: state=${JSON.stringify(stMid)} scale=${canvas.stage.scale.x}`);
+          }
+          for (let i = 0; i < 12; i++) { stepBoth([rProm], 16, 1); await Promise.resolve(); }
+          await dP;
+          if (Math.abs(canvas.stage.scale.x - 1.7) > 0.03) {
+            throw new Error(`promoted dollyCamera did not reach 1.7 (scale=${canvas.stage.scale.x})`);
+          }
+          rProm._halt();
+          // Must return smoothly over returnMs (default 550ms), NOT snap immediately on 1 tick
+          FinisherRunner._tickCamera(16);
+          if (!FinisherRunner._getCinemaState().cameraActive || canvas.stage.scale.x <= 1.05) {
+            throw new Error(`promoted camera snapped instantly instead of smooth return (scale=${canvas.stage.scale.x})`);
+          }
+          for (let i = 0; i < 45; i++) { FinisherRunner._tickCamera(16); await Promise.resolve(); }
+          if (FinisherRunner._getCinemaState().cameraActive || canvas.stage.scale.x !== 1) {
+            throw new Error(`promoted camera failed smooth return (scale=${canvas.stage.scale.x})`);
+          }
+        } finally {
+          if (!rProm._disposed) rProm._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-9. focusShift Beat A/holdFrom superseded by dollyCamera: delayed Beat B must NOT overwrite dollyCamera
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rRace = new FinisherRunner({
+          effectId: 'cam-race', token, seed: 311,
+          options: { intensity: 1, camera: true, attackerId: attackerTok.id }
+        });
+        canvas.app.ticker.remove(rRace._tickFn);
+        try {
+          const fsRace = rRace.focusShift({ fromScale: 1.32, toScale: 1.44, focusMs: 64, holdFromMs: 48, panMs: 128, holdMs: 200, returnMs: 64 });
+          stepBoth([rRace], 16, 5); // 80ms: Beat A finished, currently in holdFromMs
+          await Promise.resolve();
+          const dRace = rRace.dollyCamera({ scale: 1.78, x: token.center.x, y: token.center.y, ms: 160, ease: Ease.linear });
+          // Advance past holdFromMs + dolly ms; Beat B must NOT pull scale back to 1.44
+          for (let i = 0; i < 12; i++) { stepBoth([rRace], 16, 1); await Promise.resolve(); }
+          await dRace;
+          if (Math.abs(canvas.stage.scale.x - 1.78) > 0.04) {
+            throw new Error(`focusShift Beat B overwrote newer dollyCamera (scale=${canvas.stage.scale.x}, expected ~1.78)`);
+          }
+          rRace._halt();
+          await fsRace;
+        } finally {
+          if (!rRace._disposed) rRace._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-10. cameraPunch holds full peak across a long hitstop and releases cleanly after hitstop ends
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rHsP = new FinisherRunner({ effectId: 'cam-hs-punch', token, seed: 312, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rHsP._tickFn);
+        try {
+          rHsP.cameraPunch({ zoom: 0.18, tiltDeg: 2.4, kick: 20, dir: { x: 1, y: 0 }, attackMs: 32, holdMs: 40, releaseMs: 120 });
+          const hsP = rHsP.hitstop(240, { timeScale: 0.02, jitter: 0 });
+          // Step 192ms inside the 240ms hitstop (longer than attack+hold+release = 192ms without hitstop-freeze!)
+          stepBoth([rHsP], 16, 12);
+          if (canvas.stage.scale.x < 1.16 || canvas.stage.rotation < 0.035) {
+            throw new Error(`cameraPunch decayed prematurely during active hitstop (scale=${canvas.stage.scale.x}, rot=${canvas.stage.rotation})`);
+          }
+          // Finish hitstop (remaining ~64ms) then let punch release (~160ms)
+          stepBoth([rHsP], 16, 5);
+          await hsP;
+          stepBoth([rHsP], 16, 14);
+          if (canvas.stage.rotation !== 0 || FinisherRunner._getCinemaState().cameraImpulses !== 0) {
+            throw new Error(`cameraPunch did not release after hitstop ended (rot=${canvas.stage.rotation})`);
+          }
+        } finally {
+          if (!rHsP._disposed) rHsP._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-11. Real canvas.pan branch (__sstInternal: true), SmoothCamera cancellation, and low saved.s (< 0.25)
+        const prevPanFn = canvas.pan;
+        const prevSmooth = globalThis.showstopper?.smoothCamera;
+        const panCalls = [];
+        let smoothCancels = 0;
+        canvas.pan = (opts) => {
+          panCalls.push({ ...opts });
+          if (Number.isFinite(opts?.x) && Number.isFinite(opts?.y)) canvas.stage.pivot.set(opts.x, opts.y);
+          if (Number.isFinite(opts?.scale)) canvas.stage.scale.set(opts.scale, opts.scale);
+        };
+        globalThis.showstopper = globalThis.showstopper ?? {};
+        globalThis.showstopper.smoothCamera = {
+          cancelPan: () => { smoothCancels++; },
+          cancelZoom: () => { smoothCancels++; },
+          cancelAll: () => { smoothCancels++; }
+        };
+        canvas.stage.pivot.set(400, 300);
+        canvas.stage.scale.set(0.18, 0.18);
+        canvas.stage.rotation = 0;
+        const rPan = new FinisherRunner({ effectId: 'cam-pan-low', token, seed: 313, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rPan._tickFn);
+        try {
+          const zLow = rPan.zoomCamera({ scale: 1.2, ms: 64, holdMs: 32, returnMs: 64 });
+          for (let i = 0; i < 12; i++) { stepBoth([rPan], 16, 1); await Promise.resolve(); }
+          await zLow;
+          if (!panCalls.length || !panCalls.every(c => c.__sstInternal === true)) {
+            throw new Error(`canvas.pan not called with __sstInternal:true (${JSON.stringify(panCalls.slice(0, 3))})`);
+          }
+          if (smoothCancels < 2) {
+            throw new Error(`SmoothCamera cancelPan/cancelZoom not invoked during camera frames (${smoothCancels})`);
+          }
+          // Check mid-return scale went below 0.25 smoothly (not clamped at 0.25 until snap)
+          const subQuarter = panCalls.some(c => c.scale < 0.24 && c.scale > 0.18);
+          if (!subQuarter || Math.abs(canvas.stage.scale.x - 0.18) > 1e-6) {
+            throw new Error(`low saved.s (0.18) was clamped at 0.25 or drifted (final=${canvas.stage.scale.x}, subQuarter=${subQuarter})`);
+          }
+        } finally {
+          if (!rPan._disposed) rPan._halt();
+          canvas.pan = prevPanFn;
+          if (globalThis.showstopper) globalThis.showstopper.smoothCamera = prevSmooth;
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-12. Independent atmosphere refcount (bars-only vs vignette-only + max barHeight + safety duration)
+        barCalls.length = 0;
+        const rBarsOnly = new FinisherRunner({ effectId: 'atmo-bars', token, seed: 314, options: { intensity: 1, camera: false } });
+        const rVigOnly = new FinisherRunner({ effectId: 'atmo-vig', token: attackerTok, seed: 315, options: { intensity: 1, camera: false } });
+        canvas.app.ticker.remove(rBarsOnly._tickFn);
+        canvas.app.ticker.remove(rVigOnly._tickFn);
+        try {
+          rBarsOnly.startCinematicAtmosphere({ duration: 2300, barHeight: 12, bars: true, vignette: false });
+          rVigOnly.startCinematicAtmosphere({ duration: 3000, barHeight: 7.5, bars: false, vignette: true });
+          const stInd = FinisherRunner._getCinemaState();
+          if (stInd.atmoBarsDepth !== 1 || stInd.atmoVignetteDepth !== 1) {
+            throw new Error(`independent atmosphere depths wrong: ${JSON.stringify(stInd)}`);
+          }
+          if (barCalls.length !== 1 || barCalls[0].dur < 5800 || barCalls[0].h !== 12) {
+            throw new Error(`expected safety duration >= 5800ms & h=12, got ${JSON.stringify(barCalls)}`);
+          }
+          // Exiting bars-only runner must hide bars immediately while keeping vignette alive for rVigOnly
+          rBarsOnly._halt();
+          const stAfterBars = FinisherRunner._getCinemaState();
+          if (stAfterBars.atmoBarsDepth !== 0 || stAfterBars.atmoVignetteDepth !== 1 || !barCalls.some(c => c.op === 'hide')) {
+            throw new Error(`bars-only release failed independent teardown: ${JSON.stringify(stAfterBars)} ${JSON.stringify(barCalls)}`);
+          }
+          rVigOnly._halt();
+          if (FinisherRunner._getCinemaState().atmoVignetteDepth !== 0) {
+            throw new Error('vignette-only release did not drop vignetteDepth to 0');
+          }
+        } finally {
+          if (!rBarsOnly._disposed) rBarsOnly._halt();
+          if (!rVigOnly._disposed) rVigOnly._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8l-13. Normal completion (fx.complete -> _dispose) resolves pending fire-and-forget focusShift & _halt drops impulses
+        canvas.stage.pivot.set(200, 150);
+        canvas.stage.scale.set(1, 1);
+        canvas.stage.rotation = 0;
+        const rNorm = new FinisherRunner({ effectId: 'cam-norm-done', token, seed: 316, options: { intensity: 1, camera: true } });
+        canvas.app.ticker.remove(rNorm._tickFn);
+        try {
+          let fsResolved = false;
+          const fsLong = rNorm.focusShift({ toScale: 1.5, focusMs: 32, panMs: 32, holdMs: 9000, returnMs: 48 }).then(() => { fsResolved = true; });
+          stepBoth([rNorm], 16, 4);
+          // Simulate normal fx.complete() -> _dispose() while focusShift is still in holdMs=9000
+          rNorm._dispose();
+          for (let i = 0; i < 6; i++) { FinisherRunner._tickCamera(16); await Promise.resolve(); }
+          await fsLong;
+          if (!fsResolved) throw new Error('pending focusShift did not resolve on normal _dispose()');
+        } finally {
+          if (!rNorm._disposed) rNorm._halt();
+          Hooks.callAll('canvasTearDown');
+        }
+      } finally {
+        pumpPaused = false;
+        if (globalThis.showstopper) globalThis.showstopper.cinematicBars = origBars;
+        canvas.stage.pivot.set(origPx, origPy);
+        canvas.stage.scale.set(origSx, origSy);
+        canvas.stage.rotation = origRot;
+        tickers.length = 0;
+      }
+
+      // 8l-7. End-to-end live camera:true + attackerId run on real Plus finishers (or synthetic)
+      //       verifying full camera restore and 0 leaked tickers
+      {
+        const sampleIds = hasPlus
+          ? ['sniper-finisher', 'blackhole-finisher', 'singularity-finisher']
+          : [classes[0].id];
+        const origPx2 = canvas.stage.pivot.x;
+        const origPy2 = canvas.stage.pivot.y;
+        const origSx2 = canvas.stage.scale.x;
+        const origRot2 = canvas.stage.rotation;
+        const barEvents = [];
+        const prevBars = globalThis.showstopper?.cinematicBars;
+        globalThis.showstopper = globalThis.showstopper ?? {};
+        globalThis.showstopper.cinematicBars = {
+          showLocal: (dur, h, opts) => barEvents.push({ op: 'show', dur, h, opts }),
+          hideLocal: () => barEvents.push({ op: 'hide' })
+        };
+        try {
+          canvas.stage.pivot.set(300, 250);
+          canvas.stage.scale.set(1, 1);
+          canvas.stage.rotation = 0;
+          for (const fid of sampleIds) {
+            const cls = classes.find(c => c.id === fid);
+            if (!cls) continue;
+            token.destroyed = false; token.visible = true;
+            token.mesh.visible = true; token.mesh.renderable = true;
+            barEvents.length = 0;
+            await cls.runLocal({
+              id: cls.id,
+              tokenIds: [token.id],
+              seed: 707,
+              options: { intensity: 1, camera: true, cinematic: true, attackerId: attackerTok.id, removeAfter: false, preview: true }
+            });
+            // Wait for smooth camera returnMs (~820ms simulated at 16ms/2ms = ~110ms wall)
+            for (let i = 0; i < 160 && (tickers.length || FinisherRunner._getCinemaState().cameraActive); i++) {
+              await new Promise(res => setTimeout(res, 5));
+            }
+            const st = FinisherRunner._getCinemaState();
+            if (st.cameraActive || st.cameraAttached || tickers.length !== 0) {
+              throw new Error(`${fid} camera:true leaked state/ticker: ${JSON.stringify(st)} tickers=${tickers.length}`);
+            }
+            if (canvas.stage.pivot.x !== 300 || canvas.stage.pivot.y !== 250 || canvas.stage.scale.x !== 1 || canvas.stage.rotation !== 0) {
+              throw new Error(`${fid} camera:true drifted on return: (${canvas.stage.pivot.x},${canvas.stage.pivot.y},s=${canvas.stage.scale.x},r=${canvas.stage.rotation})`);
+            }
+            if (!barEvents.some(e => e.op === 'show' && Math.abs(e.h - 12.81) < 0.05 && e.opts?.elevated === true) || !barEvents.some(e => e.op === 'hide')) {
+              throw new Error(`${fid} cinematic:true did not toggle dynamic 2.39:1 elevated letterbox bars: ${JSON.stringify(barEvents)}`);
+            }
+          }
+          // Verify cinematic:false suppresses letterbox bars in runLocal
+          barEvents.length = 0;
+          const clsFirst = classes.find(c => c.id === sampleIds[0]) ?? classes[0];
+          await clsFirst.runLocal({
+            id: clsFirst.id,
+            tokenIds: [token.id],
+            seed: 708,
+            options: { intensity: 1, camera: false, cinematic: false, removeAfter: false, preview: true }
+          });
+          if (barEvents.length !== 0) {
+            throw new Error(`cinematic:false still triggered letterbox bars: ${JSON.stringify(barEvents)}`);
+          }
+        } finally {
+          Hooks.callAll('canvasTearDown');
+          if (globalThis.showstopper) globalThis.showstopper.cinematicBars = prevBars;
+          canvas.stage.pivot.set(origPx2, origPy2);
+          canvas.stage.scale.set(origSx2, origSx2);
+          canvas.stage.rotation = origRot2;
+          tickers.length = 0;
+        }
+      }
+      // 8m. Global concurrency guard: two finishers NEVER run simultaneously (same token is
+      //     deduplicated to 1 run; different tokens are serialized strictly one after another;
+      //     duplicate runId and rapid repeat auto-triggers on the same token are dropped).
+      {
+        const { FinisherEffect } = await import(`${root}/scripts/cut-ins/finishers/finisher-effect.mjs`);
+        let activeNow = 0;
+        let maxConcurrent = 0;
+        let totalRuns = 0;
+        class ConcurrencyProbeFinisher extends FinisherEffect {
+          static id = 'concurrency-probe-finisher';
+          static synth = 'none';
+          static playback = { duration: 400, camera: false, bars: false };
+          static async play(ctx) {
+            activeNow++;
+            totalRuns++;
+            if (activeNow > maxConcurrent) maxConcurrent = activeNow;
+            try {
+              await ctx.wait(80);
+            } finally {
+              activeNow--;
+            }
+          }
+        }
+        try {
+          Hooks.callAll('canvasTearDown');
+          // 1) Duplicate concurrent triggers on the SAME token -> deduplicated to 1 run
+          await Promise.all([
+            ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', tokenIds: [token.id], options: { camera: false, cinematic: false, preview: true } }),
+            ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', tokenIds: [token.id], options: { camera: false, cinematic: false, preview: true } })
+          ]);
+          if (totalRuns !== 1 || maxConcurrent !== 1) {
+            throw new Error(`same-token concurrent runs were not deduplicated: runs=${totalRuns}, maxConcurrent=${maxConcurrent}`);
+          }
+
+          // 2) Concurrent triggers on TWO DIFFERENT tokens -> serialized strictly (maxConcurrent === 1)
+          totalRuns = 0;
+          maxConcurrent = 0;
+          await Promise.all([
+            ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', tokenIds: [token.id], options: { camera: false, cinematic: false, preview: true } }),
+            ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', tokenIds: [attackerTok.id], options: { camera: false, cinematic: false, preview: true } })
+          ]);
+          if (totalRuns !== 2 || maxConcurrent !== 1) {
+            throw new Error(`cross-token concurrent runs overlapped: runs=${totalRuns}, maxConcurrent=${maxConcurrent}`);
+          }
+
+          // 3) Duplicate runId ignored
+          totalRuns = 0;
+          await ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', runId: 'dup-run-1', tokenIds: [token.id], options: { camera: false, cinematic: false, preview: true } });
+          await ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', runId: 'dup-run-1', tokenIds: [token.id], options: { camera: false, cinematic: false, preview: true } });
+          if (totalRuns !== 1) {
+            throw new Error(`duplicate runId was not skipped: runs=${totalRuns}`);
+          }
+
+          // 4) Rapid sequential auto-finisher triggers on same token -> second dropped by AUTO_TOKEN_DEDUP_MS
+          totalRuns = 0;
+          token.document.hidden = false;
+          await ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', tokenIds: [token.id], options: { camera: false, cinematic: false, hideAfter: false, auto: true } });
+          await ConcurrencyProbeFinisher.runLocal({ id: 'concurrency-probe-finisher', tokenIds: [token.id], options: { camera: false, cinematic: false, hideAfter: false, auto: true } });
+          if (totalRuns !== 1) {
+            throw new Error(`repeat auto-finisher on same token was not deduplicated: runs=${totalRuns}`);
+          }
+        } finally {
+          Hooks.callAll('canvasTearDown');
+        }
+      }
+      // 8n. Audio-sync regressions: _halt() silences synth + local PSFX voices,
+      //     event-driven fallback fires on beat() when PSFX is absent, sequential
+      //     magic finishers suppress t=0 entryImpact echo on auto-chain, narrowed
+      //     PSFX keys are used, and simultaneous climax layers stay <= 1.25.
+      {
+        const { playFinisherSound, playFinisherBeat, getActiveSynthVoiceCount, stopAllFinisherSounds } =
+          await import(`${root}/scripts/cut-ins/finishers/finisher-audio.mjs`);
+        const { FinisherRunner } = await import(`${root}/scripts/cut-ins/finishers/finisher-engine.mjs`);
+        const psfxAudio = await import(`${root}/scripts/core/psfx-audio.mjs`);
+
+        // 1) FinisherRunner._halt() must call stopAllFinisherSounds() and clear synth voices
+        stopAllFinisherSounds();
+        playFinisherSound('fire', 0.6);
+        if (getActiveSynthVoiceCount() < 1) {
+          throw new Error('expected active synth voice before _halt()');
+        }
+        const haltRunner = new FinisherRunner({
+          effectId: 'audio-halt-test',
+          token,
+          seed: 1,
+          options: { camera: false, cinematic: false }
+        });
+        haltRunner._halt();
+        if (getActiveSynthVoiceCount() !== 0) {
+          throw new Error(`FinisherRunner._halt() leaked synth voices: ${getActiveSynthVoiceCount()}`);
+        }
+        if (psfxAudio.getActiveLocalPsfxCount('finisher') !== 0) {
+          throw new Error(`FinisherRunner._halt() leaked local PSFX voices: ${psfxAudio.getActiveLocalPsfxCount('finisher')}`);
+        }
+
+        // 2) Event-driven playFinisherBeat registers a cancellable synth voice
+        playFinisherBeat('impactSlash', 0.6);
+        if (getActiveSynthVoiceCount() < 1) {
+          throw new Error('playFinisherBeat did not register an active voice');
+        }
+        stopAllFinisherSounds();
+        if (getActiveSynthVoiceCount() !== 0) {
+          throw new Error('stopAllFinisherSounds did not clear playFinisherBeat voices');
+        }
+
+        if (hasPlus) {
+          const helpers = await import(`${root}/plus/scripts/cut-ins/finishers/helpers.mjs`);
+          const { PSFX, createFinisherAudio } = helpers;
+
+          // 3) Narrowed PSFX keys check (verified branches in Free + Patreon)
+          const narrowedChecks = [
+            ['SWOOSH_LIGHT', PSFX.SWOOSH_LIGHT[0], 'psfx.weapon-swooshes.light.v1.group06'],
+            ['SWOOSH_HEAVY', PSFX.SWOOSH_HEAVY[0], 'psfx.weapon-swooshes.heavy.v1.group06'],
+            ['FIREBALL', PSFX.FIREBALL[0], 'psfx.3rd-level-spells.fireball.v1.001.explosion'],
+            ['CALL_LIGHTNING', PSFX.CALL_LIGHTNING[0], 'psfx.3rd-level-spells.call-lightning.v1.secondary'],
+            ['DIVINE_SMITE', PSFX.DIVINE_SMITE[0], 'psfx.class-features.divine-smite.v1.001.target'],
+            ['MISTY_STEP', PSFX.MISTY_STEP[0], 'psfx.2nd-level-spells.misty-step.v1.intro.generic'],
+            ['LONGBOW', PSFX.LONGBOW[0], 'psfx.ranged-weapons.longbow.v1.05ft'],
+            ['ACID_SPLASH', PSFX.ACID_SPLASH[0], 'psfx.cantrips.acid-splash.v1.05ft'],
+            ['POISON_SPRAY', PSFX.POISON_SPRAY, 'psfx.cantrips.poison-spray.v1']
+          ];
+          for (const [name, actual, expected] of narrowedChecks) {
+            if (actual !== expected) {
+              throw new Error(`PSFX.${name} must prefer '${expected}', got '${actual}'`);
+            }
+          }
+
+          // 4) Event-driven fallback without Sequencer/PSFX: startFallback() does not fire monolithic synth; beat() does
+          const fakeCls = { getSoundPath: () => '', getSoundVolume: () => 0.8 };
+          stopAllFinisherSounds();
+          const noPsfxAudio = createFinisherAudio(fakeCls, PSFX.SWOOSH_LIGHT, 'slash', 0.8);
+          if (noPsfxAudio.psfxAvailable) throw new Error('psfxAvailable must be false without Sequencer');
+          noPsfxAudio.startFallback();
+          if (getActiveSynthVoiceCount() !== 0) {
+            throw new Error('startFallback() must defer to event-driven audio.beat() when probePath is set');
+          }
+          noPsfxAudio.beat(PSFX.IMPACT_SLASH, 0.7);
+          if (getActiveSynthVoiceCount() < 1) {
+            throw new Error('audio.beat() must trigger procedural one-shot beat when PSFX is absent');
+          }
+          stopAllFinisherSounds();
+
+          // 5) Sequential magic echo suppression & 3-layer climax gain cap (<= 1.25) with mock Sequencer
+          const prevSeq = globalThis.Sequencer;
+          const prevSeqCls = globalThis.Sequence;
+          const seqPlayed = [];
+          const mockEntries = new Set([
+            'psfx.impacts.magicaleffects.fire',
+            'psfx.3rd-level-spells.fireball.v1.001.explosion',
+            'psfx.weapon-swooshes.fire.v1',
+            'psfx.cantrips.acid-splash.v1.05ft',
+            'psfx.cantrips.poison-spray.v1',
+            'psfx.ranged-weapons.longbow.v1.05ft',
+            'psfx.impacts.slashing.v1',
+            'psfx.impacts.bludgeoning.v1'
+          ]);
+          try {
+            globalThis.Sequencer = { Database: { entryExists: (p) => mockEntries.has(p) } };
+            globalThis.Sequence = class MockSeq {
+              sound() {
+                const rec = { file: null, volume: 0 };
+                const b = {
+                  file: (f) => { rec.file = f; return b; },
+                  volume: (v) => { rec.volume = v; return b; },
+                  startTime: () => b,
+                  duration: () => b,
+                  locally: () => b,
+                  play: () => { seqPlayed.push(rec); return Promise.resolve(); }
+                };
+                return b;
+              }
+            };
+
+            // Acid & Poison PSFX now enabled
+            const acidAudio = createFinisherAudio(fakeCls, PSFX.ACID_SPLASH, 'acid', 0.88, { options: {} });
+            const poisonAudio = createFinisherAudio(fakeCls, PSFX.POISON_SPRAY, 'poison', 0.88, { options: {} });
+            if (!acidAudio.psfxAvailable || !poisonAudio.psfxAvailable) {
+              throw new Error('acid and poison finishers must enable PSFX when acid-splash/poison-spray exist');
+            }
+
+            // Menu preview (no skipEntryImpactSfx) plays entryImpact; sequential auto-chain skips it
+            seqPlayed.length = 0;
+            const previewFire = createFinisherAudio(fakeCls, PSFX.IMPACT_FIRE, 'fire', 0.82, { options: { preview: true } });
+            previewFire.beat(PSFX.IMPACT_FIRE, 0.84, { entryImpact: true });
+            previewFire.beat(PSFX.FIREBALL, 0.62, { entryLayer: true });
+            if (!seqPlayed.some((r) => r.file === 'psfx.impacts.magicaleffects.fire')) {
+              throw new Error('menu preview must still play t=0 entryImpact PSFX');
+            }
+
+            seqPlayed.length = 0;
+            const chainFire = createFinisherAudio(fakeCls, PSFX.IMPACT_FIRE, 'fire', 0.82, {
+              options: { fromSequentialHit: true, skipEntryImpactSfx: true }
+            });
+            chainFire.beat(PSFX.IMPACT_FIRE, 0.84, { entryImpact: true });
+            chainFire.beat(PSFX.FIREBALL, 0.62, { entryLayer: true });
+            if (seqPlayed.some((r) => r.file === 'psfx.impacts.magicaleffects.fire')) {
+              throw new Error('sequential auto-chain must skip redundant t=0 entryImpact PSFX');
+            }
+            if (!seqPlayed.some((r) => r.file === 'psfx.3rd-level-spells.fireball.v1.001.explosion')) {
+              throw new Error('sequential auto-chain should still play softened secondary entryLayer');
+            }
+
+            // Climax 3-layer gain budget cap (sum of requested gains in 40ms window <= 1.25)
+            seqPlayed.length = 0;
+            const climaxCls = { getSoundPath: () => '', getSoundVolume: () => 1.0 };
+            const climaxAudio = createFinisherAudio(climaxCls, PSFX.LONGBOW, 'bow', 0.86);
+            climaxAudio.beat(PSFX.LONGBOW, 0.9);
+            climaxAudio.beat(PSFX.IMPACT_SLASH, 0.9);
+            climaxAudio.beat(PSFX.IMPACT_BLUNT, 0.9);
+            const rawSum = seqPlayed.reduce((acc, r) => acc + r.volume, 0);
+            if (rawSum > 1.26) {
+              throw new Error(`3-layer climax sum exceeded 1.25 cap: got ${rawSum.toFixed(3)}`);
+            }
+          } finally {
+            globalThis.Sequencer = prevSeq;
+            globalThis.Sequence = prevSeqCls;
+          }
+        }
+      }
+
+      // 8o. Ranged-body (perforatable Canvas2D holes + pinned projectiles) & world-physics
+      //     (wall-clamped movement, safe gun-kata paths, real wall/tile raycast ricochets).
+      {
+        const { FinisherRunner } = await import(`${root}/scripts/cut-ins/finishers/finisher-engine.mjs`);
+        const prevWalls = canvas.walls;
+        const prevTiles = canvas.tiles;
+        const prevConfig = globalThis.CONFIG;
+        const prevConst = globalThis.CONST;
+
+        try {
+          globalThis.CONST = {
+            ...(prevConst ?? {}),
+            WALL_MOVEMENT_TYPES: { NONE: 0, NORMAL: 20 },
+            WALL_DOOR_STATES: { CLOSED: 0, OPEN: 1, LOCKED: 2 }
+          };
+
+          // Free FinisherRunner._clampDashToWalls stops before solid walls and ignores open doors / ethereal walls
+          const dashRunner = new FinisherRunner({
+            effectId: 'dash-wall-test',
+            token,
+            seed: 42,
+            options: { camera: false, cinematic: false }
+          });
+          canvas.walls = {
+            placeables: [
+              { id: 'w-solid', document: { id: 'w-solid', c: [300, 0, 300, 600], move: 20, door: 0, ds: 0 } },
+              { id: 'w-open', document: { id: 'w-open', c: [200, 0, 200, 600], move: 20, door: 1, ds: 1 } },
+              { id: 'w-none', document: { id: 'w-none', c: [250, 0, 250, 600], move: 0, door: 0, ds: 0 } }
+            ]
+          };
+          const clampedDash = dashRunner._clampDashToWalls({ x: 100, y: 300 }, { x: 450, y: 300 }, 30);
+          if (clampedDash.x > 271 || clampedDash.x < 260) {
+            throw new Error(`dashStrike wall clamp failed: expected x ~270 before wall at x=300, got x=${clampedDash.x}`);
+          }
+          dashRunner._halt();
+
+          if (hasPlus) {
+            const worldPhys = await import(`${root}/plus/scripts/cut-ins/finishers/world-physics.mjs`);
+            const rangedBody = await import(`${root}/plus/scripts/cut-ins/finishers/ranged-body.mjs`);
+
+            // 1) createPerforatableBody: punchHole uses destination-out + updates texture,
+            //    pinProjectile attaches inside bodyContainer, cleanup destroys texture cleanly.
+            const perfRunner = new FinisherRunner({
+              effectId: 'perforatable-body-test',
+              token,
+              seed: 7,
+              options: { camera: false, cinematic: false }
+            });
+            const perfCap = perfRunner.capture({ cols: 6, rows: 6 });
+            const body = rangedBody.createPerforatableBody(perfRunner, perfCap);
+            if (!body.bodyContainer || !body.ctx2d || !body.texture) {
+              throw new Error('createPerforatableBody did not initialize Canvas2D texture and bodyContainer');
+            }
+            const beforeUpdates = body.texture.baseTexture._updates;
+            body.punchHole(8, -6, 14, { smoke: false });
+            const hasDestOut = body.ctx2d._ops.some((o) => o.op === 'fill' && o.gco === 'destination-out');
+            if (!hasDestOut) {
+              throw new Error('punchHole did not carve a destination-out cutout on Canvas2D');
+            }
+            if (body.texture.baseTexture._updates <= beforeUpdates) {
+              throw new Error('punchHole did not call texture.baseTexture.update()');
+            }
+            const pinNode = new PIXI.Graphics();
+            body.pinProjectile(pinNode, 5, 5, 0.4, { quiver: false });
+            if (pinNode.parent !== body.bodyContainer || !body.bodyContainer.children.includes(pinNode)) {
+              throw new Error('pinProjectile did not attach projectile node inside bodyContainer');
+            }
+            const texRef = body.texture;
+            perfRunner._halt();
+            if (!texRef.destroyed) {
+              throw new Error('createPerforatableBody cleanup did not destroy offscreen PIXI.Texture');
+            }
+
+            // 2) clampMovementToWalls & findSafeAttackerPath: stops before wall, never crosses wall,
+            //    keeps gun-kata steps strictly on the open side of a wall.
+            canvas.walls = {
+              placeables: [
+                { id: 'w-vert', document: { id: 'w-vert', c: [500, 100, 500, 900], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            canvas.tiles = { placeables: [] };
+
+            const cl = worldPhys.clampMovementToWalls({ x: 350, y: 500 }, { x: 650, y: 500 }, 28);
+            if (!cl.hitWall) throw new Error('clampMovementToWalls must set hitWall: true when wall blocks move');
+            if (cl.x >= 500 || cl.x > 473) {
+              throw new Error(`clampMovementToWalls crossed or did not respect padRadius before x=500 wall: got x=${cl.x}`);
+            }
+            if (!cl.normal || cl.normal.x >= -0.9) {
+              throw new Error(`clampMovementToWalls returned wrong wall normal: ${JSON.stringify(cl.normal)}`);
+            }
+
+            // Target is at (440, 500) just left of the vertical wall at x=500; attacker starts at (320, 500).
+            // Desired gun-kata steps try to orbit behind x=500 (on the wrong side of the wall!).
+            const atkStart = { x: 320, y: 500 };
+            const tgtPos = { x: 440, y: 500 };
+            const desiredGunfu = [
+              { x: 560, y: 460 },
+              { x: 560, y: 560 },
+              { x: 380, y: 390 },
+              { x: 540, y: 500 }
+            ];
+            const safePath = worldPhys.findSafeAttackerPath(atkStart, tgtPos, desiredGunfu, 26);
+            if (safePath.length !== desiredGunfu.length) {
+              throw new Error(`findSafeAttackerPath length mismatch: got ${safePath.length}`);
+            }
+            let prev = atkStart;
+            for (let i = 0; i < safePath.length; i++) {
+              const step = safePath[i];
+              if (step.x >= 500) {
+                throw new Error(`findSafeAttackerPath placed step ${i} across wall x=500: (${step.x}, ${step.y})`);
+              }
+              if (worldPhys.hasWallBetween(prev, step)) {
+                throw new Error(`findSafeAttackerPath step ${i} transition crossed a wall`);
+              }
+              if (worldPhys.hasWallBetween(step, tgtPos)) {
+                throw new Error(`findSafeAttackerPath step ${i} lost line-of-sight to target`);
+              }
+              prev = step;
+            }
+
+            // 3) findRealRicochetPoints:
+            //    (a) real wall segment bounce with valid surface normal
+            canvas.walls = {
+              placeables: [
+                { id: 'w-north', document: { id: 'w-north', c: [100, 200, 900, 200], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            canvas.tiles = { placeables: [] };
+            const wallBounces = worldPhys.findRealRicochetPoints({ x: 300, y: 400 }, { x: 700, y: 400 }, 2, () => 0.4, 100);
+            if (!wallBounces.length || wallBounces[0].kind !== 'wall') {
+              throw new Error(`findRealRicochetPoints did not bounce off real wall: ${JSON.stringify(wallBounces)}`);
+            }
+            if (Math.abs(wallBounces[0].y - 200) > 1 || wallBounces[0].ny < 0.9) {
+              throw new Error(`findRealRicochetPoints wall bounce geometry/normal wrong: ${JSON.stringify(wallBounces[0])}`);
+            }
+
+            //    (b) unblocked tile edge bounce
+            canvas.walls = { placeables: [] };
+            canvas.tiles = {
+              placeables: [
+                { id: 't-pillar', visible: true, document: { id: 't-pillar', x: 440, y: 180, width: 120, height: 80, rotation: 0, hidden: false, roof: false, elevation: 0 } }
+              ]
+            };
+            const tileBounces = worldPhys.findRealRicochetPoints({ x: 300, y: 420 }, { x: 700, y: 420 }, 1, () => 0.3, 100);
+            if (!tileBounces.length || tileBounces[0].kind !== 'tile' || tileBounces[0].surfaceId !== 't-pillar') {
+              throw new Error(`findRealRicochetPoints did not bounce off unblocked tile edge: ${JSON.stringify(tileBounces)}`);
+            }
+
+            //    (c) rejects a tile blocked behind a wall (wall sits between tile and duel, with open-door/one-way? No: solid wall blocks tile, so tile MUST NOT be chosen!)
+            canvas.walls = {
+              placeables: [
+                { id: 'w-blocker', document: { id: 'w-blocker', c: [100, 300, 900, 300], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            canvas.tiles = {
+              placeables: [
+                { id: 't-hidden-behind-wall', visible: true, document: { id: 't-hidden-behind-wall', x: 440, y: 120, width: 120, height: 80, rotation: 0, hidden: false, roof: false, elevation: 0 } }
+              ]
+            };
+            const blockedTest = worldPhys.findRealRicochetPoints({ x: 300, y: 460 }, { x: 700, y: 460 }, 3, () => 0.5, 100);
+            if (blockedTest.some((b) => b.surfaceId === 't-hidden-behind-wall')) {
+              throw new Error(`findRealRicochetPoints selected a tile blocked behind a wall: ${JSON.stringify(blockedTest)}`);
+            }
+            if (!blockedTest.some((b) => b.kind === 'wall' && b.surfaceId === 'w-blocker')) {
+              throw new Error(`findRealRicochetPoints should bounce off the nearer blocking wall instead: ${JSON.stringify(blockedTest)}`);
+            }
+
+            //    (d) empty open field -> falls back cleanly to kind: 'ground'
+            canvas.walls = { placeables: [] };
+            canvas.tiles = { placeables: [] };
+            const groundBounces = worldPhys.findRealRicochetPoints({ x: 300, y: 460 }, { x: 700, y: 460 }, 3, () => 0.5, 100);
+            if (groundBounces.length !== 3 || !groundBounces.every((b) => b.kind === 'ground')) {
+              throw new Error(`findRealRicochetPoints empty-field fallback must return kind='ground': ${JSON.stringify(groundBounces)}`);
+            }
+
+            //    (e) grazing-incidence wall clamp: diagonal move approaching x=500 wall must keep full pad clearance
+            canvas.walls = {
+              placeables: [
+                { id: 'w-grazing', document: { id: 'w-grazing', c: [500, 0, 500, 900], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            canvas.tiles = { placeables: [] };
+            const grazingCl = worldPhys.clampMovementToWalls({ x: 400, y: 300 }, { x: 485, y: 500 }, 30);
+            if (!grazingCl.hitWall || grazingCl.x > 471) {
+              throw new Error(`grazing clampMovementToWalls clipped into wall x=500 with pad=30: ${JSON.stringify(grazingCl)}`);
+            }
+
+            //    (f) 2-surface chained ricochet: corner walls with an obstacle blocking direct S1->target
+            //        must NEVER return a broken single-hop that shoots through a wall, and must emit valid chain legs.
+            canvas.walls = {
+              placeables: [
+                { id: 'w-north', document: { id: 'w-north', c: [100, 150, 850, 150], move: 20, door: 0, ds: 0 } },
+                { id: 'w-east', document: { id: 'w-east', c: [850, 150, 850, 750], move: 20, door: 0, ds: 0 } },
+                { id: 'w-mid', document: { id: 'w-mid', c: [480, 320, 480, 620], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            const cornerAtk = { x: 300, y: 460 };
+            const cornerTgt = { x: 660, y: 460 };
+            const cornerBounces = worldPhys.findRealRicochetPoints(cornerAtk, cornerTgt, 4, () => 0.4, 100);
+            if (!cornerBounces.length || cornerBounces.every((b) => b.kind === 'ground')) {
+              throw new Error(`expected real wall ricochets in walled corner, got ${JSON.stringify(cornerBounces)}`);
+            }
+            if (!cornerBounces.some((b) => Array.isArray(b.chain) && b.chain.length === 2)) {
+              throw new Error(`expected at least one 2-surface chained ricochet in walled corner, got ${JSON.stringify(cornerBounces)}`);
+            }
+            for (const b of cornerBounces) {
+              const hops = b.chain?.length ? b.chain : [b];
+              let prevPt = cornerAtk;
+              for (const hop of hops) {
+                const probe = { x: hop.x + hop.nx * 3.5, y: hop.y + hop.ny * 3.5 };
+                const ignoreIds = [hop.surfaceId].filter(Boolean);
+                if (worldPhys.hasWallBetween(prevPt, probe, ignoreIds.length ? { ignoreWallIds: ignoreIds } : undefined)) {
+                  throw new Error(`ricochet leg crossed a wall: ${JSON.stringify({ prevPt, hop })}`);
+                }
+                prevPt = probe;
+              }
+              const lastHop = hops[hops.length - 1];
+              const lastIgnore = lastHop.surfaceId ? { ignoreWallId: lastHop.surfaceId } : undefined;
+              if (worldPhys.hasWallBetween(prevPt, cornerTgt, lastIgnore)) {
+                throw new Error(`ricochet final leg to target crossed a wall: ${JSON.stringify(b)}`);
+              }
+            }
+
+            //    (g) toppleAndSlide wall slump against a BOTTOM wall (normal = (0, -1)) must NOT clip into wall
+            const tcx = token.center.x;
+            const tcy = token.center.y;
+            const southWallY = tcy + 90;
+            canvas.walls = {
+              placeables: [
+                { id: 'w-south', document: { id: 'w-south', c: [tcx - 400, southWallY, tcx + 400, southWallY], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            const slumpRunner = new FinisherRunner({
+              effectId: 'wall-slump-test',
+              token,
+              seed: 11,
+              options: { camera: false, cinematic: false }
+            });
+            const slumpCap = slumpRunner.capture({ cols: 4, rows: 4 });
+            const slumpBody = rangedBody.createPerforatableBody(slumpRunner, slumpCap);
+            const slumpRes = await slumpBody.toppleAndSlide({
+              dir: { x: 0, y: 1 },
+              dist: 220,
+              duration: 480,
+              padRadius: 34,
+              poolOnLand: false
+            });
+            if (!slumpRes.hitWall || slumpRes.endPos.y > southWallY - 26 || slumpBody.bodyContainer.position.y > southWallY - 26) {
+              throw new Error(`toppleAndSlide slumped into bottom wall y=${southWallY}: res=${JSON.stringify(slumpRes)}, spriteY=${slumpBody.bodyContainer.position.y}`);
+            }
+            slumpRunner._halt();
+
+            //    (h) axe-cleave & axe-behead cumulative meshAnim deltas stay strictly on the open side of a wall
+            //        attackerTok sits at (1000, 600) attacking LEFT toward token at (600, 600); wall stands behind victim at x=490.
+            const behindWallX = tcx - 110;
+            canvas.walls = {
+              placeables: [
+                { id: 'w-behind-victim', document: { id: 'w-behind-victim', c: [behindWallX, tcy - 400, behindWallX, tcy + 400], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            const prevMeshAnim = globalThis.showstopper.meshAnim;
+            const axeOffsets = new Map();
+            let axeMinWorldX = Infinity;
+            const atkStartX = attackerTok.center.x;
+            try {
+              globalThis.showstopper.meshAnim = {
+                animate: async (tok, props) => {
+                  const off = axeOffsets.get(tok.id) ?? { x: 0, y: 0 };
+                  off.x += Number(props?.x) || 0;
+                  off.y += Number(props?.y) || 0;
+                  axeOffsets.set(tok.id, off);
+                  const wx = (tok.center?.x ?? 0) + off.x;
+                  if (wx < axeMinWorldX) axeMinWorldX = wx;
+                },
+                reset: async (tok) => {
+                  axeOffsets.set(tok.id, { x: 0, y: 0 });
+                }
+              };
+              for (const fid of ['axe-cleave-finisher', 'axe-behead-finisher']) {
+                axeOffsets.clear();
+                axeMinWorldX = Infinity;
+                const cls = classes.find((c) => c.id === fid);
+                await cls.runLocal({
+                  id: fid,
+                  tokenIds: [token.id],
+                  seed: 42,
+                  options: { intensity: 1, camera: false, removeAfter: false, preview: true, attackerId: attackerTok.id }
+                });
+                for (let i = 0; i < 30 && tickers.length; i++) await new Promise((r) => setTimeout(r, 2));
+                if (!Number.isFinite(axeMinWorldX) || axeMinWorldX >= atkStartX) {
+                  throw new Error(`${fid} did not animate attacker mesh toward target (minWorldX=${axeMinWorldX}, startX=${atkStartX})`);
+                }
+                if (axeMinWorldX <= behindWallX || axeMinWorldX < tcx) {
+                  throw new Error(`${fid} accumulated meshAnim delta overshot victim/wall x=${behindWallX}: minWorldX=${axeMinWorldX}`);
+                }
+              }
+            } finally {
+              globalThis.showstopper.meshAnim = prevMeshAnim;
+            }
+          }
+        } finally {
+          canvas.walls = prevWalls;
+          canvas.tiles = prevTiles;
+          globalThis.CONFIG = prevConfig;
+          globalThis.CONST = prevConst;
+        }
+      }
+    }
+
+    // 8n. Corpse aftermath, persistent through-body holes filter, seamless physical knockback/rotation,
+    //     strict wall/sceneRect clamping, stronger wall-collision shake, preview immutability, and heal cleanup.
+    {
+      const corpseMod = await import(`${root}/scripts/cut-ins/finishers/corpse-holes.mjs`);
+      const { syncTokenCorpseHoles, clearCorpse } = corpseMod;
+
+      // (a) Core corpse-holes.mts: attaches/removes CorpseHolesFilter cleanly without clobbering
+      //     unrelated filters, computes exact rotated/zoomed UV->local matrix, and clearCorpse restores state.
+      {
+        const existingFilter = { name: 'unrelated-filter' };
+        const clearPatches = [];
+        const corpseTok = makeToken('tok-corpse-filter');
+        corpseTok.w = 100;
+        corpseTok.h = 100;
+        corpseTok.center = { x: 300, y: 400 };
+        corpseTok.mesh.x = 300;
+        corpseTok.mesh.y = 400;
+        corpseTok.mesh.width = 100;
+        corpseTok.mesh.height = 100;
+        corpseTok.mesh.rotation = Math.PI / 2; // 90 deg CW
+        corpseTok.mesh.parent = { worldTransform: { a: 2, b: 0, c: 0, d: 2, tx: -100, ty: -50 } };
+        corpseTok.mesh.filters = [existingFilter];
+        corpseTok.document = {
+          id: 'tok-corpse-filter',
+          x: 250,
+          y: 350,
+          width: 1,
+          height: 1,
+          rotation: 90,
+          lockRotation: false,
+          hidden: false,
+          alpha: 1,
+          texture: { scaleX: 1, scaleY: 1 },
+          flags: {
+            showstopper: {
+              corpseDamage: {
+                holes: [
+                  { nx: 0.2, ny: 0.0, nr: 0.12, jaggedness: 0.25, seed: 17.5, scorch: true, bloodDisabled: false, bloodDark: 0x450a0a, bloodBase: 0xb91c1c }
+                ],
+                origRotation: 15,
+                origLockRotation: true,
+                tint: 0xd0c0c0
+              }
+            }
+          },
+          update: async (patch, opts) => {
+            clearPatches.push({ patch, opts });
+            if (patch && 'flags.showstopper.-=corpseDamage' in patch) {
+              delete corpseTok.document.flags.showstopper.corpseDamage;
+            }
+            if (patch && 'rotation' in patch) corpseTok.document.rotation = patch.rotation;
+            if (patch && 'lockRotation' in patch) corpseTok.document.lockRotation = patch.lockRotation;
+          }
+        };
+
+        const attached = syncTokenCorpseHoles(corpseTok);
+        if (!attached || !Array.isArray(corpseTok.mesh.filters) || corpseTok.mesh.filters.length !== 2) {
+          throw new Error(`corpse-holes did not attach filter while preserving existing filters: ${corpseTok.mesh.filters?.length}`);
+        }
+        if (corpseTok.mesh.filters[0] !== existingFilter || corpseTok.mesh.filters[1] !== attached) {
+          throw new Error('corpse-holes clobbered unrelated filter on token.mesh.filters');
+        }
+
+        // Verify matrix math in apply(): hole at local (+20, 0) -> rotated 90 deg CW -> world (300, 420) -> screen (500, 790)
+        // With sourceFrame (400, 650), inputSize (256, 256) -> vTextureCoord = ((500-400)/256, (790-650)/256)
+        attached.apply(
+          { activeState: { sourceFrame: { x: 400, y: 650, width: 200, height: 200 } } },
+          { baseTexture: { width: 256, height: 256 }, width: 256, height: 256 },
+          {},
+          false
+        );
+        const u = attached.uniforms;
+        const uvX = (500 - 400) / 256;
+        const uvY = (790 - 650) / 256;
+        const screenX = uvX * u.uInputSize[0] + u.uInputOffset[0];
+        const screenY = uvY * u.uInputSize[1] + u.uInputOffset[1];
+        const dsX = screenX - u.uScreenCenter[0];
+        const dsY = screenY - u.uScreenCenter[1];
+        const localNx = u.uScreenToNorm[0] * dsX + u.uScreenToNorm[1] * dsY;
+        const localNy = u.uScreenToNorm[2] * dsX + u.uScreenToNorm[3] * dsY;
+        if (Math.abs(localNx - 0.2) > 1e-4 || Math.abs(localNy - 0.0) > 1e-4) {
+          throw new Error(`CorpseHolesFilter matrix math wrong under 90deg+2x zoom: expected (0.2, 0), got (${localNx}, ${localNy})`);
+        }
+
+        // Unsetting flag detaches filter cleanly and keeps unrelated filter
+        const savedFlag = corpseTok.document.flags.showstopper.corpseDamage;
+        delete corpseTok.document.flags.showstopper.corpseDamage;
+        syncTokenCorpseHoles(corpseTok);
+        if (!attached.destroyed || corpseTok.mesh.filters.length !== 1 || corpseTok.mesh.filters[0] !== existingFilter) {
+          throw new Error('corpse-holes did not detach and destroy filter when corpseDamage flag was unset');
+        }
+
+        // Re-attach and verify clearCorpse() API restores origRotation & origLockRotation
+        corpseTok.document.flags.showstopper.corpseDamage = savedFlag;
+        const reAttached = syncTokenCorpseHoles(corpseTok);
+        if (!reAttached || corpseTok.mesh.filters.length !== 2) {
+          throw new Error('corpse-holes failed to re-attach filter');
+        }
+        await globalThis.showstopper.finishers.clearCorpse(corpseTok);
+        if (!reAttached.destroyed || corpseTok.mesh.filters.length !== 1) {
+          throw new Error('clearCorpse did not detach CorpseHolesFilter');
+        }
+        const cp = clearPatches.at(-1);
+        if (!cp || cp.patch.rotation !== 15 || cp.patch.lockRotation !== true || cp.patch['flags.showstopper.-=corpseDamage'] !== null) {
+          throw new Error(`clearCorpse did not restore origRotation/origLockRotation & unset flag: ${JSON.stringify(cp)}`);
+        }
+
+        // Auto heal cleanup: preUpdateActor (0 HP) -> updateActor (12 HP) clears corpse automatically
+        corpseTok.document.flags.showstopper.corpseDamage = savedFlag;
+        corpseTok.document.rotation = 90;
+        corpseTok.document.lockRotation = false;
+        syncTokenCorpseHoles(corpseTok);
+        const healActor = {
+          id: 'actor-heal-corpse',
+          uuid: 'Actor.actor-heal-corpse',
+          system: { attributes: { hp: { value: 0 } } },
+          getActiveTokens: () => [corpseTok]
+        };
+        const patchesBeforeHeal = clearPatches.length;
+        // Updating non-HP field must NOT clear corpse
+        Hooks.callAll('preUpdateActor', healActor);
+        Hooks.callAll('updateActor', healActor, { name: 'Renamed' });
+        await new Promise(r => setTimeout(r, 5));
+        if (clearPatches.length !== patchesBeforeHeal) {
+          throw new Error('non-HP updateActor erroneously cleared corpseDamage');
+        }
+        // Healing from 0 -> 12 HP MUST clear corpse and restore origRotation/origLockRotation
+        Hooks.callAll('preUpdateActor', healActor);
+        healActor.system.attributes.hp.value = 12;
+        Hooks.callAll('updateActor', healActor, { system: { attributes: { hp: { value: 12 } } } });
+        await new Promise(r => setTimeout(r, 10));
+        if (clearPatches.length !== patchesBeforeHeal + 1) {
+          throw new Error('healing actor from 0 -> 12 HP did not trigger clearCorpse');
+        }
+        if (corpseTok.document.rotation !== 15 || corpseTok.document.lockRotation !== true) {
+          throw new Error(`heal cleanup did not restore origRotation/origLockRotation: rot=${corpseTok.document.rotation}, lock=${corpseTok.document.lockRotation}`);
+        }
+        // Calling clearCorpse directly on already-clean token stays safe AND must not emit a redundant doc.update
+        const patchesBeforeCleanClear = clearPatches.length;
+        const cleanResult = await clearCorpse(corpseTok);
+        if (cleanResult !== false || clearPatches.length !== patchesBeforeCleanClear) {
+          throw new Error(`clearCorpse on clean token should be a no-op, got result=${cleanResult}, deltaPatches=${clearPatches.length - patchesBeforeCleanClear}`);
+        }
+
+        // Verify preferred `mesh.worldTransform` + mirrored `scaleX < 0` + custom offscreen RenderTexture transform
+        {
+          corpseTok.document.flags.showstopper.corpseDamage = savedFlag;
+          const wtFilter = syncTokenCorpseHoles(corpseTok);
+          // Token rotated 90deg CW, mirrored scaleX=-0.5, scaleY=0.5, rendered into RenderTexture centered at (120, 130)
+          // worldTransform = T(120,130) * R(90deg) * S(-0.5, 0.5) => a=0, b=-0.5, c=-0.5, d=0, tx=120, ty=130
+          corpseTok.mesh.scale = { x: -0.5, y: 0.5 };
+          corpseTok.mesh.worldTransform = { a: 0, b: -0.5, c: -0.5, d: 0, tx: 120, ty: 130 };
+          // Deliberately set stale parent.worldTransform to ensure mesh.worldTransform wins during offscreen baking
+          corpseTok.mesh.parent = { worldTransform: { a: 9, b: 0, c: 0, d: 9, tx: 9999, ty: 9999 } };
+          wtFilter.apply(
+            { activeState: { sourceFrame: { x: 20, y: 30, width: 200, height: 200 } } },
+            { baseTexture: { width: 256, height: 256 }, width: 256, height: 256 },
+            {},
+            false
+          );
+          const u2 = wtFilter.uniforms;
+          // Local (+20, 0) rotated 90deg CW in RT space => (120, 150) => UV = ((120-20)/256, (150-30)/256)
+          const uvX2 = (120 - 20) / 256;
+          const uvY2 = (150 - 30) / 256;
+          const sx2 = uvX2 * u2.uInputSize[0] + u2.uInputOffset[0];
+          const sy2 = uvY2 * u2.uInputSize[1] + u2.uInputOffset[1];
+          const dsX2 = sx2 - u2.uScreenCenter[0];
+          const dsY2 = sy2 - u2.uScreenCenter[1];
+          const lnx2 = u2.uScreenToNorm[0] * dsX2 + u2.uScreenToNorm[1] * dsY2;
+          const lny2 = u2.uScreenToNorm[2] * dsX2 + u2.uScreenToNorm[3] * dsY2;
+          if (Math.abs(lnx2 - 0.2) > 1e-4 || Math.abs(lny2 - 0.0) > 1e-4) {
+            throw new Error(`CorpseHolesFilter worldTransform+mirrored math wrong: expected (0.2, 0), got (${lnx2}, ${lny2})`);
+          }
+          delete corpseTok.mesh.worldTransform;
+        }
+
+        // Verify unlinked NPC healing via `preUpdateActorDelta` / `updateActorDelta` clears corpseDamage once
+        {
+          const deltaPatches = [];
+          const unlinkedTok = makeToken('tok-corpse-delta');
+          unlinkedTok.document = {
+            id: 'tok-corpse-delta',
+            rotation: 120,
+            lockRotation: false,
+            flags: { showstopper: { corpseDamage: { ...savedFlag } } },
+            update: async (patch) => {
+              deltaPatches.push(patch);
+              if ('flags.showstopper.-=corpseDamage' in patch) delete unlinkedTok.document.flags.showstopper.corpseDamage;
+              if ('rotation' in patch) unlinkedTok.document.rotation = patch.rotation;
+              if ('lockRotation' in patch) unlinkedTok.document.lockRotation = patch.lockRotation;
+            }
+          };
+          const synthActor = {
+            id: 'synth-npc',
+            uuid: 'Scene.s1.Token.tok-corpse-delta.Actor.synth-npc',
+            system: { attributes: { hp: { value: 0 } } },
+            token: { id: 'tok-corpse-delta', object: unlinkedTok }
+          };
+          const fakeDelta = { parent: unlinkedTok.document, syntheticActor: synthActor };
+          unlinkedTok.document.object = unlinkedTok;
+          Hooks.callAll('preUpdateActorDelta', fakeDelta);
+          synthActor.system.attributes.hp.value = 9;
+          Hooks.callAll('updateActorDelta', fakeDelta, { system: { attributes: { hp: { value: 9 } } } });
+          await new Promise(r => setTimeout(r, 10));
+          if (deltaPatches.length !== 1 || unlinkedTok.document.rotation !== 15 || unlinkedTok.document.lockRotation !== true) {
+            throw new Error(`updateActorDelta heal cleanup failed: patches=${deltaPatches.length}, rot=${unlinkedTok.document.rotation}`);
+          }
+        }
+      }
+
+      // (b) Plus ranged finishers: all 11 declare aftermath === 'corpse' and default hideToken === false,
+      //     toppleAndSlide physically moves/rotates/perforates token with wall clamp + shake,
+      //     and preview: true NEVER mutates token.document.
+      if (hasPlus) {
+        const RANGED_CORPSE_IDS = [
+          'volley-finisher',
+          'bow-pierce-finisher',
+          'bow-rain-finisher',
+          'thrown-impale-finisher',
+          'thrown-barrage-finisher',
+          'deadeye-finisher',
+          'pistol-ricochet-finisher',
+          'pistol-gunfu-finisher',
+          'buckshot-finisher',
+          'sniper-finisher',
+          'rifle-burst-finisher'
+        ];
+        for (const fid of RANGED_CORPSE_IDS) {
+          const cls = globalThis.showstopper.finishers.get(fid);
+          if (!cls) throw new Error(`missing ranged finisher ${fid}`);
+          if (cls.aftermath !== 'corpse') {
+            throw new Error(`${fid} expected aftermath === 'corpse', got ${cls.aftermath}`);
+          }
+          const hideDef = cls.getSettingsSchema().find((s) => s.name === 'hideToken')?.default;
+          if (hideDef !== false) {
+            throw new Error(`${fid} expected default hideToken === false, got ${hideDef}`);
+          }
+        }
+
+        const worldPhys = await import(`${root}/plus/scripts/cut-ins/finishers/world-physics.mjs`);
+        const rangedBody = await import(`${root}/plus/scripts/cut-ins/finishers/ranged-body.mjs`);
+        const prevWalls2 = canvas.walls;
+        const prevDims = canvas.dimensions;
+        try {
+          const wallX = 720;
+          canvas.walls = {
+            placeables: [
+              { id: 'w-corpse-east', document: { id: 'w-corpse-east', c: [wallX, 100, wallX, 1100], move: 20, door: 0, ds: 0 } }
+            ]
+          };
+          canvas.dimensions = { sceneRect: { x: 0, y: 0, width: 1200, height: 1200 } };
+
+          const combatUpdates = [];
+          const combatTok = makeToken('tok-corpse-combat');
+          combatTok.w = 100;
+          combatTok.h = 100;
+          combatTok.bounds = new FakeRect(550, 550, 100, 100);
+          combatTok.center = { x: 600, y: 600 };
+          combatTok.mesh.x = 600;
+          combatTok.mesh.y = 600;
+          combatTok.mesh.width = 100;
+          combatTok.mesh.height = 100;
+          combatTok.mesh.rotation = 0;
+          combatTok.document = {
+            id: 'tok-corpse-combat',
+            x: 550,
+            y: 550,
+            width: 1,
+            height: 1,
+            rotation: 20,
+            lockRotation: true,
+            hidden: false,
+            alpha: 1,
+            texture: { scaleX: 1, scaleY: 1 },
+            flags: {},
+            update: async (patch, opts) => {
+              combatUpdates.push({ patch, opts });
+              if (patch && 'x' in patch) combatTok.document.x = patch.x;
+              if (patch && 'y' in patch) combatTok.document.y = patch.y;
+              if (patch && 'rotation' in patch) combatTok.document.rotation = patch.rotation;
+              if (patch && 'lockRotation' in patch) combatTok.document.lockRotation = patch.lockRotation;
+              if (patch && 'flags.showstopper.corpseDamage' in patch) {
+                combatTok.document.flags.showstopper = {
+                  ...(combatTok.document.flags.showstopper ?? {}),
+                  corpseDamage: patch['flags.showstopper.corpseDamage']
+                };
+              }
+            }
+          };
+
+          // 1) Non-preview combat knockback into wall at x=720:
+          //    must clamp with full half-footprint (50px), NEVER cross wallX, trigger strong shake,
+          //    keep bodyContainer.alpha === 1, scale === (1,1), cap.hold === true, and commit doc.update({ animate: false }).
+          const cRunner = new FinisherRunner({
+            effectId: 'corpse-wall-test',
+            token: combatTok,
+            seed: 77,
+            options: { camera: false, cinematic: false, preview: false, hideAfter: false, removeAfter: false }
+          });
+          const shakes = [];
+          const origShake = cRunner.shake.bind(cRunner);
+          cRunner.shake = (opts) => { shakes.push(opts); return origShake(opts); };
+          const cCap = cRunner.capture({ cols: 4, rows: 4 });
+          const cBody = rangedBody.createPerforatableBody(cRunner, cCap);
+          cBody.punchHole(4, -6, 18, { smoke: false, pelletCount: 6 });
+
+          // Recoil into adjacent wall must also trigger crisp micro-shake
+          const recoilShakesBefore = shakes.length;
+          await cBody.recoil(160, 0, 0.1, 48);
+          if (shakes.length <= recoilShakesBefore) {
+            throw new Error('recoil() into a wall did not trigger micro-shake');
+          }
+
+          const shakesBeforeTopple = shakes.length;
+          const res = await cBody.toppleAndSlide({
+            dir: { x: 1, y: 0 },
+            dist: 240,
+            duration: 500,
+            poolOnLand: false
+          });
+          if (!res.hitWall) {
+            throw new Error('toppleAndSlide did not report hitWall when knocking token into x=720 wall');
+          }
+          const toppleShakes = shakes.slice(shakesBeforeTopple);
+          if (!toppleShakes.some((s) => (s?.strength ?? 0) >= 16 && (s?.duration ?? 0) >= 240)) {
+            throw new Error(`wall-slam toppleAndSlide expected strong shake (>=16 strength, >=240ms), got ${JSON.stringify(toppleShakes)}`);
+          }
+          if (cBody.bodyContainer.alpha !== 1) {
+            throw new Error(`persistCorpse expected bodyContainer.alpha === 1 for seamless handoff, got ${cBody.bodyContainer.alpha}`);
+          }
+          if (Math.abs(cBody.bodyContainer.scale.x - 1) > 1e-4 || Math.abs(cBody.bodyContainer.scale.y - 1) > 1e-4) {
+            throw new Error(`persistCorpse expected bodyContainer.scale (1,1), got (${cBody.bodyContainer.scale.x}, ${cBody.bodyContainer.scale.y})`);
+          }
+          if (cCap.hold !== true) {
+            throw new Error('persistCorpse did not set cap.hold = true to prevent generic fade before _dispose');
+          }
+          if (combatUpdates.length !== 1) {
+            throw new Error(`persistCorpse expected 1 doc.update call, got ${combatUpdates.length}`);
+          }
+          const upd = combatUpdates[0];
+          if (upd.opts?.animate !== false) {
+            throw new Error(`persistCorpse doc.update must pass { animate: false }, got ${JSON.stringify(upd.opts)}`);
+          }
+          const finalRightEdge = upd.patch.x + combatTok.w;
+          const finalCenter = { x: upd.patch.x + combatTok.w * 0.5, y: upd.patch.y + combatTok.h * 0.5 };
+          if (finalRightEdge > wallX + 1 || worldPhys.hasWallBetween({ x: 600, y: 600 }, finalCenter)) {
+            throw new Error(`moved corpse token crossed/clipped wall x=${wallX}: x=${upd.patch.x}, rightEdge=${finalRightEdge}`);
+          }
+          if (upd.patch.lockRotation !== false || typeof upd.patch.rotation !== 'number') {
+            throw new Error(`persistCorpse must set lockRotation:false & numeric rotation, got ${JSON.stringify(upd.patch)}`);
+          }
+          const dmgFlag = upd.patch['flags.showstopper.corpseDamage'];
+          if (!dmgFlag || !Array.isArray(dmgFlag.holes) || dmgFlag.holes.length !== 7) {
+            throw new Error(`persistCorpse expected 7 recorded holes (1 crater + 6 pellets), got ${dmgFlag?.holes?.length}`);
+          }
+          if (dmgFlag.origRotation !== 20 || dmgFlag.origLockRotation !== true) {
+            throw new Error(`persistCorpse did not preserve origRotation/origLockRotation: ${JSON.stringify(dmgFlag)}`);
+          }
+          cRunner._halt();
+
+          // 2) preview: true must NEVER call token.document.update
+          const previewUpdates = [];
+          const prevTok = makeToken('tok-corpse-preview');
+          prevTok.w = 100;
+          prevTok.h = 100;
+          prevTok.bounds = new FakeRect(550, 550, 100, 100);
+          prevTok.center = { x: 600, y: 600 };
+          prevTok.document = {
+            id: 'tok-corpse-preview',
+            x: 550,
+            y: 550,
+            width: 1,
+            height: 1,
+            rotation: 0,
+            lockRotation: true,
+            hidden: false,
+            alpha: 1,
+            texture: { scaleX: 1, scaleY: 1 },
+            flags: {},
+            update: async (patch, opts) => { previewUpdates.push({ patch, opts }); }
+          };
+          const pRunner = new FinisherRunner({
+            effectId: 'corpse-preview-test',
+            token: prevTok,
+            seed: 88,
+            options: { camera: false, cinematic: false, preview: true, hideAfter: false, removeAfter: false }
+          });
+          const pCap = pRunner.capture({ cols: 4, rows: 4 });
+          const pBody = rangedBody.createPerforatableBody(pRunner, pCap);
+          pBody.punchHole(0, 0, 14, { smoke: false });
+          await pBody.toppleAndSlide({ dir: { x: 1, y: 0 }, dist: 140, duration: 480, poolOnLand: false });
+          pRunner._halt();
+          if (previewUpdates.length !== 0) {
+            throw new Error(`preview: true mutated token.document: ${JSON.stringify(previewUpdates)}`);
+          }
+
+          // 3) Rotated non-ring token (`origMeshRotRad = 90deg`): bodyContainer must start at rotation=0
+          //    so world-axis punchHole(20, 0) un-rotates into canonical mesh local (nx=0, ny=-0.2),
+          //    and final doc.rotation includes origMeshRotRad + delta (not dropping initial 90deg).
+          {
+            canvas.walls = { placeables: [] };
+            const rotUpdates = [];
+            const rotTok = makeToken('tok-corpse-rot90');
+            rotTok.w = 100;
+            rotTok.h = 100;
+            rotTok.bounds = new FakeRect(550, 550, 100, 100);
+            rotTok.center = { x: 600, y: 600 };
+            rotTok.mesh.x = 600;
+            rotTok.mesh.y = 600;
+            rotTok.mesh.width = 100;
+            rotTok.mesh.height = 100;
+            rotTok.mesh.rotation = Math.PI / 2; // 90deg CW initial orientation
+            rotTok.document = {
+              id: 'tok-corpse-rot90',
+              x: 550,
+              y: 550,
+              width: 1,
+              height: 1,
+              rotation: 90,
+              lockRotation: false,
+              hidden: false,
+              alpha: 1,
+              texture: { scaleX: 1, scaleY: 1 },
+              flags: {
+                showstopper: {
+                  corpseDamage: {
+                    holes: [{ nx: -0.1, ny: 0.1, nr: 0.08, jaggedness: 0.2, seed: 5, scorch: true, bloodDisabled: false, bloodDark: 0x450a0a, bloodBase: 0xb91c1c }],
+                    origRotation: 45,
+                    origLockRotation: true
+                  }
+                }
+              },
+              update: async (patch, opts) => { rotUpdates.push({ patch, opts }); }
+            };
+            const rRunner = new FinisherRunner({
+              effectId: 'corpse-rot90-test',
+              token: rotTok,
+              seed: 91,
+              options: { camera: false, cinematic: false, preview: false, hideAfter: false, removeAfter: false }
+            });
+            const rCap = rRunner.capture({ cols: 4, rows: 4 });
+            const rBody = rangedBody.createPerforatableBody(rRunner, rCap);
+            if (Math.abs(rBody.bodyContainer.rotation) > 1e-6) {
+              throw new Error(`rotated non-ring bodyContainer must start at rotation=0, got ${rBody.bodyContainer.rotation}`);
+            }
+            rBody.punchHole(20, 0, 10, { smoke: false, clampToOpaque: false });
+            await rBody.toppleAndSlide({ dir: { x: 1, y: 0 }, dist: 40, duration: 480, tiltSign: 1, tiltDeg: 90, poolOnLand: false });
+            rRunner._halt();
+            if (rotUpdates.length !== 1) throw new Error(`rot90 expected 1 doc.update, got ${rotUpdates.length}`);
+            const ru = rotUpdates[0].patch;
+            // Starting at 90deg + 90deg CW topple => 180deg
+            if (ru.rotation !== 180) {
+              throw new Error(`rot90 expected final rotation 180 (90 + 90), got ${ru.rotation}`);
+            }
+            const rFlag = ru['flags.showstopper.corpseDamage'];
+            // New hole (world +20, 0) un-rotated by -90deg => (nx=0, ny=-0.2); plus 1 preserved previous hole => 2 total
+            if (!rFlag || rFlag.holes.length !== 2) {
+              throw new Error(`re-finisher expected 2 merged holes (1 new + 1 existing), got ${rFlag?.holes?.length}`);
+            }
+            if (Math.abs(rFlag.holes[0].nx - 0) > 1e-3 || Math.abs(rFlag.holes[0].ny - (-0.2)) > 1e-3) {
+              throw new Error(`rot90 hole un-rotation wrong: expected (0, -0.2), got (${rFlag.holes[0].nx}, ${rFlag.holes[0].ny})`);
+            }
+            if (rFlag.origRotation !== 45 || rFlag.origLockRotation !== true) {
+              throw new Error(`re-finisher overwrote original origRotation/origLockRotation: ${JSON.stringify(rFlag)}`);
+            }
+          }
+
+          // 4) Parallel wall endcap / corner guard: horizontal wall y=620 from x=670..900 misses token center y=600,
+          //    but token footprint [cx±50, cy±50] would slice right through it — MUST clamp before x=670 & trigger shake!
+          {
+            canvas.walls = {
+              placeables: [
+                { id: 'w-parallel-endcap', document: { id: 'w-parallel-endcap', c: [670, 620, 900, 620], move: 20, door: 0, ds: 0 } }
+              ]
+            };
+            const cornerUpdates = [];
+            const cornerTok = makeToken('tok-corpse-corner');
+            cornerTok.w = 100;
+            cornerTok.h = 100;
+            cornerTok.bounds = new FakeRect(550, 550, 100, 100);
+            cornerTok.center = { x: 600, y: 600 };
+            cornerTok.mesh.x = 600;
+            cornerTok.mesh.y = 600;
+            cornerTok.mesh.width = 100;
+            cornerTok.mesh.height = 100;
+            cornerTok.document = {
+              id: 'tok-corpse-corner',
+              x: 550,
+              y: 550,
+              width: 1,
+              height: 1,
+              rotation: 0,
+              lockRotation: false,
+              hidden: false,
+              alpha: 1,
+              texture: { scaleX: 1, scaleY: 1 },
+              flags: {},
+              update: async (patch) => { cornerUpdates.push(patch); }
+            };
+            const coRunner = new FinisherRunner({
+              effectId: 'corpse-corner-test',
+              token: cornerTok,
+              seed: 92,
+              options: { camera: false, cinematic: false, preview: false, hideAfter: false, removeAfter: false }
+            });
+            const coShakes = [];
+            const origCoShake = coRunner.shake.bind(coRunner);
+            coRunner.shake = (opts) => { coShakes.push(opts); return origCoShake(opts); };
+            const coCap = coRunner.capture({ cols: 4, rows: 4 });
+            const coBody = rangedBody.createPerforatableBody(coRunner, coCap);
+            coBody.punchHole(0, 0, 12, { smoke: false });
+            const coRes = await coBody.toppleAndSlide({ dir: { x: 1, y: 0 }, dist: 220, duration: 480, poolOnLand: false });
+            coRunner._halt();
+            if (!coRes.hitWall) {
+              throw new Error('parallel wall endcap failed to register hitWall for full token footprint');
+            }
+            if (!coShakes.some((s) => (s?.strength ?? 0) >= 15.5)) {
+              throw new Error(`parallel wall endcap hit did not trigger wall-slam shake: ${JSON.stringify(coShakes)}`);
+            }
+            const cu = cornerUpdates[0];
+            if (!cu || cu.x + cornerTok.w > 672) {
+              throw new Error(`token footprint sliced past parallel wall endcap at x=670: x=${cu?.x}, right=${cu?.x + cornerTok.w}`);
+            }
+          }
+
+          // 5) Non-GM client handoff: must NOT call doc.update and must wait for replicated updateToken hook
+          {
+            canvas.walls = { placeables: [] };
+            const prevIsGM = game.user.isGM;
+            game.user.isGM = false;
+            try {
+              let gmUpdateCalled = false;
+              const playerTok = makeToken('tok-corpse-player');
+              playerTok.w = 100;
+              playerTok.h = 100;
+              playerTok.bounds = new FakeRect(550, 550, 100, 100);
+              playerTok.center = { x: 600, y: 600 };
+              playerTok.document = {
+                id: 'tok-corpse-player',
+                x: 550,
+                y: 550,
+                width: 1,
+                height: 1,
+                rotation: 0,
+                lockRotation: true,
+                hidden: false,
+                alpha: 1,
+                texture: { scaleX: 1, scaleY: 1 },
+                flags: {},
+                update: async () => { gmUpdateCalled = true; }
+              };
+              const plRunner = new FinisherRunner({
+                effectId: 'corpse-player-test',
+                token: playerTok,
+                seed: 93,
+                options: { camera: false, cinematic: false, preview: false, hideAfter: false, removeAfter: false }
+              });
+              const plCap = plRunner.capture({ cols: 4, rows: 4 });
+              const plBody = rangedBody.createPerforatableBody(plRunner, plCap);
+              plBody.punchHole(0, 0, 10, { smoke: false });
+              const listenersBefore = (hookListeners.get('updateToken') ?? []).length;
+              // Simulate GM packet arriving mid-handoff
+              setTimeout(() => {
+                playerTok.document.flags.showstopper = {
+                  corpseDamage: { holes: [{ nx: 0, ny: 0, nr: 0.1, jaggedness: 0.2, seed: 1, scorch: true, bloodDisabled: false, bloodDark: 0x450a0a, bloodBase: 0xb91c1c }] }
+                };
+                Hooks.callAll('updateToken', playerTok.document, { flags: { showstopper: { corpseDamage: playerTok.document.flags.showstopper.corpseDamage } } });
+              }, 30);
+              await plBody.toppleAndSlide({ dir: { x: 1, y: 0 }, dist: 60, duration: 480, poolOnLand: false });
+              plRunner._halt();
+              if (gmUpdateCalled) throw new Error('non-GM client erroneously called token.document.update');
+              const listenersAfter = (hookListeners.get('updateToken') ?? []).length;
+              if (listenersAfter !== listenersBefore) {
+                throw new Error(`non-GM handoff leaked updateToken listener: before=${listenersBefore}, after=${listenersAfter}`);
+              }
+            } finally {
+              game.user.isGM = prevIsGM;
+            }
+          }
+        } finally {
+          canvas.walls = prevWalls2;
+          canvas.dimensions = prevDims;
+        }
+      }
+    }
+
+    console.log('OK   audit-regressions      photosensitiveMode, empty-fade/nested, circular-ghost, bloodDisabled/color, weapon-priority, icons, piercing-queue/lockRotation, Canvas2D baking, hideToken, hitstop/impactFrame/smoothness, cinema-camera/atmosphere, concurrency-guard, audio-sync, ranged-body/world-physics, corpse-aftermath/holes');
+  } catch (e) {
+    failures++;
+    console.error('FAIL audit-regressions:', e.message);
   }
 }
 

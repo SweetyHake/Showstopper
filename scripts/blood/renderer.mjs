@@ -25,6 +25,7 @@ import { spawnStepPuff } from './particles.mjs';
 import { parseColor, shadeHex } from './colors.mjs';
 import { isStainVisibleOnLevel } from './elevation.mjs';
 import { getViewportWorldRect } from '../integrations/boundless.mjs';
+import { simNowMs } from '../core/time-dilation.mjs';
 const CHUNK = 1024;
 const KIND_BY_TYPE = ['splat', 'splash', 'smear', 'pool', 'droplet', 'footprint', 'drip', 'handprint'];
 const FLUSH_BUDGET = 8; // max redrawn chunks per frame (remainder rolls over to next frame)
@@ -32,7 +33,7 @@ const FLUSH_TIME_BUDGET_MS = 4.5; // wall-clock cap: keeps 60–144 FPS headroom
 const OVERLAY_FLUSH_BUDGET = 2; // overlays cost far more than chunks (full bake + GPU texture upload)
 const OVERLAY_MAX_PX = 2048; // pixel cap for an overlay's longest side (memory/upload)
 const OVERLAY_UPLOAD_MS = 66; // GPU texture upload throttle for overlays (~15/s)
-const CHUNK_UPLOAD_MS = 48; // GPU texture upload throttle for rapid 60 Hz brush dirtyRect strokes (0 ms delay on 80 ms step ticks)
+const CHUNK_UPLOAD_MS = 32; // GPU texture upload & snow-brush bake coalesce window (~31 Hz smooth stroke, 0 ms delay on 80 ms step ticks)
 const FADE_STEPS = 16; // fade-in quantization steps (floor chunks): ~16 redraws
 const FADE_STEPS_OVERLAY = 8; // tile overlays: full-area rebake — half as many steps
 // clamp sample span radius: an unsanitized `s` from a flag would blow up grid
@@ -44,7 +45,7 @@ const TAU = Math.PI * 2;
 const HF_PAD_SCENE = 160; // max world-space margin for crisp 3D snow heightfield shadows + rWide AO (up to 5 ft / lv=7) across chunk/dirtyRect seams
 const HF_PAD_SE_SCENE = 116; // symmetric SE query margin for subMembers (covers L7 ~112 px shadow projection + 2.5D rim)
 const HF_CACHE_PAD_NW = Math.ceil(HF_PAD_SCENE * 0.5) + 2; // 82 hf-texels: world-chunk hfCache always covers L2..L7 without pad misses
-const HF_CACHE_PAD_SE = 42; // 42 hf-texels: covers L7 extrudeY(19) + rWide(10) + blur + margin
+const HF_CACHE_PAD_SE = 24; // 24 hf-texels: covers rWide(10) + blur + margin (centered 3D snow domes, no upward prism shift)
 const HF_CACHE_SOFT_BUDGET_BYTES = 36 * 1024 * 1024; // Tier-1a soft LRU: drop rebuildable carvedH/finalH while keeping base H + sparse carveAcc/bermAcc warm!
 const HF_CACHE_HARD_BUDGET_BYTES = 44 * 1024 * 1024; // Tier-2 hard LRU cap for 30–50 chunk Boundless maps (prevents 400+ MB GC spikes)
 const HF_CACHE_MIN_HOT = 4; // keep the 4 most-recently-used chunks hot (eliminates thrashing at 4-chunk corner intersections)
@@ -59,16 +60,17 @@ const _TONE_LUT_G = new Uint8Array(1024);
 const _TONE_LUT_B = new Uint8Array(1024);
 for (let i = 0; i < 1024; i++) {
     const v = i * 0.5;
-    const r = v > 165 ? 165 + (v - 165) / (1 + (v - 165) * 0.14) : v;
-    const g = v > 168 ? 168 + (v - 168) / (1 + (v - 168) * 0.14) : v;
-    const b = v > 172 ? 172 + (v - 172) / (1 + (v - 172) * 0.14) : v;
+    const r = v > 202 ? 202 + (v - 202) / (1 + (v - 202) * 0.07) : v;
+    const g = v > 205 ? 205 + (v - 205) / (1 + (v - 205) * 0.07) : v;
+    const b = v > 209 ? 209 + (v - 209) / (1 + (v - 209) * 0.07) : v;
     _TONE_LUT_R[i] = r < 0 ? 0 : r > 255 ? 255 : (r + 0.5) | 0;
     _TONE_LUT_G[i] = g < 0 ? 0 : g > 255 ? 255 : (g + 0.5) | 0;
     _TONE_LUT_B[i] = b < 0 ? 0 : b > 255 ? 255 : (b + 0.5) | 0;
 }
 // Monotonic physical elevation table (height units) for 7 snow layers lv = 0..7 (L1 frost, L2 0.5 ft, L3..L7 = 1..5 ft)
 const SNOW_TIER_HEIGHTS = new Float32Array([
-    0, 0,
+    0,
+    0.22, // lv 1 (dusting) porous airy frost veil in unified 3D heightfield (no cast shadow)
     0.60, // lv 2 (0.5 ft) thin pressed cover (depresses to ground)
     2.00, // lv 3 (1.0 ft) 1 ft drift
     5.30, // lv 4 (2.0 ft) 2 ft drift
@@ -79,14 +81,25 @@ const SNOW_TIER_HEIGHTS = new Float32Array([
 // Precomputed LUTs (zero Math.pow / Math.sin inside the 0.5x HD heightfield inner loops!)
 const _HF_PROF_LUT = Array.from({ length: 8 }, (_, lv) => {
     const lut = new Float32Array(257);
-    // Broader wind-drifted snow dome profile so adjacent stamps merge into cohesive dunes instead of separated stone pebbles
-    const domeExp = lv <= 2 ? 0.28 : Math.max(0.36, 0.72 - (lv - 3) * 0.085);
-    for (let i = 0; i <= 256; i++) {
-        const u = i / 256;
-        const s = u * u * (3 - 2 * u);
-        lut[i] = lv <= 2
-            ? Math.pow(s, 0.28)
-            : Math.pow(Math.sin(s * Math.PI * 0.5), domeExp);
+    // Smooth rounded snow-dune dome profile:
+    //  - L1 (dusting): broad gentle frost veil that breaks into organic snowy patches at the edge;
+    //  - L2 (0.5 ft cover): soft pillowy blanket with feathered edge;
+    //  - L3..L7 (1..5 ft drifts): C1-smooth foot with continuous rounded crown all the way to u=1
+    //    (avoids smoothstep's flat top plateau so both single clicks and overlapping strokes form natural ridges).
+    if (lv <= 2) {
+        const pExp = lv === 1 ? 0.72 : 0.85;
+        for (let i = 0; i <= 256; i++) {
+            const u = i / 256;
+            const s = u * u * (3 - 2 * u);
+            lut[i] = Math.pow(s, pExp);
+        }
+    }
+    else {
+        const exp = Math.max(1.22, 1.38 - (lv - 3) * 0.035);
+        for (let i = 0; i <= 256; i++) {
+            const u = i / 256;
+            lut[i] = Math.pow(u, exp) * (1.22 - 0.22 * u);
+        }
     }
     return lut;
 });
@@ -352,6 +365,30 @@ function _sfgCopyToDense(g, dst, dstStride, srcX0, srcY0, locW, locH) {
     }
     return hasPos;
 }
+function _sfgClearRect(g, x0, y0, x1, y1) {
+    const tx0 = x0 >> 5, tx1 = x1 >> 5;
+    const ty0 = y0 >> 5, ty1 = y1 >> 5;
+    const tileW = g.tileW;
+    const tiles = g.tiles;
+    for (let ty = ty0; ty <= ty1; ty++) {
+        const sy0 = Math.max(y0, ty << 5);
+        const sy1 = Math.min(y1, (ty << 5) + 31);
+        const tRow = ty * tileW;
+        for (let tx = tx0; tx <= tx1; tx++) {
+            const tile = tiles[tRow + tx];
+            if (!tile)
+                continue;
+            const sx0 = Math.max(x0, tx << 5);
+            const sx1 = Math.min(x1, (tx << 5) + 31);
+            const lx0 = sx0 & 31;
+            const lx1 = (sx1 & 31) + 1;
+            for (let y = sy0; y <= sy1; y++) {
+                const r = (y & 31) << 5;
+                tile.fill(0, r + lx0, r + lx1);
+            }
+        }
+    }
+}
 function _ctCreate(w, h) {
     const tileW = (w + 31) >> 5;
     const tileH = (h + 31) >> 5;
@@ -412,12 +449,12 @@ function _hfRasterizeBaseTiers(byLv, maxLv, fullW, fullH, outW, outH, outOff, wo
     let snowBoxX1 = boxState.snowBoxX1;
     let snowBoxY1 = boxState.snowBoxY1;
     let maxPeakH = boxState.maxPeakH;
-    for (let lv = 2; lv <= maxLv; lv++) {
+    for (let lv = 1; lv <= maxLv; lv++) {
         const arr = byLv[lv];
         if (!arr || !arr.length)
             continue;
         let bMinX = fullW, bMinY = fullH, bMaxX = -1, bMaxY = -1;
-        const baseA = lv <= 2 ? 0.76 : 0.78;
+        const baseA = lv === 1 ? 0.84 : lv === 2 ? 0.90 : 0.96;
         for (let i = 0; i < arr.length; i++) {
             const st = arr[i];
             const halfR = (Number(st.s) || 80) * (lv >= 5 ? 0.62 : 0.58);
@@ -450,7 +487,8 @@ function _hfRasterizeBaseTiers(byLv, maxLv, fullW, fullH, outW, outH, outOff, wo
             const rs = y * fullW + bMinX;
             const re = y * fullW + bMaxX + 1;
             tierAcc.fill(0, rs, re);
-            tierId.fill(0, rs, re);
+            if (tierId)
+                tierId.fill(0, rs, re);
             if (useTierTintLv) {
                 tierTintA.fill(0, rs, re);
                 tierTintR.fill(0, rs, re);
@@ -458,8 +496,12 @@ function _hfRasterizeBaseTiers(byLv, maxLv, fullW, fullH, outW, outH, outOff, wo
                 tierTintB.fill(0, rs, re);
             }
         }
-        for (let i = 0; i < arr.length; i++) {
-            const st = arr[i];
+        // When no stains are colored (`!hasTinted`), iterate newest-to-oldest (`st.i` descending):
+        // `tierAcc = 1 - Π(1 - a)` is commutative, and writing the highest `stId` first lets
+        // `prev >= 0.992 && tierId[idx] >= stId` skip buried older stamps immediately!
+        const iterRev = !hasTinted;
+        for (let ii = 0; ii < arr.length; ii++) {
+            const st = arr[iterRev ? (arr.length - 1 - ii) : ii];
             const rng = _scratchRng.reset(st.seed);
             const kind = st.t === STAIN.FOOTPRINT
                 ? (FP_KIND_BY_SUBTYPE[st.fp] ?? 'footprint')
@@ -468,9 +510,11 @@ function _hfRasterizeBaseTiers(byLv, maxLv, fullW, fullH, outW, outH, outOff, wo
             const variant = rng.int(kindN);
             let size = st.s * rng.range(0.94, 1.06);
             if (lv >= 5)
-                size *= 1.10;
+                size *= 1.06;
             else if (lv === 4)
-                size *= 1.04;
+                size *= 1.03;
+            else if (lv === 2)
+                size *= 1.08;
             rng.range(0.92, 1);
             const rot = st.r + rng.range(-0.05, 0.05);
             let alphaMul = 1, grow = 1;
@@ -510,32 +554,80 @@ function _hfRasterizeBaseTiers(byLv, maxLv, fullW, fullH, outW, outH, outOff, wo
             const stId = st.i | 0;
             const dux = invScale * cosR * invSize;
             const dvx = invScale * sinR * invSize;
-            const xStartWorld = worldX0 + (px0 + 0.5) * invScale - st.x;
             const inv255 = stampAlpha / 255;
             const silMax = silS - 1;
-            for (let y = py0; y <= py1; y++) {
-                const dy = (worldY0 + (y + 0.5) * invScale) - st.y;
-                const rowOff = y * fullW;
-                const oy = y - outOff;
-                const directTintRow = (isColored && !useTierTintLv && oy >= 0 && oy < outH) ? oy * outW : -1;
-                let u = (xStartWorld * cosR - dy * sinR) * invSize + halfSil;
-                let v = (xStartWorld * sinR + dy * cosR) * invSize + halfSil;
-                for (let x = px0; x <= px1; x++, u += dux, v += dvx) {
-                    if (u < 0 || u >= silMax || v < 0 || v >= silMax)
+            const maxR2 = halfExtent * halfExtent;
+            if (!isColored) {
+                for (let y = py0; y <= py1; y++) {
+                    const dy = (worldY0 + (y + 0.5) * invScale) - st.y;
+                    const rem2 = maxR2 - dy * dy;
+                    if (rem2 <= 0)
                         continue;
-                    const idx = rowOff + x;
-                    const prev = tierAcc[idx];
-                    if (!isColored && prev >= 0.992 && tierId[idx] >= stId)
+                    const dxMax = Math.sqrt(rem2);
+                    const rx0 = Math.max(px0, Math.floor((st.x - dxMax - worldX0) * hfScale));
+                    const rx1 = Math.min(px1, Math.ceil((st.x + dxMax - worldX0) * hfScale));
+                    if (rx1 < rx0)
                         continue;
-                    const aByte = silData[(v | 0) * silS + (u | 0)];
-                    if (aByte < 4)
-                        continue;
-                    const aS = aByte * inv255;
-                    if (prev < 0.992)
-                        tierAcc[idx] = prev + aS * (1 - prev);
-                    if (aS >= 0.04 && stId > tierId[idx])
-                        tierId[idx] = stId;
-                    if (isColored) {
+                    const rowOff = y * fullW;
+                    const xStartW = worldX0 + (rx0 + 0.5) * invScale - st.x;
+                    let u = (xStartW * cosR - dy * sinR) * invSize + halfSil;
+                    let v = (xStartW * sinR + dy * cosR) * invSize + halfSil;
+                    if (tierId) {
+                        for (let x = rx0; x <= rx1; x++, u += dux, v += dvx) {
+                            if (u < 0 || u >= silMax || v < 0 || v >= silMax)
+                                continue;
+                            const idx = rowOff + x;
+                            const prev = tierAcc[idx];
+                            if (prev >= 0.992 && tierId[idx] >= stId)
+                                continue;
+                            const aByte = silData[(v | 0) * silS + (u | 0)];
+                            if (aByte < 4)
+                                continue;
+                            const aS = aByte * inv255;
+                            if (prev < 0.992)
+                                tierAcc[idx] = prev + aS * (1 - prev);
+                            if (aS >= 0.04 && stId > tierId[idx])
+                                tierId[idx] = stId;
+                        }
+                    }
+                    else {
+                        for (let x = rx0; x <= rx1; x++, u += dux, v += dvx) {
+                            if (u < 0 || u >= silMax || v < 0 || v >= silMax)
+                                continue;
+                            const idx = rowOff + x;
+                            const prev = tierAcc[idx];
+                            if (prev >= 0.992)
+                                continue;
+                            const aByte = silData[(v | 0) * silS + (u | 0)];
+                            if (aByte < 4)
+                                continue;
+                            tierAcc[idx] = prev + (aByte * inv255) * (1 - prev);
+                        }
+                    }
+                }
+            }
+            else {
+                const xStartWorld = worldX0 + (px0 + 0.5) * invScale - st.x;
+                for (let y = py0; y <= py1; y++) {
+                    const dy = (worldY0 + (y + 0.5) * invScale) - st.y;
+                    const rowOff = y * fullW;
+                    const oy = y - outOff;
+                    const directTintRow = (!useTierTintLv && oy >= 0 && oy < outH) ? oy * outW : -1;
+                    let u = (xStartWorld * cosR - dy * sinR) * invSize + halfSil;
+                    let v = (xStartWorld * sinR + dy * cosR) * invSize + halfSil;
+                    for (let x = px0; x <= px1; x++, u += dux, v += dvx) {
+                        if (u < 0 || u >= silMax || v < 0 || v >= silMax)
+                            continue;
+                        const idx = rowOff + x;
+                        const prev = tierAcc[idx];
+                        const aByte = silData[(v | 0) * silS + (u | 0)];
+                        if (aByte < 4)
+                            continue;
+                        const aS = aByte * inv255;
+                        if (prev < 0.992)
+                            tierAcc[idx] = prev + aS * (1 - prev);
+                        if (tierId && aS >= 0.04 && stId > tierId[idx])
+                            tierId[idx] = stId;
                         if (useTierTintLv) {
                             const w = aS * 0.85;
                             const oldA = tierTintA[idx];
@@ -571,221 +663,87 @@ function _hfRasterizeBaseTiers(byLv, maxLv, fullW, fullH, outW, outH, outOff, wo
         const th = SNOW_TIER_HEIGHTS[lv];
         if (th > maxPeakH)
             maxPeakH = th;
-        const kSm = lv <= 2 ? 0 : Math.min(0.65, 0.22 + (lv - 2) * 0.085);
-        const lo = lv <= 2 ? 0.12 : 0.14;
-        const hi = lv <= 2 ? 0.84 : Math.min(0.95, 0.86 + (lv - 2) * 0.018);
+        const kSm = lv <= 2 ? 0 : Math.min(0.85, 0.30 + (lv - 2) * 0.11);
+        const lo = lv === 1 ? 0.06 : lv === 2 ? 0.04 : 0.05;
+        const hi = lv === 1 ? 0.82 : lv === 2 ? 0.86 : 0.975;
         const invSpan = 1 / (hi - lo);
         const profLut = _HF_PROF_LUT[lv];
-        const extrudeY = lv >= 3 ? (lv - 2) * 4 - 1 : 0;
-        const extrudeX = lv >= 3 ? (lv - 2) : 0;
-        const bMinYExt = Math.max(0, bMinY - extrudeY);
-        const bMinXExt = Math.max(0, bMinX - extrudeX);
-        if (bMinYExt < snowBoxY0)
-            snowBoxY0 = bMinYExt;
-        if (bMinXExt < snowBoxX0)
-            snowBoxX0 = bMinXExt;
-        if (extrudeY === 0) {
-            const wxStart0 = worldX0 + (bMinX + 0.5) * invScale;
-            const step072 = invScale * 0.72;
-            for (let y = bMinY; y <= bMaxY; y++) {
-                const row = y * fullW;
-                const wy = worldY0 + (y + 0.5) * invScale;
-                const vy = (Math.floor(wy * 0.72 + 1e-4) & 511) << 9;
-                let fx072 = _hfPhase512(wxStart0 * 0.72);
-                for (let x = bMinX; x <= bMaxX; x++, fx072 += step072) {
-                    const idx = row + x;
-                    const aBase = tierAcc[idx];
-                    if (aBase < 0.02)
-                        continue;
-                    const kMap = vy | ((fx072 | 0) & 511);
-                    const edgeWob = (uPillow[kMap] * 0.44 + uSastrugi[kMap] * 0.34 + (uVeil[kMap] - 0.5) * 0.46) * 0.28;
-                    let u = (aBase + edgeWob - lo) * invSpan;
-                    if (u <= 0)
-                        continue;
-                    if (u > 1)
-                        u = 1;
-                    if (needMaskBuf) {
-                        const mVal = u >= 0.30 ? 255 : ((u * (255 / 0.30) + 0.5) | 0);
-                        if (mVal > maskBuf[idx])
-                            maskBuf[idx] = mVal;
-                    }
-                    const hNew = th * profLut[(u * 256) | 0];
-                    if (hNew > H[idx]) {
-                        H[idx] = hNew;
-                        if (hNew > maxPeakH)
-                            maxPeakH = hNew;
-                    }
+        const edgeWobMul = lv === 1 ? 0.26 : lv === 2 ? 0.16 : 0.11;
+        const applyTintLv = Boolean(useTierTintLv && lvHasColored && tintA);
+        const wxStart0 = worldX0 + (bMinX + 0.5) * invScale;
+        const step072 = invScale * 0.72;
+        for (let y = bMinY; y <= bMaxY; y++) {
+            const row = y * fullW;
+            const wy = worldY0 + (y + 0.5) * invScale;
+            const vy = (Math.floor(wy * 0.72 + 1e-4) & 511) << 9;
+            const oyT = y - outOff;
+            const extTintRow = (applyTintLv && oyT >= 0 && oyT < outH) ? oyT * outW : -1;
+            let fx072 = _hfPhase512(wxStart0 * 0.72);
+            for (let x = bMinX; x <= bMaxX; x++, fx072 += step072) {
+                const idx = row + x;
+                const aBase = tierAcc[idx];
+                if (aBase < 0.018)
+                    continue;
+                const kMap = vy | ((fx072 | 0) & 511);
+                const edgeWob = (uPillow[kMap] * 0.44 + uSastrugi[kMap] * 0.34 + (uVeil[kMap] - 0.5) * 0.42) * edgeWobMul;
+                let u = (aBase + edgeWob - lo) * invSpan;
+                if (u <= 0)
+                    continue;
+                if (u > 1)
+                    u = 1;
+                if (needMaskBuf) {
+                    const mVal = u >= 0.30 ? 255 : ((u * (255 / 0.30) + 0.5) | 0);
+                    if (mVal > maskBuf[idx])
+                        maskBuf[idx] = mVal;
+                }
+                const hNew = th * profLut[(u * 256) | 0];
+                if (hNew <= 0.001)
+                    continue;
+                if (snowId && tierId) {
                     const idNew = tierId[idx];
                     if (idNew > snowId[idx])
                         snowId[idx] = idNew;
                 }
-            }
-        }
-        else {
-            const steps = Math.max(2, Math.min(20, extrudeY));
-            const invSteps = 1 / steps;
-            const offX = _EXT_OFF_X;
-            const offY = _EXT_OFF_Y;
-            const offIdx = _EXT_OFF_IDX;
-            const ramp = _EXT_RAMP;
-            for (let k = 0; k <= steps; k++) {
-                const t = k * invSteps;
-                const oxI = Math.round(extrudeX * t);
-                const oyI = Math.round(extrudeY * t);
-                offX[k] = oxI;
-                offY[k] = oyI;
-                offIdx[k] = oyI * fullW + oxI;
-                ramp[k] = 0.08 + 0.92 * Math.pow(t, 0.72);
-            }
-            const halfEx = extrudeX >> 1;
-            const halfEy = extrudeY >> 1;
-            const q1Ex = extrudeX >> 2;
-            const q1Ey = extrudeY >> 2;
-            const q3Ex = extrudeX - q1Ex;
-            const q3Ey = extrudeY - q1Ey;
-            const checkQuarters = steps > 5;
-            const applyExtTint = Boolean(useTierTintLv && lvHasColored && tintA);
-            const wxStart0 = worldX0 + (bMinXExt + 0.5) * invScale;
-            const step072 = invScale * 0.72;
-            for (let y = bMinYExt; y <= bMaxY; y++) {
-                const row = y * fullW;
-                const wy = worldY0 + (y + 0.5) * invScale;
-                const vy = (Math.floor(wy * 0.72 + 1e-4) & 511) << 9;
-                const oyT = y - outOff;
-                const extTintRow = (applyExtTint && oyT >= 0 && oyT < outH) ? oyT * outW : -1;
-                const yTop = y + extrudeY;
-                const rowTop = (yTop >= bMinY && yTop <= bMaxY) ? yTop * fullW : -1;
-                const yMid = y + halfEy;
-                const rowMid = (yMid >= bMinY && yMid <= bMaxY) ? yMid * fullW : -1;
-                const yQ1 = y + q1Ey;
-                const rowQ1 = (checkQuarters && yQ1 >= bMinY && yQ1 <= bMaxY) ? yQ1 * fullW : -1;
-                const yQ3 = y + q3Ey;
-                const rowQ3 = (checkQuarters && yQ3 >= bMinY && yQ3 <= bMaxY) ? yQ3 * fullW : -1;
-                let fx072 = _hfPhase512(wxStart0 * 0.72);
-                for (let x = bMinXExt; x <= bMaxX; x++, fx072 += step072) {
-                    const idx = row + x;
-                    const xTop = x + extrudeX;
-                    const topIdx = (rowTop >= 0 && xTop >= bMinX && xTop <= bMaxX) ? rowTop + xTop : -1;
-                    const aTop = topIdx >= 0 ? tierAcc[topIdx] : 0;
-                    let bestH = 0;
-                    let bestU = 0;
-                    let bestId = 0;
-                    let winIdx = -1;
-                    if (aTop >= 0.94) {
-                        const kMap = vy | ((fx072 | 0) & 511);
-                        const edgeWob = (uPillow[kMap] * 0.44 + uSastrugi[kMap] * 0.34 + (uVeil[kMap] - 0.5) * 0.44) * 0.24;
-                        let u = (aTop + edgeWob - lo) * invSpan;
-                        if (u > 1)
-                            u = 1;
-                        else if (u < 0)
-                            u = 0;
-                        bestU = u;
-                        bestH = th * profLut[(u * 256) | 0];
-                        bestId = tierId[topIdx];
-                        winIdx = topIdx;
-                    }
-                    else {
-                        const aBase = (y >= bMinY && x >= bMinX) ? tierAcc[idx] : 0;
-                        const xMid = x + halfEx;
-                        const aMid = (rowMid >= 0 && xMid >= bMinX && xMid <= bMaxX) ? tierAcc[rowMid + xMid] : 0;
-                        if (aTop < 0.015 && aBase < 0.015 && aMid < 0.015) {
-                            if (!checkQuarters)
-                                continue;
-                            const xQ1 = x + q1Ex;
-                            const xQ3 = x + q3Ex;
-                            const aQ1 = (rowQ1 >= 0 && xQ1 >= bMinX && xQ1 <= bMaxX) ? tierAcc[rowQ1 + xQ1] : 0;
-                            const aQ3 = (rowQ3 >= 0 && xQ3 >= bMinX && xQ3 <= bMaxX) ? tierAcc[rowQ3 + xQ3] : 0;
-                            if (aQ1 < 0.015 && aQ3 < 0.015)
-                                continue;
-                        }
-                        const kMap = vy | ((fx072 | 0) & 511);
-                        const edgeWob = (uPillow[kMap] * 0.44 + uSastrugi[kMap] * 0.34 + (uVeil[kMap] - 0.5) * 0.44) * 0.24;
-                        const fullyInside = y >= bMinY && yTop <= bMaxY && x >= bMinX && xTop <= bMaxX;
-                        for (let k = steps; k >= 0; k--) {
-                            const rK = ramp[k];
-                            if (th * rK <= bestH)
-                                break;
-                            let sIdx;
-                            if (fullyInside) {
-                                sIdx = idx + offIdx[k];
-                            }
-                            else {
-                                const sx = x + offX[k];
-                                const sy = y + offY[k];
-                                if (sx < bMinX || sx > bMaxX || sy < bMinY || sy > bMaxY)
-                                    continue;
-                                sIdx = idx + offIdx[k];
-                            }
-                            const aK = tierAcc[sIdx];
-                            if (aK <= 0.015)
-                                continue;
-                            let uK = (aK + edgeWob - lo) * invSpan;
-                            if (uK <= 0)
-                                continue;
-                            if (uK > 1)
-                                uK = 1;
-                            const hK = th * profLut[(uK * 256) | 0] * rK;
-                            const idK = tierId[sIdx];
-                            if (hK > 0.05 && idK > bestId)
-                                bestId = idK;
-                            if (hK > bestH) {
-                                bestH = hK;
-                                winIdx = sIdx;
-                            }
-                            if (uK > bestU)
-                                bestU = uK;
-                        }
-                    }
-                    if (bestU <= 0 || bestH <= 0.001)
-                        continue;
-                    if (needMaskBuf) {
-                        const mVal = bestU >= 0.30 ? 255 : ((bestU * (255 / 0.30) + 0.5) | 0);
-                        if (mVal > maskBuf[idx])
-                            maskBuf[idx] = mVal;
-                    }
-                    if (bestId > snowId[idx])
-                        snowId[idx] = bestId;
-                    if (extTintRow >= 0 && winIdx >= 0) {
-                        const tA = tierTintA[winIdx];
-                        if (tA > 0.002) {
-                            const oxT = x - outOff;
-                            if (oxT >= 0 && oxT < outW) {
-                                const ti = extTintRow + oxT;
-                                const oldA = tintA[ti];
-                                const newA = oldA + tA * (1 - oldA);
-                                if (newA > 0.001) {
-                                    const inv = 1 / newA;
-                                    tintR[ti] = (tintR[ti] * oldA * (1 - tA) + tierTintR[winIdx] * tA) * inv;
-                                    tintG[ti] = (tintG[ti] * oldA * (1 - tA) + tierTintG[winIdx] * tA) * inv;
-                                    tintB[ti] = (tintB[ti] * oldA * (1 - tA) + tierTintB[winIdx] * tA) * inv;
-                                    tintA[ti] = newA;
-                                }
+                if (extTintRow >= 0) {
+                    const tA = tierTintA[idx];
+                    if (tA > 0.002) {
+                        const oxT = x - outOff;
+                        if (oxT >= 0 && oxT < outW) {
+                            const ti = extTintRow + oxT;
+                            const oldA = tintA[ti];
+                            const newA = oldA + tA * (1 - oldA);
+                            if (newA > 0.001) {
+                                const inv = 1 / newA;
+                                tintR[ti] = (tintR[ti] * oldA * (1 - tA) + tierTintR[idx] * tA) * inv;
+                                tintG[ti] = (tintG[ti] * oldA * (1 - tA) + tierTintG[idx] * tA) * inv;
+                                tintB[ti] = (tintB[ti] * oldA * (1 - tA) + tierTintB[idx] * tA) * inv;
+                                tintA[ti] = newA;
                             }
                         }
                     }
-                    const hOld = H[idx];
-                    if (hOld <= 0.001 || kSm <= 0) {
-                        if (bestH > hOld) {
-                            H[idx] = bestH;
-                            if (bestH > maxPeakH)
-                                maxPeakH = bestH;
-                        }
+                }
+                const hOld = H[idx];
+                if (hOld <= 0.001 || kSm <= 0) {
+                    if (hNew > hOld) {
+                        H[idx] = hNew;
+                        if (hNew > maxPeakH)
+                            maxPeakH = hNew;
                     }
-                    else {
-                        const diff = Math.abs(bestH - hOld);
-                        const hm = kSm - diff;
-                        if (hm > 0) {
-                            const r = hm / kSm;
-                            const hBlend = (bestH > hOld ? bestH : hOld) + r * r * kSm * 0.22;
-                            H[idx] = hBlend;
-                            if (hBlend > maxPeakH)
-                                maxPeakH = hBlend;
-                        }
-                        else if (bestH > hOld) {
-                            H[idx] = bestH;
-                            if (bestH > maxPeakH)
-                                maxPeakH = bestH;
-                        }
+                }
+                else {
+                    const diff = Math.abs(hNew - hOld);
+                    const hm = kSm - diff;
+                    if (hm > 0) {
+                        const r = hm / kSm;
+                        const hBlend = (hNew > hOld ? hNew : hOld) + r * r * kSm * 0.20;
+                        H[idx] = hBlend;
+                        if (hBlend > maxPeakH)
+                            maxPeakH = hBlend;
+                    }
+                    else if (hNew > hOld) {
+                        H[idx] = hNew;
+                        if (hNew > maxPeakH)
+                            maxPeakH = hNew;
                     }
                 }
             }
@@ -1068,7 +1026,7 @@ function _hfApplyCarves(carveList, fullW, fullH, outW, outH, outOff, worldX0, wo
                     hNext += dHeight[kWob] * 0.16 * tC;
                 }
             }
-            if (aB > 0.02 && hOld > 0.16) {
+            if (aB > 0.02 && hOld > 0.30) {
                 const invC = 1 - tC;
                 const bermEnv = invC * invC * invC;
                 if (bermEnv > 0.002) {
@@ -1437,7 +1395,7 @@ function _hfApplyIncrementalCarves(newCarves, hfCache, reqMinGx, reqMinGy, fullW
                     hNext += dHeight[kWob] * 0.16 * tC;
                 }
             }
-            if (aB > 0.02 && hOld > 0.16) {
+            if (aB > 0.02 && hOld > 0.30) {
                 const invC = 1 - tC;
                 const bermEnv = invC * invC * invC;
                 if (bermEnv > 0.002) {
@@ -1629,7 +1587,7 @@ function _hfRebuildCarvedFromAcc(hfCache, invScale, tierAcc, H2, uPillow, uSastr
                 if (isTrench && hNext > 0.18)
                     hNext += dHeight[kWob] * 0.16 * tC;
             }
-            if (aB > 0.02 && hOld > 0.16) {
+            if (aB > 0.02 && hOld > 0.30) {
                 const invC = 1 - tC;
                 const bermEnv = invC * invC * invC;
                 if (bermEnv > 0.002)
@@ -3338,7 +3296,7 @@ function _hfShadeAndRaymarchHiRes(H, hStride, hBaseOff, blockMask, blockUpMaxH, 
                     gx = (hR1 - hL1) * halfSlopeOverR1;
                     gy = (hD1 - hU1) * halfSlopeOverR1;
                     gSq = gx * gx + gy * gy;
-                    const invLen = 1 / Math.sqrt(gSq + 1);
+                    const invLen = 1 / Math.sqrt(gSq + 1.85 + (h0 > 3 ? (h0 - 3) * 0.14 : 0));
                     ndotl = (-gx * lx - gy * ly + lz) * invLen;
                     diff = (ndotl + 0.22) * (1 / 0.94);
                     if (diff < 0)
@@ -3352,85 +3310,38 @@ function _hfShadeAndRaymarchHiRes(H, hStride, hBaseOff, blockMask, blockUpMaxH, 
                 const warmShift = uPillow[kMacro];
                 const windGrain = uSastrugi[kMid] * 0.72 + uPowder[kMid] * 0.28;
                 let creaseAO = 0;
-                let cornicePop = 0;
                 const avg1 = (hL1 + hR1 + hU1 + hD1) * 0.25;
-                if (h0 > 0.56 || avg1 > 0.62) {
+                if (h0 > 0.72 || avg1 > 0.76) {
                     const avgMid = (H[idx - rMid] + H[idx + rMid] + H[idx - rMidRow] + H[idx + rMidRow]) * 0.25;
                     const avgWide = (H[idx - rWide] + H[idx + rWide] + H[idx - rWideRow] + H[idx + rWideRow]) * 0.25;
                     const occS = avg1 > h0 ? avg1 - h0 : 0;
                     const occM = avgMid > h0 ? avgMid - h0 : 0;
                     const occW = avgWide > h0 ? avgWide - h0 : 0;
-                    const multiAO = occS * 0.44 + occM * 0.28 + occW * 0.16;
-                    if (multiAO > 0.05)
-                        creaseAO = Math.min(0.92, multiAO * 0.58);
+                    const multiAO = occS * 0.42 + occM * 0.26 + occW * 0.14;
+                    if (multiAO > 0.06)
+                        creaseAO = Math.min(0.76, multiAO * 0.38);
                 }
                 else if (avg1 - h0 > 0.05) {
-                    const ao1 = (avg1 - h0) * 0.48;
-                    creaseAO = ao1 > 0.44 ? 0.44 : ao1;
-                }
-                if (h0 > 0.95 && gy < -0.14 && (h0 - avg1) > 0.04) {
-                    const dropS = -gy;
-                    const cp = (h0 - avg1) * 2.10 * (dropS * 1.15 > 1 ? 1 : dropS * 1.15);
-                    cornicePop = cp > 0.72 ? 0.72 : cp;
-                }
-                let strataShade = 0;
-                if (h0 > 1.2 && gSq > 0.0324) {
-                    const slopeMag = Math.sqrt(gSq);
-                    const sw = slopeMag - 0.18 > (1 / 1.3) ? 1 : (slopeMag - 0.18) * 1.3;
-                    let d = Math.abs(h0 - foot0);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    d = Math.abs(h0 - foot1);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    d = Math.abs(h0 - foot2);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    d = Math.abs(h0 - foot3);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    if (gy < -0.32 && h0 > 1.6) {
-                        const fxStr = _hfPhase512((worldX0 + (fx + 0.5) * invScale) * 2.4);
-                        const streak = uCrust[vyMacro | ((fxStr | 0) & 511)];
-                        if (streak < 0) {
-                            const stMul = (-gy - 0.32) * 0.14;
-                            strataShade += (-streak) * (stMul > 0.09 ? 0.09 : stMul);
-                        }
-                    }
+                    const ao1 = (avg1 - h0) * 0.36;
+                    creaseAO = ao1 > 0.34 ? 0.34 : ao1;
                 }
                 const hNorm = h0 > 19.8 ? 1 : h0 * (1 / 19.8);
                 const hCurve = _HF_HCURVE_LUT[(hNorm * 256) | 0];
                 const shallowT = h0 <= 0.60 ? 1 : h0 >= 1.45 ? 0 : (1.45 - h0) * (1 / 0.85);
                 const driftWaveK = h0 > 0.72 ? Math.min(1, (h0 - 0.72) * 0.42) : 0;
-                const waveShade = windGrain * (6.0 + driftWaveK * 11.5);
-                const waveR = waveShade * (waveShade < 0 ? 1.08 : 0.95);
+                const waveShade = windGrain * (5.5 + driftWaveK * 10.0);
+                const waveR = waveShade * (waveShade < 0 ? 1.06 : 0.95);
                 const waveG = waveShade * 0.90;
-                const waveB = waveShade * (waveShade < 0 ? 0.62 : 0.76);
+                const waveB = waveShade * (waveShade < 0 ? 0.64 : 0.78);
                 const sunWarmth = ndotl > 0.44 ? (ndotl - 0.44) * 4.5 : 0;
-                const litR = 142 + 13 * hCurve + warmShift * 6.5 + waveR + sunWarmth;
-                const litG = 147 + 12 * hCurve + warmShift * 3.8 + waveG + sunWarmth * 0.55;
-                const litB = 154 + 10 * hCurve - warmShift * 1.5 + waveB - sunWarmth * 0.35;
-                const shdR = 98 + shallowT * 14 - 28 * hNorm + warmShift * 4.5 + waveR * 0.48;
-                const shdG = 120 + shallowT * 12 - 22 * hNorm + warmShift * 2.5 + waveG * 0.44;
-                const shdB = 156 + shallowT * 8 - 10 * hNorm - warmShift * 2.0 + waveB * 0.36;
-                const sunVis = 1 - shadow * 0.90;
-                let lightK = diff * sunVis * (1 - creaseAO * 0.38) - strataShade;
+                const litR = 186 + 17 * hCurve + warmShift * 6.0 + waveR + sunWarmth;
+                const litG = 192 + 16 * hCurve + warmShift * 3.5 + waveG + sunWarmth * 0.55;
+                const litB = 200 + 13 * hCurve - warmShift * 1.4 + waveB - sunWarmth * 0.35;
+                const shdR = 130 + shallowT * 14 - 16 * hNorm + warmShift * 4.0 + waveR * 0.45;
+                const shdG = 150 + shallowT * 12 - 13 * hNorm + warmShift * 2.2 + waveG * 0.42;
+                const shdB = 184 + shallowT * 8 - 6 * hNorm - warmShift * 1.8 + waveB * 0.34;
+                const sunVis = 1 - shadow * 0.86;
+                let lightK = diff * sunVis * (1 - creaseAO * 0.28);
                 if (lightK < 0)
                     lightK = 0;
                 else if (lightK > 1)
@@ -3443,20 +3354,14 @@ function _hfShadeAndRaymarchHiRes(H, hStride, hBaseOff, blockMask, blockUpMaxH, 
                     const sssBell = 4 * sssT * (1 - sssT);
                     const hSss = (h0 - 1.4) * (1 / 6.5);
                     const sssAmt = sssBell * (hSss > 1 ? 1 : hSss);
-                    r -= sssAmt * 10;
-                    g += sssAmt * 6;
-                    b += sssAmt * 20;
+                    r -= sssAmt * 7;
+                    g += sssAmt * 5;
+                    b += sssAmt * 15;
                 }
                 if (creaseAO > 0.01) {
-                    r -= creaseAO * 36;
-                    g -= creaseAO * 25;
-                    b -= creaseAO * 9;
-                }
-                if (cornicePop > 0.01) {
-                    const rimBoost = cornicePop * (0.34 + 0.66 * sunVis * diff) * 6;
-                    r += rimBoost;
-                    g += rimBoost * 0.98;
-                    b += rimBoost * 0.94;
+                    r -= creaseAO * 22;
+                    g -= creaseAO * 14;
+                    b -= creaseAO * 4;
                 }
                 if (h0 < 0.72 && shadow > 0.015) {
                     const eAmp = 0.18 + shallowT * 0.08;
@@ -3506,12 +3411,12 @@ function _hfShadeAndRaymarch(H, hStride, hBaseOff, blockMask, blockUpMaxH, filte
     const stepMacro = invScale * 0.42;
     const stepMid = invScale * 0.98;
     const stepStrata = invScale * 2.4;
-    const litRBase = gpuMultFallback ? 212 : 142, litRScale = gpuMultFallback ? 40 : 13;
-    const litGBase = gpuMultFallback ? 216 : 147, litGScale = gpuMultFallback ? 37 : 12;
-    const litBBase = gpuMultFallback ? 220 : 154, litBScale = gpuMultFallback ? 33 : 10;
-    const shdRBase = gpuMultFallback ? 136 : 98;
-    const shdGBase = gpuMultFallback ? 156 : 120;
-    const shdBBase = gpuMultFallback ? 192 : 156;
+    const litRBase = gpuMultFallback ? 212 : 186, litRScale = gpuMultFallback ? 40 : 17;
+    const litGBase = gpuMultFallback ? 216 : 192, litGScale = gpuMultFallback ? 37 : 16;
+    const litBBase = gpuMultFallback ? 220 : 200, litBScale = gpuMultFallback ? 33 : 13;
+    const shdRBase = gpuMultFallback ? 148 : 130;
+    const shdGBase = gpuMultFallback ? 166 : 150;
+    const shdBBase = gpuMultFallback ? 196 : 184;
     const sunWarmMul = gpuMultFallback ? 5.5 : 4.5;
     const rimMul = gpuMultFallback ? 12 : 6;
     const sampleAlb = !hiResComposer && Boolean(albRgb);
@@ -3844,7 +3749,7 @@ function _hfShadeAndRaymarch(H, hStride, hBaseOff, blockMask, blockUpMaxH, filte
                     gx = (hR1 - hL1) * halfSlopeOverR1;
                     gy = (hD1 - hU1) * halfSlopeOverR1;
                     gSq = gx * gx + gy * gy;
-                    const invLen = 1 / Math.sqrt(gSq + 1);
+                    const invLen = 1 / Math.sqrt(gSq + 1.85 + (h0 > 3 ? (h0 - 3) * 0.14 : 0));
                     ndotl = (-gx * lx - gy * ly + lz) * invLen;
                     diff = (ndotl + 0.22) * (1 / 0.94);
                     if (diff < 0)
@@ -3858,84 +3763,38 @@ function _hfShadeAndRaymarch(H, hStride, hBaseOff, blockMask, blockUpMaxH, filte
                 const warmShift = uPillow[kMacro];
                 const windGrain = uSastrugi[kMid] * 0.72 + uPowder[kMid] * 0.28;
                 let creaseAO = 0;
-                let cornicePop = 0;
                 const avg1 = (hL1 + hR1 + hU1 + hD1) * 0.25;
-                if (h0 > 0.56 || avg1 > 0.62) {
+                if (h0 > 0.72 || avg1 > 0.76) {
                     const avgMid = (H[idx - rMid] + H[idx + rMid] + H[idx - rMidRow] + H[idx + rMidRow]) * 0.25;
                     const avgWide = (H[idx - rWide] + H[idx + rWide] + H[idx - rWideRow] + H[idx + rWideRow]) * 0.25;
                     const occS = avg1 > h0 ? avg1 - h0 : 0;
                     const occM = avgMid > h0 ? avgMid - h0 : 0;
                     const occW = avgWide > h0 ? avgWide - h0 : 0;
-                    const multiAO = occS * 0.44 + occM * 0.28 + occW * 0.16;
-                    if (multiAO > 0.05)
-                        creaseAO = Math.min(0.92, multiAO * 0.58);
+                    const multiAO = occS * 0.42 + occM * 0.26 + occW * 0.14;
+                    if (multiAO > 0.06)
+                        creaseAO = Math.min(0.76, multiAO * 0.38);
                 }
                 else if (avg1 - h0 > 0.05) {
-                    const ao1 = (avg1 - h0) * 0.48;
-                    creaseAO = ao1 > 0.44 ? 0.44 : ao1;
-                }
-                if (h0 > 0.95 && gy < -0.14 && (h0 - avg1) > 0.04) {
-                    const dropS = -gy;
-                    const cp = (h0 - avg1) * 2.10 * (dropS * 1.15 > 1 ? 1 : dropS * 1.15);
-                    cornicePop = cp > 0.72 ? 0.72 : cp;
-                }
-                let strataShade = 0;
-                if (h0 > 1.2 && gSq > 0.0324) {
-                    const slopeMag = Math.sqrt(gSq);
-                    const sw = slopeMag - 0.18 > (1 / 1.3) ? 1 : (slopeMag - 0.18) * 1.3;
-                    let d = Math.abs(h0 - foot0);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    d = Math.abs(h0 - foot1);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    d = Math.abs(h0 - foot2);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    d = Math.abs(h0 - foot3);
-                    if (d < 0.38) {
-                        const bnd = 1 - d * (1 / 0.38);
-                        const sv = bnd * bnd * sw * 0.14;
-                        if (sv > strataShade)
-                            strataShade = sv;
-                    }
-                    if (gy < -0.32 && h0 > 1.6) {
-                        const streak = uCrust[vyMacro | ((fxStrata | 0) & 511)];
-                        if (streak < 0) {
-                            const stMul = (-gy - 0.32) * 0.14;
-                            strataShade += (-streak) * (stMul > 0.09 ? 0.09 : stMul);
-                        }
-                    }
+                    const ao1 = (avg1 - h0) * 0.36;
+                    creaseAO = ao1 > 0.34 ? 0.34 : ao1;
                 }
                 const hNorm = h0 > 19.8 ? 1 : h0 * (1 / 19.8);
                 const hCurve = _HF_HCURVE_LUT[(hNorm * 256) | 0];
                 const shallowT = h0 <= 0.60 ? 1 : h0 >= 1.45 ? 0 : (1.45 - h0) * (1 / 0.85);
                 const driftWaveK = h0 > 0.72 ? Math.min(1, (h0 - 0.72) * 0.42) : 0;
-                const waveShade = windGrain * (6.0 + driftWaveK * 11.5);
-                const waveR = waveShade * (waveShade < 0 ? 1.08 : 0.95);
+                const waveShade = windGrain * (5.5 + driftWaveK * 10.0);
+                const waveR = waveShade * (waveShade < 0 ? 1.06 : 0.95);
                 const waveG = waveShade * 0.90;
-                const waveB = waveShade * (waveShade < 0 ? 0.62 : 0.76);
+                const waveB = waveShade * (waveShade < 0 ? 0.64 : 0.78);
                 const sunWarmth = ndotl > 0.44 ? (ndotl - 0.44) * sunWarmMul : 0;
-                const litR = litRBase + litRScale * hCurve + warmShift * 6.5 + waveR + sunWarmth;
-                const litG = litGBase + litGScale * hCurve + warmShift * 3.8 + waveG + sunWarmth * 0.55;
-                const litB = litBBase + litBScale * hCurve - warmShift * 1.5 + waveB - sunWarmth * 0.35;
-                const shdR = shdRBase + shallowT * 14 - 28 * hNorm + warmShift * 4.5 + waveR * 0.48;
-                const shdG = shdGBase + shallowT * 12 - 22 * hNorm + warmShift * 2.5 + waveG * 0.44;
-                const shdB = shdBBase + shallowT * 8 - 10 * hNorm - warmShift * 2.0 + waveB * 0.36;
-                const sunVis = 1 - shadow * 0.90;
-                let lightK = diff * sunVis * (1 - creaseAO * 0.38) - strataShade;
+                const litR = litRBase + litRScale * hCurve + warmShift * 6.0 + waveR + sunWarmth;
+                const litG = litGBase + litGScale * hCurve + warmShift * 3.5 + waveG + sunWarmth * 0.55;
+                const litB = litBBase + litBScale * hCurve - warmShift * 1.4 + waveB - sunWarmth * 0.35;
+                const shdR = shdRBase + shallowT * 14 - 16 * hNorm + warmShift * 4.0 + waveR * 0.45;
+                const shdG = shdGBase + shallowT * 12 - 13 * hNorm + warmShift * 2.2 + waveG * 0.42;
+                const shdB = shdBBase + shallowT * 8 - 6 * hNorm - warmShift * 1.8 + waveB * 0.34;
+                const sunVis = 1 - shadow * 0.86;
+                let lightK = diff * sunVis * (1 - creaseAO * 0.28);
                 if (lightK < 0)
                     lightK = 0;
                 else if (lightK > 1)
@@ -3948,20 +3807,14 @@ function _hfShadeAndRaymarch(H, hStride, hBaseOff, blockMask, blockUpMaxH, filte
                     const sssBell = 4 * sssT * (1 - sssT);
                     const hSss = (h0 - 1.4) * (1 / 6.5);
                     const sssAmt = sssBell * (hSss > 1 ? 1 : hSss);
-                    r -= sssAmt * 10;
-                    g += sssAmt * 6;
-                    b += sssAmt * 20;
+                    r -= sssAmt * 7;
+                    g += sssAmt * 5;
+                    b += sssAmt * 15;
                 }
                 if (creaseAO > 0.01) {
-                    r -= creaseAO * 36;
-                    g -= creaseAO * 25;
-                    b -= creaseAO * 9;
-                }
-                if (cornicePop > 0.01) {
-                    const rimBoost = cornicePop * (0.34 + 0.66 * sunVis * diff) * rimMul;
-                    r += rimBoost;
-                    g += rimBoost * 0.98;
-                    b += rimBoost * 0.94;
+                    r -= creaseAO * 22;
+                    g -= creaseAO * 14;
+                    b -= creaseAO * 4;
                 }
                 if (hiResComposer) {
                     if (h0 < 0.72 && shadow > 0.015) {
@@ -4034,9 +3887,9 @@ function _hfShadeAndRaymarch(H, hStride, hBaseOff, blockMask, blockUpMaxH, filte
                         b = 246 + (b - 246) / (1 + (b - 246) * 0.12);
                 }
                 else {
-                    r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                    g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                    b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                    r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                    g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                    b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                 }
                 let tintSlushA = 0;
                 if (hasAnyTint && tintA) {
@@ -4246,9 +4099,9 @@ function _hfComposeFastSpanClean(segX0, segX1, H, hStride, hBaseRow, blockMask, 
                 r *= albRgb[ai] * INV_215;
                 g *= albRgb[ai + 1] * INV_215;
                 b *= albRgb[ai + 2] * INV_215;
-                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                 let ab = 255;
                 if (h0a < 0.72) {
                     const shallowT = h0a <= 0.60 ? 1 : (1.45 - h0a) * (1 / 0.85);
@@ -4295,9 +4148,9 @@ function _hfComposeFastSpanClean(segX0, segX1, H, hStride, hBaseRow, blockMask, 
                 r *= albRgb[ai] * INV_215;
                 g *= albRgb[ai + 1] * INV_215;
                 b *= albRgb[ai + 2] * INV_215;
-                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                 let ab = 255;
                 if (h0b < 0.72) {
                     const shallowT = h0b <= 0.60 ? 1 : (1.45 - h0b) * (1 / 0.85);
@@ -4412,9 +4265,9 @@ function _hfComposeFastSpanBlood(segX0, segX1, H, hStride, hBaseRow, blockMask, 
                 r *= albRgb[ai] * INV_215;
                 g *= albRgb[ai + 1] * INV_215;
                 b *= albRgb[ai + 2] * INV_215;
-                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                 let edgeA = 1;
                 if (h0a < 0.72) {
                     const shallowT = h0a <= 0.60 ? 1 : (1.45 - h0a) * (1 / 0.85);
@@ -4500,9 +4353,9 @@ function _hfComposeFastSpanBlood(segX0, segX1, H, hStride, hBaseRow, blockMask, 
                 r *= albRgb[ai] * INV_215;
                 g *= albRgb[ai + 1] * INV_215;
                 b *= albRgb[ai + 2] * INV_215;
-                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                 let edgeA = 1;
                 if (h0b < 0.72) {
                     const shallowT = h0b <= 0.60 ? 1 : (1.45 - h0b) * (1 / 0.85);
@@ -4711,9 +4564,9 @@ function _hfComposeFastSpan(segX0, segX1, H, hStride, hBaseRow, blockMask, filte
         r *= albRgb[ai] * INV_215;
         g *= albRgb[ai + 1] * INV_215;
         b *= albRgb[ai + 2] * INV_215;
-        r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-        g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-        b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+        r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+        g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+        b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
         let edgeA = 1;
         if (!allDeep && h0 < 0.72) {
             const shallowT = h0 <= 0.60 ? 1 : (1.45 - h0) * (1 / 0.85);
@@ -4854,9 +4707,9 @@ function _hfComposeTintedPixel(px, ox0, tx, fMid, i1, fAlb, H, hStride, hBaseRow
     r *= albRgb[ai] * INV_215;
     g *= albRgb[ai + 1] * INV_215;
     b *= albRgb[ai + 2] * INV_215;
-    r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-    g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-    b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+    r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+    g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+    b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
     let tintSlushA = 0;
     const ta = tintA[ti];
     if (ta > 0.02) {
@@ -5023,9 +4876,9 @@ function _hfComposeFastSpanTinted(segX0, segX1, H, hStride, hBaseRow, outU32, ou
                     r *= albRgb[ai] * INV_215;
                     g *= albRgb[ai + 1] * INV_215;
                     b *= albRgb[ai + 2] * INV_215;
-                    r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                    g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                    b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                    r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                    g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                    b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                     if (hasTa) {
                         const snLum = Math.max(0.30, Math.min(1.16, (r * 0.299 + g * 0.587 + b * 0.114) * (1 / 212)));
                         const lightFactor = 0.22 + 0.78 * snLum;
@@ -5432,9 +5285,9 @@ function _hfComposeHiRes(H, hStride, hBaseOff, blockMask, filterByDirtyBlk, blkW
                 r *= albRgb[ai] * INV_215;
                 g *= albRgb[ai + 1] * INV_215;
                 b *= albRgb[ai + 2] * INV_215;
-                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 165 + (r - 165) / (1 + (r - 165) * 0.14));
-                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 168 + (g - 168) / (1 + (g - 168) * 0.14));
-                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 172 + (b - 172) / (1 + (b - 172) * 0.14));
+                r = r <= 0 ? 0 : (r < 511.5 ? _TONE_LUT_R[(r * 2 + 0.5) | 0] : 202 + (r - 202) / (1 + (r - 202) * 0.07));
+                g = g <= 0 ? 0 : (g < 511.5 ? _TONE_LUT_G[(g * 2 + 0.5) | 0] : 205 + (g - 205) / (1 + (g - 205) * 0.07));
+                b = b <= 0 ? 0 : (b < 511.5 ? _TONE_LUT_B[(b * 2 + 0.5) | 0] : 209 + (b - 209) / (1 + (b - 209) * 0.07));
                 let tintSlushA = 0;
                 if (hasAnyTint && tintA) {
                     const ti = tintBaseRow + ox0;
@@ -5597,6 +5450,8 @@ function _hfClearCacheRect(chunk, bounds) {
         const reqCovY1 = Math.min(dr.y1, (cache.minGy + cache.h) * invScale - 4);
         if (gx0 * invScale <= reqCovX0 && gy0 * invScale <= reqCovY0 && (gx1 + 1) * invScale >= reqCovX1 && (gy1 + 1) * invScale >= reqCovY1) {
             chunk.hfCacheDirtyRect = null;
+            chunk.hfBaseDirtyRect = null;
+            chunk.hfExtraDirtyRect = null;
         }
     }
 }
@@ -5866,6 +5721,8 @@ export class BloodRenderer {
                 continue;
             item.entry.hfCache = null;
             item.entry.hfCacheDirtyRect = null;
+            item.entry.hfBaseDirtyRect = null;
+            item.entry.hfExtraDirtyRect = null;
             totalBytes -= item.bytes;
             item.bytes = 0;
         }
@@ -5966,7 +5823,7 @@ export class BloodRenderer {
         if (isCarve && rec.hfCache?.bakedCarveIds?.has?.(st.i)) {
             rec.hfCache.carveDirty = true;
         }
-        const affectsHf = Number(st.m) === 2 && (Number(st.lv) || 1) >= 2 && !isCarve;
+        const affectsHf = Number(st.m) === 2 && !isCarve;
         if (affectsHf && rec.hfCache) {
             if (rec.hfCache.carvedH)
                 rec.hfCache.carveDirty = true;
@@ -6043,18 +5900,14 @@ export class BloodRenderer {
                 return { x0: st.x - r, y0: st.y - r, x1: st.x + r, y1: st.y + r };
             }
             const lv = Math.max(1, Math.min(7, Math.round(Number(st.lv) || 1)));
-            if (lv >= 2) {
-                const bodyR = s * (lv >= 4 ? 0.64 : 0.60) + 18;
-                const extrudeY = lv >= 3 ? ((lv - 2) * 4 - 1) * 2 + 2 : 0;
-                const extrudeX = lv >= 3 ? (lv - 2) * 2 + 2 : 0;
-                const shadowReach = lv >= 3 ? Math.ceil((SNOW_TIER_HEIGHTS[lv] / 0.155) * 0.78) + 18 : 14;
-                return {
-                    x0: st.x - Math.min(bodyR + extrudeX + 6, MAX_SPAN_R),
-                    y0: st.y - Math.min(bodyR + extrudeY + 6, MAX_SPAN_R),
-                    x1: st.x + Math.min(bodyR + shadowReach, MAX_SPAN_R),
-                    y1: st.y + Math.min(bodyR + shadowReach, MAX_SPAN_R)
-                };
-            }
+            const bodyR = s * (lv >= 4 ? 0.64 : lv >= 2 ? 0.60 : 0.58) + (lv >= 2 ? 18 : 14);
+            const shadowReach = lv >= 3 ? Math.ceil((SNOW_TIER_HEIGHTS[lv] / 0.155) * 0.78) + 18 : (lv === 2 ? 14 : 10);
+            return {
+                x0: st.x - Math.min(bodyR + 6, MAX_SPAN_R),
+                y0: st.y - Math.min(bodyR + 6, MAX_SPAN_R),
+                x1: st.x + Math.min(bodyR + shadowReach, MAX_SPAN_R),
+                y1: st.y + Math.min(bodyR + shadowReach, MAX_SPAN_R)
+            };
         }
         const r = this._stainSpanRadius(st);
         return { x0: st.x - r, y0: st.y - r, x1: st.x + r, y1: st.y + r };
@@ -6146,6 +5999,8 @@ export class BloodRenderer {
             chunk.snowBaseDirtyRect = null;
             chunk.hfCache = null;
             chunk.hfCacheDirtyRect = null;
+            chunk.hfBaseDirtyRect = null;
+            chunk.hfExtraDirtyRect = null;
             chunk.hfUnderlay = null;
             chunk.hfUnderlayValid = false;
         }
@@ -6154,10 +6009,13 @@ export class BloodRenderer {
     _invalidateSnowBaseForStain(st, keys = null) {
         if (!st || st.tid || this._isSnowCarveStain(st))
             return;
-        const affectsHf = Number(st.m) === 2 && (Number(st.lv) || 1) >= 2;
+        const affectsHf = Number(st.m) === 2;
         const r = this._stainSpanRadius(st);
         const x0 = st.x - r, y0 = st.y - r, x1 = st.x + r, y1 = st.y + r;
         const db = affectsHf ? this._stainDirtyBounds(st) : null;
+        const lvHf = affectsHf ? Math.max(1, Math.min(7, Math.round(Number(st.lv) || 1))) : 0;
+        const bodyRHf = affectsHf ? (Number(st.s) || 80) * (lvHf >= 5 ? 0.68 : 0.64) + 10 : 0;
+        const extraR = !affectsHf ? (Number(st.s) || 80) * 0.66 + 8 : 0;
         for (const key of keys ?? this._memberKeys(st)) {
             const chunk = this.chunks.get(key);
             if (chunk) {
@@ -6167,8 +6025,6 @@ export class BloodRenderer {
                 }
                 if (affectsHf && chunk.hfCache && db) {
                     const cache = chunk.hfCache;
-                    if (cache.carvedH)
-                        cache.carveDirty = true;
                     cache.meltedH = null;
                     cache.bloodTiles = null;
                     const cX0 = cache.minGx * 2, cY0 = cache.minGy * 2;
@@ -6192,6 +6048,43 @@ export class BloodRenderer {
                         else {
                             chunk.hfCacheDirtyRect = { x0: hfx0, y0: hfy0, x1: hfx1, y1: hfy1 };
                         }
+                    }
+                    const bx0 = Math.max(cX0, st.x - bodyRHf);
+                    const by0 = Math.max(cY0, st.y - bodyRHf);
+                    const bx1 = Math.min(cX1, st.x + bodyRHf);
+                    const by1 = Math.min(cY1, st.y + bodyRHf);
+                    if (bx1 > bx0 && by1 > by0) {
+                        const bcur = chunk.hfBaseDirtyRect;
+                        if (bcur) {
+                            if (bx0 < bcur.x0)
+                                bcur.x0 = bx0;
+                            if (by0 < bcur.y0)
+                                bcur.y0 = by0;
+                            if (bx1 > bcur.x1)
+                                bcur.x1 = bx1;
+                            if (by1 > bcur.y1)
+                                bcur.y1 = by1;
+                        }
+                        else {
+                            chunk.hfBaseDirtyRect = { x0: bx0, y0: by0, x1: bx1, y1: by1 };
+                        }
+                    }
+                }
+                else if (!affectsHf && chunk.hfCache && extraR > 0) {
+                    const ex0 = st.x - extraR, ey0 = st.y - extraR, ex1 = st.x + extraR, ey1 = st.y + extraR;
+                    const ecur = chunk.hfExtraDirtyRect;
+                    if (ecur) {
+                        if (ex0 < ecur.x0)
+                            ecur.x0 = ex0;
+                        if (ey0 < ecur.y0)
+                            ecur.y0 = ey0;
+                        if (ex1 > ecur.x1)
+                            ecur.x1 = ex1;
+                        if (ey1 > ecur.y1)
+                            ecur.y1 = ey1;
+                    }
+                    else {
+                        chunk.hfExtraDirtyRect = { x0: ex0, y0: ey0, x1: ex1, y1: ey1 };
                     }
                 }
                 if (chunk.snowBaseValid && chunk.snowBase) {
@@ -6289,7 +6182,7 @@ export class BloodRenderer {
     applyBatch({ replacedPrev = [], replacedNext = [], removedIds = [], added = [] } = {}) {
         if (this._destroyed)
             return;
-        const now = performance.now();
+        const now = simNowMs();
         for (let i = 0; i < replacedNext.length; i++) {
             const prev = replacedPrev[i];
             const next = replacedNext[i];
@@ -6382,7 +6275,7 @@ export class BloodRenderer {
     addStains(list, { defer = true, invalidate = false } = {}) {
         if (this._destroyed || !Array.isArray(list))
             return;
-        const now = performance.now();
+        const now = simNowMs();
         for (const st of list) {
             if (!st || !isStainVisibleOnLevel(st) || this._ids.has(st.i) || this._deferredIds.has(st.i))
                 continue;
@@ -6436,6 +6329,8 @@ export class BloodRenderer {
                                 ch.snowBaseDirtyRect = snap.prevSnowBaseDirtyRect ? { ...snap.prevSnowBaseDirtyRect } : null;
                                 ch.hfUnderlayValid = snap.wasHfUnderlayValid;
                                 ch.hfCacheDirtyRect = snap.prevHfCacheDirtyRect ? { ...snap.prevHfCacheDirtyRect } : null;
+                                ch.hfBaseDirtyRect = snap.prevHfBaseDirtyRect ? { ...snap.prevHfBaseDirtyRect } : null;
+                                ch.hfExtraDirtyRect = snap.prevHfExtraDirtyRect ? { ...snap.prevHfExtraDirtyRect } : null;
                                 if (ch.hfCache)
                                     ch.hfCache.carveDirty = snap.wasCarveDirty;
                             }
@@ -6580,7 +6475,7 @@ export class BloodRenderer {
                 const ch = this.chunks.get(key);
                 if (ch?.hfCache?.bakedCarveIds?.has?.(st.i))
                     ch.hfCache.carveDirty = true;
-                if (ch && st.t === STAIN.FOOTPRINT && (this._lowSnowCounts.get(key) || 0) > (this._medSnowCounts.get(key) || 0)) {
+                if (!_hasRealCanvas2D() && ch && st.t === STAIN.FOOTPRINT && (this._lowSnowCounts.get(key) || 0) > (this._medSnowCounts.get(key) || 0)) {
                     ch.snowBaseDirty = true;
                 }
             }
@@ -6783,13 +6678,24 @@ export class BloodRenderer {
                     const hasCarve = Boolean(ch?.hasCarve || (this._carveMembers.get(key)?.size ?? 0) > 0);
                     const outOfOrder = Boolean(ch && st.i <= ch.maxId);
                     const hasDrifts = (this._driftCounts.get(key) || 0) > 0;
+                    const hasMedSnow = (this._medSnowCounts.get(key) || 0) > 0;
                     const hasLowSnow = (this._lowSnowCounts.get(key) || 0) > 0;
                     const hasSnowInChunk = hasLowSnow || hasDrifts;
                     const hasNonSnow = (this._nonSnowCounts.get(key) || 0) > 0;
+                    const isPureL1Append = Boolean(ch?.baked &&
+                        !outOfOrder &&
+                        !hasCarve &&
+                        !hasDrifts &&
+                        !hasMedSnow &&
+                        !hasNonSnow &&
+                        !this._fullRedraw.has(key) &&
+                        Number(st.m) === 2 &&
+                        (Number(st.lv) || 1) <= 1);
                     // Route any incremental addition of snow (m === 2) into an already baked chunk (or blood over snow)
                     // through a localized dirtyRect so layered rendering (_renderBaseMembersLayered) seamlessly merges
                     // all tiers (lv=1..5: slope/ao → bank → terrace → body/plateau → crest) and the world-space pattern!
-                    const needLayeredDirtyRect = Boolean(ch?.baked && (Number(st.m) === 2 || (hasSnowInChunk && hasNonSnow)));
+                    // Pure L1 frost chunks without carves/blood/deep snow append monotonically in O(tail)!
+                    const needLayeredDirtyRect = Boolean(ch?.baked && !isPureL1Append && (Number(st.m) === 2 || (hasSnowInChunk && hasNonSnow)));
                     if (outOfOrder || hasCarve || needLayeredDirtyRect) {
                         this._invalidateSnowBaseForStain(st, [key]);
                         this._markDirtyStain(st, [key]);
@@ -6863,6 +6769,8 @@ export class BloodRenderer {
                             prevSnowBaseDirtyRect: ch?.snowBaseDirtyRect ? { ...ch.snowBaseDirtyRect } : null,
                             wasHfUnderlayValid: ch ? ch.hfUnderlayValid : false,
                             prevHfCacheDirtyRect: ch?.hfCacheDirtyRect ? { ...ch.hfCacheDirtyRect } : null,
+                            prevHfBaseDirtyRect: ch?.hfBaseDirtyRect ? { ...ch.hfBaseDirtyRect } : null,
+                            prevHfExtraDirtyRect: ch?.hfExtraDirtyRect ? { ...ch.hfExtraDirtyRect } : null,
                             wasCarveDirty: Boolean(ch?.hfCache?.carveDirty)
                         });
                     }
@@ -7206,6 +7114,16 @@ export class BloodRenderer {
             if (isOverlay && overlays >= OVERLAY_FLUSH_BUDGET)
                 continue;
             const isSnowChunk = !isOverlay && ((this._lowSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0);
+            // Coalesce rapid 60-144 Hz snow-brush base bakes to the GPU upload cadence (`CHUNK_UPLOAD_MS`):
+            // never burn CPU baking intermediate snow heightfield frames that `_uploadChunkTex` would skip anyway!
+            if (fromTicker && nativeCanvas && isSnowChunk) {
+                const chRef = this.chunks.get(key);
+                if (chRef?.baked &&
+                    (chRef.hfBaseDirtyRect || chRef.hfCacheDirtyRect) &&
+                    flushStart - (chRef.lastUpload ?? -1e9) < CHUNK_UPLOAD_MS) {
+                    continue;
+                }
+            }
             if (nativeCanvas && !atlasCold && isSnowChunk && !hasSnowBudget) {
                 hasSnowBudget = true;
                 deadline = flushStart + FLUSH_SNOW_BUDGET_MS;
@@ -7264,7 +7182,7 @@ export class BloodRenderer {
             this._stopClock();
             return;
         }
-        const now = performance.now();
+        const now = simNowMs();
         let changed = false;
         if (this._deferred.length) {
             // single-pass in-place compaction: running two filter() calls per frame during a
@@ -7417,6 +7335,8 @@ export class BloodRenderer {
         const animated = this._fading.size > 0 && members.some(m => this._fading.has(m.i));
         const hasCarveInChunk = Boolean(chunk?.hasCarve || (this._carveMembers.get(key)?.size ?? 0) > 0);
         const hasSnowInChunk = (this._lowSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0;
+        const hasDeepSnowFast = (this._medSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0;
+        const hasNonSnowFast = (this._nonSnowCounts.get(key) || 0) > 0;
         if (chunk && !this._fullRedraw.has(key) && !animated && !hasCarveInChunk && !hasSnowInChunk && lastId > chunk.maxId) {
             const tail = [];
             for (let i = members.length - 1; i >= 0; i--) {
@@ -7433,6 +7353,7 @@ export class BloodRenderer {
             this._uploadChunkTex(chunk, false);
             return;
         }
+        // (Pure L1 snow chunks now route through the unified 3D heightfield + `canFastHfBasePatch` incremental path.)
         if (!chunk) {
             const px = this.chunkPixelSize;
             const canvasEl = document.createElement('canvas');
@@ -7463,6 +7384,8 @@ export class BloodRenderer {
                 hasCarve: false,
                 hfCache: null,
                 hfCacheDirtyRect: null,
+                hfBaseDirtyRect: null,
+                hfExtraDirtyRect: null,
                 hfUnderlay: null,
                 hfUnderlayValid: false,
                 lastUpload: -1e9,
@@ -7568,7 +7491,9 @@ export class BloodRenderer {
         // are time-sliced into horizontal strips so a single dense rebake never drops frames.
         const wasBaked = Boolean(chunk.baked);
         const nativeCanvas = _isNativeCanvas2D();
-        const hasDeepSnow = (this._medSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0;
+        const hasDeepSnow = _hasRealCanvas2D()
+            ? hasSnowInChunk
+            : ((this._medSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0);
         let drect = this._dirtyRects.get(key);
         this._dirtyRects.delete(key);
         if (wasBaked && nativeCanvas && !drect && (!animated || hasCarveInChunk || hasSnowInChunk) && (!hasDeepSnow || chunk.hfCache)) {
@@ -7620,7 +7545,7 @@ export class BloodRenderer {
                 }
             }
             const cset = this._carveMembers.get(key);
-            const hasL1Frost = (this._lowSnowCounts.get(key) || 0) > (this._medSnowCounts.get(key) || 0);
+            const hasL1Frost = !_hasRealCanvas2D() && (this._lowSnowCounts.get(key) || 0) > (this._medSnowCounts.get(key) || 0);
             const hasNonSnowInChunk = (this._nonSnowCounts.get(key) || 0) > 0;
             const hasUnderlay = hasL1Frost || hasNonSnowInChunk;
             // Fast incremental L1-footprint path (real Canvas2D):
@@ -7826,15 +7751,56 @@ export class BloodRenderer {
                 !chunk.hfCache.carveDirty &&
                 !chunk.snowBaseDirty &&
                 !chunk.snowBaseDirtyRect);
+            const bdrCheck = chunk.hfBaseDirtyRect;
+            const bdrArea = bdrCheck ? (bdrCheck.x1 - bdrCheck.x0) * (bdrCheck.y1 - bdrCheck.y0) : 0;
+            let hasUnbakedCarveTail = false;
+            if (hasCarveInChunk && chunk.hfCache?.carvedH && !chunk.hfCache.carveDirty && bdrCheck) {
+                const bakedIds = chunk.hfCache.bakedCarveIds;
+                if (!bakedIds) {
+                    hasUnbakedCarveTail = true;
+                }
+                else {
+                    for (let i = members.length - 1; i >= 0; i--) {
+                        const m = members[i];
+                        if (m.i <= chunk.maxId)
+                            break;
+                        if (this._isSnowCarveStain(m) && !bakedIds.has(m.i)) {
+                            hasUnbakedCarveTail = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const hasUsablePatchTarget = Boolean(chunk.hfCache?.H &&
+                ((!hasCarveInChunk && chunk.hfCache.finalH && !chunk.hfCache.carvedH) ||
+                    (hasCarveInChunk && chunk.hfCache.carvedH && chunk.hfCache.carveAcc && chunk.hfCache.bermAcc && !chunk.hfCache.carveTint && !hasUnbakedCarveTail)));
+            const canFastHfBasePatch = Boolean(useTightDirty &&
+                nativeCanvas &&
+                !animated &&
+                hasDeepSnow &&
+                !canFastHfCarve &&
+                hasUsablePatchTarget &&
+                !chunk.hfCache.carveDirty &&
+                !chunk.hfCache.baseTint &&
+                chunk.hfCache.w >= (CHUNK >> 1) + HF_CACHE_PAD_NW + HF_CACHE_PAD_SE &&
+                (!hasNonSnowInChunk || chunk.hfCache.snowId) &&
+                bdrCheck &&
+                bdrArea > 0 &&
+                bdrArea <= 960 * 960 &&
+                !chunk.snowBaseValid);
+            // If a deep-snow chunk has no `hfCache` yet (e.g. previously L1/blood-only chunk or Tier-2 LRU eviction),
+            // bypass strip-slicing and fall through once to full-chunk bake so `hfCache` is populated and all
+            // subsequent brush strokes/steps immediately run on the ~1-3 ms incremental dirty-block fast path!
+            const needTier2Warmup = Boolean(useTightDirty && nativeCanvas && hasDeepSnow && !chunk.hfCache && !animated);
             let sliceRem = null;
-            if (nativeCanvas) {
+            if (nativeCanvas && !needTier2Warmup) {
                 const wx0 = Math.max(ox, drect.x0);
                 const wy0 = Math.max(oy, drect.y0);
                 const wx1 = Math.min(ox + CHUNK, drect.x1);
                 const wy1 = Math.min(oy + CHUNK, drect.y1);
                 const ww = wx1 - wx0;
                 const wh = wy1 - wy0;
-                const maxSnowArea = canFastHfCarve ? 768 * 768 : STRIP_MAX_AREA_SNOW;
+                const maxSnowArea = canFastHfBasePatch ? 1024 * 1024 : canFastHfCarve ? 768 * 768 : STRIP_MAX_AREA_SNOW;
                 const needSlice = hasSnowInChunk
                     ? (ww * wh > maxSnowArea && wh > 144)
                     : (members.length >= STRIP_BLOOD_MIN_STAINS && ww * wh > STRIP_MAX_AREA_BLOOD && wh > 192);
@@ -7863,23 +7829,31 @@ export class BloodRenderer {
                 this._fullRedraw.delete(key);
                 return;
             }
-            // If a deep-snow chunk's `hfCache` was fully evicted by Tier-2 LRU on a huge 30–50+ chunk Boundless map,
-            // fall through once to full-chunk bake so `hfCache` + `carvedH` are restored and all subsequent steps
-            // immediately return to the ~2–4 ms incremental fast path instead of staying permanently uncached!
-            const needTier2Warmup = Boolean(useTightDirty && hasDeepSnow && !chunk.hfCache && hasCarveInChunk && !animated && !sliceRem);
             if (!needTier2Warmup && rw > 0 && rh > 0 && (sliceRem || hasCarveInChunk || (wasBaked && hasDeepSnow && chunk.hfCache) || rw * rh < px * px * 0.72)) {
                 const sx0 = ox + rx0 / this.scale, sy0 = oy + ry0 / this.scale;
                 const sx1 = ox + rx1 / this.scale, sy1 = oy + ry1 / this.scale;
+                let dirtyBasePatch = null;
+                if (canFastHfBasePatch && !sliceRem) {
+                    dirtyBasePatch = this._applyIncrementalSnowBasePatch(chunk, members, bdrCheck, key);
+                    if (dirtyBasePatch && dirtyBasePatch.extraRect && chunk.hfUnderlayValid && chunk.hfUnderlay) {
+                        this._refreshHfUnderlayRect(chunk, ox, oy, key, dirtyBasePatch.extraRect);
+                    }
+                }
+                const useFastBase = Boolean(dirtyBasePatch);
                 let subMembers;
                 const fastHfCarve = Boolean(canFastHfCarve && !sliceRem);
-                // Ultra-fast O(carveCount) path:
+                const fastHfAny = fastHfCarve || useFastBase;
+                // Ultra-fast O(carveCount) / O(localPatch) path:
                 //  - in real Canvas2D with valid `chunk.hfCache.finalH`, skip scanning thousands of base drifts
-                //    and feed only intersecting carves into the O(1) incremental heightfield carve updater;
+                //    and feed only intersecting carves (or incremental snow-brush patches) into the dirty-block updater;
                 //  - in headless FakeCanvas tests, keep the O(carveCount) `snowBase` fast-path.
-                const canSkipNonCarveScan = Boolean(fastHfCarve || (!_hasRealCanvas2D() &&
+                const canSkipNonCarveScan = Boolean(fastHfAny || (!_hasRealCanvas2D() &&
                     cset && cset.size > 0 && !chunk.snowBaseDirty && !chunk.snowBaseDirtyRect &&
                     (chunk.snowBaseValid || (!chunk.hasCarve && (this._nonSnowCounts.get(key) || 0) === 0))));
-                if (canSkipNonCarveScan && cset) {
+                if (useFastBase) {
+                    subMembers = [];
+                }
+                else if (canSkipNonCarveScan && cset) {
                     subMembers = [];
                     const qx0 = sx0 - (fastHfCarve ? HF_PAD_SCENE : 0);
                     const qy0 = sy0 - (fastHfCarve ? HF_PAD_SCENE : 0);
@@ -7910,7 +7884,7 @@ export class BloodRenderer {
                     }
                 }
                 let fastBlood = null;
-                if (fastHfCarve && hasNonSnowInChunk) {
+                if (fastHfAny && hasNonSnowInChunk) {
                     const bset = this._bloodMembers.get(key);
                     if (bset && bset.size > 0) {
                         fastBlood = [];
@@ -7929,7 +7903,7 @@ export class BloodRenderer {
                     }
                 }
                 let fastL1 = null;
-                if (fastHfCarve && hasL1Frost && !(chunk.hfUnderlayValid && chunk.hfUnderlay)) {
+                if (fastHfAny && hasL1Frost && !(chunk.hfUnderlayValid && chunk.hfUnderlay)) {
                     const l1set = this._l1Members.get(key);
                     if (l1set && l1set.size > 0) {
                         fastL1 = [];
@@ -7949,7 +7923,7 @@ export class BloodRenderer {
                 }
                 chunk.base = null;
                 chunk.baseMinFade = 0;
-                const didDraw = this._renderMembersWithSnowCarve(ctx, px, ox, oy, subMembers, { rx0, ry0, rw, rh }, chunk, members, key, !animated, fastHfCarve, fastBlood, Boolean(sliceRem), fastL1, newL1PrintsForHf);
+                const didDraw = this._renderMembersWithSnowCarve(ctx, px, ox, oy, subMembers, { rx0, ry0, rw, rh }, chunk, members, key, !animated, fastHfAny, fastBlood, Boolean(sliceRem), fastL1, newL1PrintsForHf, dirtyBasePatch);
                 ctx.setTransform(1, 0, 0, 1, 0, 0);
                 if (lastId > chunk.maxId)
                     chunk.maxId = lastId;
@@ -7963,6 +7937,12 @@ export class BloodRenderer {
                             chunk.hfCacheDirtyRect = null;
                         else if (sliceRem.y0 > chunk.hfCacheDirtyRect.y0)
                             chunk.hfCacheDirtyRect.y0 = sliceRem.y0;
+                    }
+                    if (chunk.hfBaseDirtyRect) {
+                        if (sliceRem.y0 >= chunk.hfBaseDirtyRect.y1)
+                            chunk.hfBaseDirtyRect = null;
+                        else if (sliceRem.y0 > chunk.hfBaseDirtyRect.y0)
+                            chunk.hfBaseDirtyRect.y0 = sliceRem.y0;
                     }
                 }
                 else {
@@ -8016,10 +7996,7 @@ export class BloodRenderer {
         // batched `l1Pat` in `_renderL1BloodUnderlay` draws 100+ L1 stains in < 0.5 ms directly inside
         // the dirty-block clip, eliminating 12+ MB of per-chunk underlay canvas RAM on maps like applewood_cottage!
         const nonSnowCnt = chunkKey ? (this._nonSnowCounts.get(chunkKey) || 0) : 0;
-        const l1Cnt = chunkKey ? (this._l1Members.get(chunkKey)?.size || 0) : 0;
-        const chunkNeedsUnderlay = Boolean(chunkKey &&
-            ((this._lowSnowCounts.get(chunkKey) || 0) > (this._medSnowCounts.get(chunkKey) || 0)) &&
-            (nonSnowCnt > 128 || (nonSnowCnt + l1Cnt > 256)));
+        const chunkNeedsUnderlay = Boolean(chunkKey && nonSnowCnt > 128);
         if (isFull) {
             if (!chunkNeedsUnderlay) {
                 chunk.hfUnderlay = null;
@@ -8062,6 +8039,53 @@ export class BloodRenderer {
             uctx.drawImage(chunk.canvas, ux0, uy0, uw, uh, ux0, uy0, uw, uh);
             this._touchHfUse(chunk);
         }
+    }
+    /** Incrementally refresh ONLY `extraRect` inside a valid `chunk.hfUnderlay` (L1 frost + L1 prints + bare-ground blood). */
+    _refreshHfUnderlayRect(chunk, chunkOx, chunkOy, chunkKey, extraRect) {
+        if (!chunk?.hfUnderlayValid || !chunk.hfUnderlay)
+            return;
+        const px = chunk.px || this.chunkPixelSize;
+        const ux0 = Math.max(0, Math.floor((extraRect.x0 - chunkOx) * this.scale) - 4);
+        const uy0 = Math.max(0, Math.floor((extraRect.y0 - chunkOy) * this.scale) - 4);
+        const ux1 = Math.min(px, Math.ceil((extraRect.x1 - chunkOx) * this.scale) + 4);
+        const uy1 = Math.min(px, Math.ceil((extraRect.y1 - chunkOy) * this.scale) + 4);
+        const uw = ux1 - ux0, uh = uy1 - uy0;
+        if (uw <= 0 || uh <= 0)
+            return;
+        const wx0 = chunkOx + ux0 / this.scale;
+        const wy0 = chunkOy + uy0 / this.scale;
+        const wx1 = chunkOx + ux1 / this.scale;
+        const wy1 = chunkOy + uy1 / this.scale;
+        const subBlood = [];
+        const bset = this._bloodMembers.get(chunkKey);
+        if (bset && bset.size > 0) {
+            for (const b of bset) {
+                const br = this._stainSpanRadius(b);
+                if (b.x + br >= wx0 - 4 && b.x - br <= wx1 + 4 && b.y + br >= wy0 - 4 && b.y - br <= wy1 + 4)
+                    subBlood.push(b);
+            }
+            if (subBlood.length > 1)
+                subBlood.sort((a, b) => a.i - b.i);
+        }
+        const uctx = chunk.hfUnderlay.getContext('2d');
+        const prevPass = this._currentDriftPass;
+        this._currentDriftPass = null;
+        uctx.save();
+        try {
+            uctx.setTransform(1, 0, 0, 1, 0, 0);
+            uctx.beginPath();
+            uctx.rect(ux0, uy0, uw, uh);
+            uctx.clip();
+            uctx.clearRect(ux0, uy0, uw, uh);
+            uctx.setTransform(this.scale, 0, 0, this.scale, -chunkOx * this.scale, -chunkOy * this.scale);
+            for (let i = 0; i < subBlood.length; i++)
+                this._drawStain(uctx, subBlood[i]);
+        }
+        finally {
+            uctx.restore();
+            this._currentDriftPass = prevPass;
+        }
+        this._touchHfUse(chunk);
     }
     /**
      * Chronological merge-walk of L1 frost (`tier0Light`), L1 boot/paw prints (`l1Prints`),
@@ -8112,15 +8136,18 @@ export class BloodRenderer {
             const y1 = Math.min(r.y + r.h, clipBox.y + clipBox.h);
             return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
         };
-        l1Ctx.setTransform(1, 0, 0, 1, 0, 0);
-        l1Ctx.globalCompositeOperation = 'source-over';
-        l1Ctx.globalAlpha = 1;
-        if (clipBox.w > 0 && clipBox.h > 0)
-            l1Ctx.clearRect(clipBox.x, clipBox.y, clipBox.w, clipBox.h);
+        const needL1Mask = l1Prints.length > 0 || tier4.length > 0;
+        if (needL1Mask) {
+            l1Ctx.setTransform(1, 0, 0, 1, 0, 0);
+            l1Ctx.globalCompositeOperation = 'source-over';
+            l1Ctx.globalAlpha = 1;
+            if (clipBox.w > 0 && clipBox.h > 0)
+                l1Ctx.clearRect(clipBox.x, clipBox.y, clipBox.w, clipBox.h);
+        }
         let pL1 = 0, pB = 0, pF = 0;
         let drawnL1Count = 0;
         let l1MinX = Infinity, l1MinY = Infinity, l1MaxX = -Infinity, l1MaxY = -Infinity;
-        const nowH = this._fading.size ? performance.now() : 0;
+        const nowH = this._fading.size ? simNowMs() : 0;
         const l1Pat = BloodAtlas.snowWorldPattern(haloCtx);
         const applyBatchPrints = (batchPrints) => {
             if (!batchPrints.length || drawnL1Count === 0)
@@ -8200,10 +8227,12 @@ export class BloodRenderer {
                         haloCtx.restore();
                         haloCtx.setTransform(1, 0, 0, 1, 0, 0);
                         haloCtx.globalAlpha = 1;
-                        l1Ctx.setTransform(1, 0, 0, 1, 0, 0);
-                        l1Ctx.globalCompositeOperation = 'source-over';
-                        l1Ctx.globalAlpha = 1;
-                        l1Ctx.drawImage(haloCanvas, sb.x, sb.y, sb.w, sb.h, sb.x, sb.y, sb.w, sb.h);
+                        if (needL1Mask) {
+                            l1Ctx.setTransform(1, 0, 0, 1, 0, 0);
+                            l1Ctx.globalCompositeOperation = 'source-over';
+                            l1Ctx.globalAlpha = 1;
+                            l1Ctx.drawImage(haloCanvas, sb.x, sb.y, sb.w, sb.h, sb.x, sb.y, sb.w, sb.h);
+                        }
                         ctx.save();
                         ctx.setTransform(1, 0, 0, 1, 0, 0);
                         ctx.globalCompositeOperation = 'source-over';
@@ -8219,9 +8248,11 @@ export class BloodRenderer {
                 else if (sb.w > 0 && sb.h > 0) {
                     try {
                         this._drawStain(ctx, s);
-                        if (tr)
-                            l1Ctx.setTransform(tr);
-                        this._drawStain(l1Ctx, s);
+                        if (needL1Mask) {
+                            if (tr)
+                                l1Ctx.setTransform(tr);
+                            this._drawStain(l1Ctx, s);
+                        }
                     }
                     catch (e) {
                         this._currentDriftPass = null;
@@ -8335,6 +8366,8 @@ export class BloodRenderer {
                 if (!bounds) {
                     chunk.hfCache = null;
                     chunk.hfCacheDirtyRect = null;
+                    chunk.hfBaseDirtyRect = null;
+                    chunk.hfExtraDirtyRect = null;
                 }
                 else if (chunk.hfCacheDirtyRect) {
                     _hfClearCacheRect(chunk, bounds);
@@ -8353,7 +8386,7 @@ export class BloodRenderer {
                 }
             }
             if (!mctx && chunk && chunk.tid === undefined) {
-                const hasAnyDeepInChunk = Boolean(chunkKey && ((this._medSnowCounts.get(chunkKey) || 0) > 0 || (this._driftCounts.get(chunkKey) || 0) > 0));
+                const hasAnyDeepInChunk = Boolean(chunkKey && ((this._lowSnowCounts.get(chunkKey) || 0) > 0 || (this._driftCounts.get(chunkKey) || 0) > 0));
                 this._syncHfUnderlay(chunk, ctx, chunkOx, chunkOy, chunkKey, bounds, !hasAnyDeepInChunk);
             }
             return;
@@ -8398,16 +8431,15 @@ export class BloodRenderer {
         const prevPass = this._currentDriftPass;
         try {
             const hasDeepSnow = tier0Med.length > 0 || tier1.length > 0 || tier2.length > 0 || tier3.length > 0;
+            const hasHfSnow = hasDeepSnow || tier0Light.length > 0;
             const realCanvas = _hasRealCanvas2D();
-            // Chronological blood-vs-snow layering (real Canvas2D):
-            //  - When L1 frost is present (`tier0Light.length > 0`), merge-walk L1 frost, L1 footprints (FOOTPRINT ONLY, never SMEAR),
-            //    and blood (`tier4`) in ascending `.i` order with per-pixel `l1Canvas` masking so uncovered portions of a blood pool
-            //    remain deep crimson while pixels under newer L1 frost are dusted!
-            //  - Inside `_renderSnowHeightfield` (Step 3b), EVERY blood stain in `tier4` is compared PER-PIXEL against
-            //    `snowId[hIdx]` (max covering snow stamp ID including 2.5D crowns): pixels where `snowId[hIdx] > blood.i`
-            //    are physically buried under the newer snowdrift, while pixels where `snowId[hIdx] <= blood.i` physically soak in!
-            const deepSnowAll = (hasDeepSnow && realCanvas) ? [] : null;
+            // Unified 3D Heightfield snow pipeline (real Canvas2D): ALL snow tiers (lv = 1..7) render
+            // inside `_renderSnowHeightfield` so L1 dusting shares real `snow-albedo.webp`, snow-white
+            // palette, seamless transitions into L2..L7 drifts, and per-pixel `snowId` blood chronology.
+            const deepSnowAll = (hasHfSnow && realCanvas) ? [] : null;
             if (deepSnowAll) {
+                for (let i = 0; i < tier0Light.length; i++)
+                    deepSnowAll.push(tier0Light[i]);
                 for (let i = 0; i < tier0Med.length; i++)
                     deepSnowAll.push(tier0Med[i]);
                 for (let i = 0; i < tier1.length; i++)
@@ -8417,21 +8449,8 @@ export class BloodRenderer {
                 for (let i = 0; i < tier3.length; i++)
                     deepSnowAll.push(tier3[i]);
             }
-            if (realCanvas && tier0Light.length) {
-                const l1Prints = [];
-                if (carveList?.length) {
-                    for (let i = 0; i < carveList.length; i++) {
-                        const st = carveList[i];
-                        if (st?.t === STAIN.FOOTPRINT)
-                            l1Prints.push(st);
-                    }
-                    if (l1Prints.length > 1)
-                        l1Prints.sort((a, b) => a.i - b.i);
-                }
-                this._renderL1BloodUnderlay(ctx, tier0Light, l1Prints, tier4, bounds, mctx);
-            }
-            else {
-                // Headless FakeCanvas fallback OR L1-free chunk: draw L1 frost (if any) before L2..L7 / blood
+            if (!realCanvas) {
+                // Headless FakeCanvas fallback: draw L1 frost before L2..L7 / blood
                 this._currentDriftPass = null;
                 for (let i = 0; i < tier0Light.length; i++) {
                     const st = tier0Light[i];
@@ -8446,19 +8465,21 @@ export class BloodRenderer {
                     }
                 }
             }
-            if (!hasDeepSnow && chunk?.hfCache) {
+            if (!hasHfSnow && chunk?.hfCache) {
                 if (!bounds) {
                     chunk.hfCache = null;
                     chunk.hfCacheDirtyRect = null;
+                    chunk.hfBaseDirtyRect = null;
+                    chunk.hfExtraDirtyRect = null;
                 }
                 else if (chunk.hfCacheDirtyRect) {
                     _hfClearCacheRect(chunk, bounds);
                 }
             }
-            if (hasDeepSnow && realCanvas && deepSnowAll) {
-                // When no L1 frost was present, draw `tier4` blood BEFORE the 3D heightfield so bare-ground portions stay crisp
-                // (when L1 frost WAS present, the merge-walk above already drew `tier4` in exact chronological order!).
-                if (!tier0Light.length && tier4.length) {
+            if (hasHfSnow && realCanvas && deepSnowAll) {
+                // Draw `tier4` blood BEFORE the 3D heightfield so bare-ground portions stay crisp;
+                // inside `_renderSnowHeightfield`, `snowId` resolves blood-over-snow vs snow-over-blood per pixel!
+                if (tier4.length) {
                     this._currentDriftPass = null;
                     for (let i = 0; i < tier4.length; i++) {
                         try {
@@ -8471,7 +8492,7 @@ export class BloodRenderer {
                 }
                 if (!mctx)
                     this._syncHfUnderlay(chunk, ctx, chunkOx, chunkOy, chunkKey, bounds, false);
-                // Real browser Canvas2D: zero-readback CPU 3D Heightfield renderer supporting all 7 depth layers (up to 5 ft)
+                // Real browser Canvas2D: zero-readback CPU 3D Heightfield renderer supporting all 7 depth layers (L1..L7)
                 const hfBounds = bounds ?? { x0: snowMinX, y0: snowMinY, x1: snowMaxX, y1: snowMaxY };
                 this._renderSnowHeightfield(ctx, deepSnowAll, mctx, hfBounds, carveList, chunk, chunkOx, chunkOy, tier4, chunkKey, false);
             }
@@ -8609,8 +8630,8 @@ export class BloodRenderer {
                     }
                 }
             }
-            if (!hasDeepSnow && realCanvas && !mctx && chunk && chunk.tid === undefined) {
-                const hasAnyDeepInChunk = Boolean(chunkKey && ((this._medSnowCounts.get(chunkKey) || 0) > 0 || (this._driftCounts.get(chunkKey) || 0) > 0));
+            if (!hasHfSnow && realCanvas && !mctx && chunk && chunk.tid === undefined) {
+                const hasAnyDeepInChunk = Boolean(chunkKey && ((this._lowSnowCounts.get(chunkKey) || 0) > 0 || (this._driftCounts.get(chunkKey) || 0) > 0));
                 this._syncHfUnderlay(chunk, ctx, chunkOx, chunkOy, chunkKey, bounds, !hasAnyDeepInChunk);
             }
         }
@@ -8885,7 +8906,7 @@ export class BloodRenderer {
      * Render a chunk's stain list with pixel-perfect clipping of depressed snow footprints/trenches.
      * Supports an optional `clip = { rx0, ry0, rw, rh }` (in chunk canvas pixels) and the `chunk.snowBase` cache.
      */
-    _renderMembersWithSnowCarve(ctx, px, ox, oy, members, clip = null, chunk = null, allMembers = null, key = '', canCopyCanvas = false, fastHfCarve = false, fastBlood = null, isSliced = false, fastL1 = null, extraDirtyStains = null) {
+    _renderMembersWithSnowCarve(ctx, px, ox, oy, members, clip = null, chunk = null, allMembers = null, key = '', canCopyCanvas = false, fastHfCarve = false, fastBlood = null, isSliced = false, fastL1 = null, extraDirtyStains = null, dirtyBasePatch = null) {
         const rx0 = clip ? clip.rx0 : 0;
         const ry0 = clip ? clip.ry0 : 0;
         const rw = clip ? clip.rw : px;
@@ -9001,7 +9022,7 @@ export class BloodRenderer {
                             }
                         }
                         : null;
-                    didDraw = this._renderSnowHeightfield(ctx, [], null, layerBounds, allCarves, chunk, ox, oy, fastBlood, key, true, null, drawUnderlayCb, extraDirtyStains);
+                    didDraw = this._renderSnowHeightfield(ctx, [], null, layerBounds, allCarves, chunk, ox, oy, fastBlood, key, true, null, drawUnderlayCb, extraDirtyStains, null, dirtyBasePatch);
                 }
                 else {
                     this._renderBaseMembersLayered(ctx, members, null, layerBounds, allCarves, chunk, ox, oy, key);
@@ -9266,7 +9287,7 @@ export class BloodRenderer {
         let grow = 1;
         const fade = this._fading.get(st.i);
         if (fade && fade.grow) {
-            const p = Math.min(1, Math.max(0, (performance.now() - fade.start) / Math.max(1, fade.ms)));
+            const p = Math.min(1, Math.max(0, (simNowMs() - fade.start) / Math.max(1, fade.ms)));
             grow = 1 - Math.pow(1 - p, 3);
         }
         rng.range(0.92, 1); // preserve deterministic RNG advance for `rot`
@@ -9473,37 +9494,30 @@ export class BloodRenderer {
         const needW = copyW + (pad << 1);
         const needH = copyH + (pad << 1);
         let slot = this[slotName];
-        if (!slot) {
-            const cv = document.createElement('canvas');
-            cv.width = needW;
-            cv.height = needH;
-            const dctx = cv.getContext('2d', { willReadFrequently: true });
-            const img = dctx.createImageData(needW, needH);
+        if (!slot || needW > slot.w || needH > slot.h) {
+            const capW = Math.max(slot ? slot.w : 0, (needW + 63) & ~63);
+            const capH = Math.max(slot ? slot.h : 0, (needH + 63) & ~63);
+            const cv = slot ? slot.cv : document.createElement('canvas');
+            cv.width = capW;
+            cv.height = capH;
+            const dctx = slot ? slot.ctx : cv.getContext('2d', { willReadFrequently: true });
+            const img = dctx.createImageData(capW, capH);
             const u32 = img.data?.buffer
                 ? new Uint32Array(img.data.buffer, img.data.byteOffset, img.data.byteLength >>> 2)
                 : null;
-            slot = { cv, ctx: dctx, img, u32, w: needW, h: needH };
+            slot = { cv, ctx: dctx, img, u32, w: capW, h: capH };
             this[slotName] = slot;
         }
-        else if (slot.w !== needW || slot.h !== needH) {
-            slot.cv.width = needW;
-            slot.cv.height = needH;
-            slot.img = slot.ctx.createImageData(needW, needH);
-            slot.u32 = slot.img.data?.buffer
-                ? new Uint32Array(slot.img.data.buffer, slot.img.data.byteOffset, slot.img.data.byteLength >>> 2)
-                : null;
-            slot.w = needW;
-            slot.h = needH;
-        }
+        const slotStride = slot.w;
         if (srcU32 && slot.u32) {
             const dstU32 = slot.u32;
             if (zeroBorder) {
                 dstU32.fill(0, 0, needW);
-                const botOff = (copyH + 1) * needW;
+                const botOff = (copyH + 1) * slotStride;
                 dstU32.fill(0, botOff, botOff + needW);
                 for (let r = 0; r < copyH; r++) {
                     const sOff = (copyY0 + r) * srcStride + copyX0;
-                    const dOff = (r + 1) * needW;
+                    const dOff = (r + 1) * slotStride;
                     dstU32[dOff] = 0;
                     dstU32.set(srcU32.subarray(sOff, sOff + copyW), dOff + 1);
                     dstU32[dOff + copyW + 1] = 0;
@@ -9512,7 +9526,7 @@ export class BloodRenderer {
             else {
                 for (let r = 0; r < copyH; r++) {
                     const sOff = (copyY0 + r) * srcStride + copyX0;
-                    dstU32.set(srcU32.subarray(sOff, sOff + copyW), r * needW);
+                    dstU32.set(srcU32.subarray(sOff, sOff + copyW), r * slotStride);
                 }
             }
         }
@@ -9522,11 +9536,11 @@ export class BloodRenderer {
             if (zeroBorder) {
                 const borderBytes = needW << 2;
                 dstData.fill(0, 0, borderBytes);
-                const botBytes = ((copyH + 1) * needW) << 2;
+                const botBytes = ((copyH + 1) * slotStride) << 2;
                 dstData.fill(0, botBytes, botBytes + borderBytes);
                 for (let r = 0; r < copyH; r++) {
                     const sBytes = ((copyY0 + r) * srcStride + copyX0) << 2;
-                    const dBytes = ((r + 1) * needW) << 2;
+                    const dBytes = ((r + 1) * slotStride) << 2;
                     dstData.fill(0, dBytes, dBytes + 4);
                     dstData.set(srcData.subarray(sBytes, sBytes + rowBytes), dBytes + 4);
                     dstData.fill(0, dBytes + 4 + rowBytes, dBytes + 8 + rowBytes);
@@ -9535,17 +9549,560 @@ export class BloodRenderer {
             else {
                 for (let r = 0; r < copyH; r++) {
                     const sBytes = ((copyY0 + r) * srcStride + copyX0) << 2;
-                    dstData.set(srcData.subarray(sBytes, sBytes + rowBytes), (r * needW) << 2);
+                    dstData.set(srcData.subarray(sBytes, sBytes + rowBytes), (r * slotStride) << 2);
                 }
             }
         }
         slot.ctx.setTransform(1, 0, 0, 1, 0, 0);
-        slot.ctx.putImageData(slot.img, 0, 0);
+        slot.ctx.putImageData(slot.img, 0, 0, 0, 0, needW, needH);
+        if (!zeroBorder) {
+            if (needW < slot.w)
+                slot.ctx.clearRect(needW, 0, 1, Math.min(slot.h, needH + 1));
+            if (needH < slot.h)
+                slot.ctx.clearRect(0, needH, Math.min(slot.w, needW + 1), 1);
+        }
         ctx.save();
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
         ctx.drawImage(slot.cv, 0, 0, needW, needH, dstX, dstY, dstW, dstH);
         ctx.restore();
+    }
+    /**
+     * Incrementally re-rasterizes ONLY the mutated base-snow bbox `bdr` directly into `chunk.hfCache.H`
+     * and updates `chunk.hfCache.finalH` via `_hfRestoreCleanFinalBox` (bit-exact with full-chunk bake),
+     * returning exact changed 8x8 blocks (with `max(oldFinalMax, newFinalMax)` for SE shadow erasure).
+     */
+    _applyIncrementalSnowBasePatch(chunk, members, bdr, chunkKey = '') {
+        const hc = chunk?.hfCache;
+        const hasCarved = Boolean(hc?.carvedH && hc?.carveAcc && hc?.bermAcc && hc?.bakedCarveIds && !hc.carveDirty);
+        if (!hc?.H || (!hc.finalH && !hasCarved))
+            return null;
+        const hfScale = 0.5;
+        const invScale = 2;
+        const cW = hc.w;
+        const cH = hc.h;
+        const mX0 = Math.max(0, Math.floor(bdr.x0 * hfScale) - hc.minGx - 1);
+        const mY0 = Math.max(0, Math.floor(bdr.y0 * hfScale) - hc.minGy - 1);
+        const mX1 = Math.min(cW - 1, Math.ceil(bdr.x1 * hfScale) - hc.minGx + 1);
+        const mY1 = Math.min(cH - 1, Math.ceil(bdr.y1 * hfScale) - hc.minGy + 1);
+        if (mX1 < mX0 || mY1 < mY0)
+            return null;
+        const patchW = mX1 - mX0 + 1;
+        const patchH = mY1 - mY0 + 1;
+        const pWorldX0 = (hc.minGx + mX0) * invScale;
+        const pWorldY0 = (hc.minGy + mY0) * invScale;
+        const pWorldX1 = pWorldX0 + patchW * invScale;
+        const pWorldY1 = pWorldY0 + patchH * invScale;
+        const byLv = [];
+        let maxLv = 1;
+        for (let i = 0; i < members.length; i++) {
+            const st = members[i];
+            if (!st || Number(st.m) !== 2 || this._isSnowCarveStain(st))
+                continue;
+            const lv = Math.max(1, Math.round(Number(st.lv) || 1));
+            const clv = Math.min(7, lv);
+            const halfR = (Number(st.s) || 80) * (clv >= 5 ? 0.68 : 0.64) + 6;
+            if (st.x + halfR < pWorldX0 || st.x - halfR > pWorldX1 || st.y + halfR < pWorldY0 || st.y - halfR > pWorldY1)
+                continue;
+            if (st.c && st.c !== '#e8ecf2e0' && st.c !== '#dce8f6e0' && st.c !== '#c5d6eae0' && st.c !== '#ffffffe8' && st.c !== '#9aa4b4d0') {
+                const col = parseColor(st.c);
+                if (col && (Math.abs(col.r - col.b) > 22 || Math.abs(col.g - col.b) > 22 || col.r < 208)) {
+                    if (hc.carvedH)
+                        hc.carveDirty = true;
+                    return null;
+                }
+            }
+            if (clv > maxLv)
+                maxLv = clv;
+            let bucket = byLv[clv];
+            if (!bucket) {
+                bucket = [];
+                byLv[clv] = bucket;
+            }
+            bucket.push(st);
+        }
+        // For carved chunks, collect only carves overlapping the extended patch window (±6 hf-texels = ±12 scene px)
+        let hitCarves = null;
+        if (hasCarved && chunkKey) {
+            const cset = this._carveMembers.get(chunkKey);
+            if (cset && cset.size > 0) {
+                const cwX0 = pWorldX0 - 16, cwY0 = pWorldY0 - 16, cwX1 = pWorldX1 + 16, cwY1 = pWorldY1 + 16;
+                for (const st of cset) {
+                    const cr = (Number(st.s) || 80) * 0.72 + 12;
+                    if (st.x + cr < cwX0 || st.x - cr > cwX1 || st.y + cr < cwY0 || st.y - cr > cwY1)
+                        continue;
+                    const col = parseColor(st.c);
+                    if (_isTintedCarveColor(st.c, col)) {
+                        hc.carveDirty = true;
+                        return null;
+                    }
+                    if (!hitCarves)
+                        hitCarves = [];
+                    hitCarves.push(st);
+                }
+            }
+        }
+        const needCarveWin = Boolean(hasCarved && hitCarves && hitCarves.length > 0);
+        const padHalo = needCarveWin ? 7 : 2;
+        const winX0 = Math.max(0, mX0 - padHalo);
+        const winY0 = Math.max(0, mY0 - padHalo);
+        const winX1 = Math.min(cW - 1, mX1 + padHalo);
+        const winY1 = Math.min(cH - 1, mY1 + padHalo);
+        const winW = winX1 - winX0 + 1;
+        const winH = winY1 - winY0 + 1;
+        this._ensureHfBuffers(Math.max(patchW, winW), Math.max(patchH, winH), 4, 4, 0, 0, false, false, false, false, 0);
+        const H = this._hfH;
+        const H2 = this._hfH2;
+        const tierAcc = this._hfTierAcc;
+        const cSid = hc.snowId ?? null;
+        const snowId = cSid ? this._hfSnowId : null;
+        const tierId = cSid ? this._hfTierId : null;
+        const maskBuf = this._hfMaskBuf;
+        const patchTotal = patchW * patchH;
+        H.fill(0, 0, patchTotal);
+        if (snowId)
+            snowId.fill(0, 0, patchTotal);
+        const maps = BloodAtlas.snowSurfaceMaps();
+        const { uPillow, uSastrugi, uVeil, uCrust, dHeight } = maps;
+        const boxState = { snowBoxX0: patchW, snowBoxY0: patchH, snowBoxX1: -1, snowBoxY1: -1, maxPeakH: 0 };
+        _hfRasterizeBaseTiers(byLv, maxLv, patchW, patchH, 0, 0, 0, pWorldX0, pWorldY0, hfScale, invScale, 0, false, false, false, this._fading, H, tierAcc, snowId, tierId, maskBuf, null, null, null, null, null, null, null, null, uPillow, uSastrugi, uVeil, boxState);
+        const fPad = needCarveWin ? 3 : 1;
+        const fX0 = Math.max(0, mX0 - fPad);
+        const fY0 = Math.max(0, mY0 - fPad);
+        const fX1 = Math.min(cW - 1, mX1 + fPad);
+        const fY1 = Math.min(cH - 1, mY1 + fPad);
+        const cBx0 = fX0 >> 3;
+        const cBy0 = fY0 >> 3;
+        const cBx1 = fX1 >> 3;
+        const cBy1 = fY1 >> 3;
+        const bSpanW = cBx1 - cBx0 + 1;
+        const bSpanH = cBy1 - cBy0 + 1;
+        const bSpanTotal = bSpanW * bSpanH;
+        const oldBlkMax = new Float32Array(bSpanTotal);
+        const blkDirty = new Uint8Array(bSpanTotal);
+        const fH = hasCarved ? hc.carvedH : hc.finalH;
+        const cHBuf = hc.H;
+        let sidMutated = false;
+        if (cSid && snowId && cSid instanceof Uint16Array) {
+            let maxSid = 0;
+            for (let i = 0; i < patchTotal; i++) {
+                if (snowId[i] > maxSid)
+                    maxSid = snowId[i];
+            }
+            if (maxSid > 65535) {
+                const up = new Uint32Array(cSid.length);
+                up.set(cSid);
+                hc.snowId = up;
+            }
+        }
+        const activeCSid = hc.snowId ?? null;
+        for (let cby = cBy0; cby <= cBy1; cby++) {
+            const y0 = Math.max(fY0, cby << 3);
+            const y1 = Math.min(fY1, (cby << 3) + 7);
+            const lbRow = (cby - cBy0) * bSpanW;
+            for (let cbx = cBx0; cbx <= cBx1; cbx++) {
+                const x0 = Math.max(fX0, cbx << 3);
+                const x1 = Math.min(fX1, (cbx << 3) + 7);
+                let mx = 0;
+                for (let y = y0; y <= y1; y++) {
+                    const rOff = y * cW;
+                    for (let x = x0; x <= x1; x++) {
+                        const v = fH[rOff + x];
+                        if (v > mx)
+                            mx = v;
+                    }
+                }
+                oldBlkMax[lbRow + (cbx - cBx0)] = mx;
+            }
+        }
+        let anyHChange = false;
+        for (let py = 0; py < patchH; py++) {
+            const cy = mY0 + py;
+            const dstRow = cy * cW + mX0;
+            const srcRow = py * patchW;
+            const lbRow = ((cy >> 3) - cBy0) * bSpanW;
+            for (let px = 0; px < patchW; px++) {
+                const si = srcRow + px;
+                const di = dstRow + px;
+                const nh = H[si];
+                const oh = cHBuf[di];
+                if (Math.abs(nh - oh) > 1e-6) {
+                    cHBuf[di] = nh;
+                    anyHChange = true;
+                    blkDirty[lbRow + (((mX0 + px) >> 3) - cBx0)] = 1;
+                }
+                if (activeCSid && snowId) {
+                    const nid = snowId[si];
+                    if (activeCSid[di] !== nid) {
+                        activeCSid[di] = nid;
+                        sidMutated = true;
+                        blkDirty[lbRow + (((mX0 + px) >> 3) - cBx0)] = 1;
+                    }
+                }
+            }
+        }
+        if (sidMutated)
+            hc.blkMinSnowId = null;
+        if (anyHChange) {
+            if (boxState.snowBoxX1 >= boxState.snowBoxX0 && boxState.snowBoxY1 >= boxState.snowBoxY0) {
+                const nsx0 = hc.minGx + mX0 + boxState.snowBoxX0;
+                const nsy0 = hc.minGy + mY0 + boxState.snowBoxY0;
+                const nsx1 = hc.minGx + mX0 + boxState.snowBoxX1;
+                const nsy1 = hc.minGy + mY0 + boxState.snowBoxY1;
+                if (nsx0 < hc.sBoxGx0)
+                    hc.sBoxGx0 = nsx0;
+                if (nsy0 < hc.sBoxGy0)
+                    hc.sBoxGy0 = nsy0;
+                if (nsx1 > hc.sBoxGx1)
+                    hc.sBoxGx1 = nsx1;
+                if (nsy1 > hc.sBoxGy1)
+                    hc.sBoxGy1 = nsy1;
+            }
+            if (maxLv > hc.maxLv)
+                hc.maxLv = maxLv;
+            if (!needCarveWin) {
+                const cleanPeak = _hfRestoreCleanFinalBox(cHBuf, cW, winX0, winY0, fH, cW, winX0, winY0, H2, winW, winH, mX0 - winX0, mY0 - winY0, mX1 - winX0, mY1 - winY0, 0, 0, winW - 1, winH - 1, (hc.minGx + winX0) * invScale, (hc.minGy + winY0) * invScale, invScale, uPillow, uSastrugi);
+                if (cleanPeak > hc.maxPeakH)
+                    hc.maxPeakH = cleanPeak;
+            }
+            else {
+                // Local bit-exact carvedH update inside [mX0..mX1, mY0..mY1] ±3 texels:
+                // re-rasterize ONLY `hitCarves` into `carveAcc`/`bermAcc` within [mX0..mX1, mY0..mY1],
+                // smooth `carveAcc` over [winX0..winX1, winY0..winY1] (±6 halo), apply carve+berm, blur + sastrugi!
+                const carveAcc = hc.carveAcc;
+                const bermAcc = hc.bermAcc;
+                _sfgClearRect(carveAcc, mX0, mY0, mX1, mY1);
+                _sfgClearRect(bermAcc, mX0, mY0, mX1, mY1);
+                const cWorldX0 = hc.minGx * invScale;
+                const cWorldY0 = hc.minGy * invScale;
+                const cAccTiles = carveAcc.tiles;
+                const cAccTileW = carveAcc.tileW;
+                const bAccTiles = bermAcc.tiles;
+                const bAccTileW = bermAcc.tileW;
+                const INV_255 = 1 / 255;
+                for (let i = 0; i < hitCarves.length; i++) {
+                    const st = hitCarves[i];
+                    const rng = _scratchRng.reset(st.seed);
+                    const kind = st.t === STAIN.FOOTPRINT
+                        ? (FP_KIND_BY_SUBTYPE[st.fp] ?? 'footprint')
+                        : (KIND_BY_TYPE[st.t] ?? 'splat');
+                    const kindN = Math.max(1, BloodAtlas.kindCount(kind));
+                    const variant = rng.int(kindN);
+                    const size = st.s * rng.range(0.94, 1.06);
+                    rng.range(0.92, 1);
+                    const rot = st.r + rng.range(-0.05, 0.05);
+                    const isTrench = st.t === STAIN.SMEAR;
+                    const flipX = (isTrench && (st.seed & 2)) ? -1 : 1;
+                    const flipY = (isTrench && (st.seed & 4)) ? -1 : 1;
+                    if (!(size > 4))
+                        continue;
+                    const carveAlpha = Math.min(1, (Number(st.a) || 0.75) / 0.72);
+                    const sil = BloodAtlas.snowSilhouetteData(kind, variant);
+                    const silData = sil.data;
+                    const silS = sil.size;
+                    const halfSil = silS * 0.5;
+                    const cosR = Math.cos(-rot);
+                    const sinR = Math.sin(-rot);
+                    const invXCenter = (silS / (size * (isTrench ? 1.04 : 0.96))) * flipX;
+                    const invYCenter = (silS / (size * (isTrench ? 1.24 : 0.96))) * flipY;
+                    const invXBerm = (silS / (size * (isTrench ? 1.24 : 1.18))) * flipX;
+                    const invYBerm = (silS / (size * (isTrench ? 1.32 : 1.18))) * flipY;
+                    const halfExtent = size * 0.68;
+                    const px0 = Math.max(mX0, Math.floor((st.x - halfExtent - cWorldX0) * hfScale));
+                    const py0 = Math.max(mY0, Math.floor((st.y - halfExtent - cWorldY0) * hfScale));
+                    const px1 = Math.min(mX1, Math.ceil((st.x + halfExtent - cWorldX0) * hfScale));
+                    const py1 = Math.min(mY1, Math.ceil((st.y + halfExtent - cWorldY0) * hfScale));
+                    if (px1 < px0 || py1 < py0)
+                        continue;
+                    const inv255 = carveAlpha / 255;
+                    const duxC = invScale * cosR * invXCenter;
+                    const dvxC = invScale * sinR * invYCenter;
+                    const duxB = invScale * cosR * invXBerm;
+                    const dvxB = invScale * sinR * invYBerm;
+                    const xStartW = cWorldX0 + (px0 + 0.5) * invScale - st.x;
+                    const silMax = silS - 1;
+                    for (let y = py0; y <= py1; y++) {
+                        const dy = (cWorldY0 + (y + 0.5) * invScale) - st.y;
+                        const rowOff = y * cW;
+                        const rx0 = xStartW * cosR - dy * sinR;
+                        const ry0 = xStartW * sinR + dy * cosR;
+                        let uc = rx0 * invXCenter + halfSil;
+                        let vc = ry0 * invYCenter + halfSil;
+                        let ub = rx0 * invXBerm + halfSil;
+                        let vb = ry0 * invYBerm + halfSil;
+                        const cTileRow = (y >> 5) * cAccTileW;
+                        const bTileRow = (y >> 5) * bAccTileW;
+                        const yInTileOff = (y & 31) << 5;
+                        let prevTx = -1;
+                        let curCTile = null;
+                        let curBTile = null;
+                        for (let x = px0; x <= px1; x++, uc += duxC, vc += dvxC, ub += duxB, vb += dvxB) {
+                            if (cHBuf[rowOff + x] <= 0.04)
+                                continue;
+                            const tx = x >> 5;
+                            if (tx !== prevTx) {
+                                prevTx = tx;
+                                curCTile = cAccTiles[cTileRow + tx];
+                                curBTile = bAccTiles[bTileRow + tx];
+                            }
+                            const tLocal = yInTileOff | (x & 31);
+                            const prevV = curCTile ? curCTile[tLocal] : 0;
+                            const absPrev = prevV < 0 ? -prevV : prevV;
+                            if (absPrev < 1 && uc >= 0 && uc < silMax && vc >= 0 && vc < silMax) {
+                                const uci = uc | 0, vci = vc | 0;
+                                const sRc = vci * silS + uci;
+                                const c00 = silData[sRc], c10 = silData[sRc + 1], c01 = silData[sRc + silS], c11 = silData[sRc + silS + 1];
+                                if ((c00 | c10 | c01 | c11) >= 6) {
+                                    const fuc = uc - uci, fvc = vc - vci;
+                                    const b = (c00 + (c10 - c00) * fuc) * (1 - fvc) + (c01 + (c11 - c01) * fuc) * fvc;
+                                    if (b >= 5.5) {
+                                        const aC = Math.min(1, b * inv255 * (isTrench ? 1.32 : 1.18));
+                                        if (aC > absPrev) {
+                                            if (!curCTile) {
+                                                curCTile = new Float32Array(_SFG_TILE_FLOATS);
+                                                cAccTiles[cTileRow + tx] = curCTile;
+                                                carveAcc.bytes += _SFG_TILE_BYTES;
+                                            }
+                                            curCTile[tLocal] = isTrench ? aC : -aC;
+                                        }
+                                    }
+                                }
+                            }
+                            const prevB = curBTile ? curBTile[tLocal] : 0;
+                            if (prevB < 1 && ub >= 0 && ub < silMax && vb >= 0 && vb < silMax) {
+                                const ubi = ub | 0, vbi = vb | 0;
+                                const sRb = vbi * silS + ubi;
+                                const b00 = silData[sRb], b10 = silData[sRb + 1], b01 = silData[sRb + silS], b11 = silData[sRb + silS + 1];
+                                if ((b00 | b10 | b01 | b11) >= 12) {
+                                    const fub = ub - ubi, fvb = vb - vbi;
+                                    const bb = (b00 + (b10 - b00) * fub) * (1 - fvb) + (b01 + (b11 - b01) * fub) * fvb;
+                                    if (bb >= 11) {
+                                        const aB = bb * inv255;
+                                        if (aB > prevB) {
+                                            if (!curBTile) {
+                                                curBTile = new Float32Array(_SFG_TILE_FLOATS);
+                                                bAccTiles[bTileRow + tx] = curBTile;
+                                                bermAcc.bytes += _SFG_TILE_BYTES;
+                                            }
+                                            curBTile[tLocal] = aB;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                const hasPosCarve = _sfgCopyToDense(carveAcc, tierAcc, winW, winX0, winY0, winW, winH);
+                const smLx0 = 1, smLx1 = winW - 2;
+                const smLy0 = 1, smLy1 = winH - 2;
+                if (hasPosCarve && smLx1 >= smLx0 && smLy1 >= smLy0) {
+                    for (let pass = 0; pass < 2; pass++) {
+                        for (let ly = 0; ly < winH; ly++) {
+                            const row = ly * winW;
+                            let prev = tierAcc[row + smLx0 - 1];
+                            if (prev < 0)
+                                prev = 0;
+                            for (let lx = smLx0; lx <= smLx1; lx++) {
+                                const idx = row + lx;
+                                const cur = tierAcc[idx];
+                                if (cur < 0) {
+                                    prev = 0;
+                                    continue;
+                                }
+                                let nxt = tierAcc[idx + 1];
+                                if (nxt < 0)
+                                    nxt = 0;
+                                tierAcc[idx] = prev * 0.25 + cur * 0.50 + nxt * 0.25;
+                                prev = cur;
+                            }
+                        }
+                        for (let lx = 0; lx < winW; lx++) {
+                            let prev = tierAcc[(smLy0 - 1) * winW + lx];
+                            if (prev < 0)
+                                prev = 0;
+                            for (let ly = smLy0; ly <= smLy1; ly++) {
+                                const idx = ly * winW + lx;
+                                const cur = tierAcc[idx];
+                                if (cur < 0) {
+                                    prev = 0;
+                                    continue;
+                                }
+                                let nxt = tierAcc[idx + winW];
+                                if (nxt < 0)
+                                    nxt = 0;
+                                tierAcc[idx] = prev * 0.25 + cur * 0.50 + nxt * 0.25;
+                                prev = cur;
+                            }
+                        }
+                    }
+                }
+                const hLx0 = Math.max(0, fX0 - 1 - winX0);
+                const hLy0 = Math.max(0, fY0 - 1 - winY0);
+                const hLx1 = Math.min(winW - 1, fX1 + 1 - winX0);
+                const hLy1 = Math.min(winH - 1, fY1 + 1 - winY0);
+                const wxAp0 = (hc.minGx + winX0 + hLx0 + 0.5) * invScale;
+                const stepCarveWob = invScale * 0.85;
+                for (let ly = hLy0; ly <= hLy1; ly++) {
+                    const cy = winY0 + ly;
+                    const cRow = cy * cW;
+                    const wRow = ly * winW;
+                    const bTileRow = (cy >> 5) * bAccTileW;
+                    const bYInTile = (cy & 31) << 5;
+                    let prevBTx = -1;
+                    let curBTile = null;
+                    const wy = cWorldY0 + (cy + 0.5) * invScale;
+                    const vyWob = (Math.floor(wy * 0.85 + 1e-4) & 511) << 9;
+                    let fxWob = _hfPhase512(wxAp0 * 0.85);
+                    for (let lx = hLx0; lx <= hLx1; lx++, fxWob += stepCarveWob) {
+                        const cx = winX0 + lx;
+                        const hOld = cHBuf[cRow + cx];
+                        const wi = wRow + lx;
+                        if (hOld <= 0.04) {
+                            H2[wi] = hOld;
+                            continue;
+                        }
+                        const cRaw = tierAcc[wi];
+                        let aC = Math.abs(cRaw);
+                        const bTx = cx >> 5;
+                        if (bTx !== prevBTx) {
+                            prevBTx = bTx;
+                            curBTile = bAccTiles[bTileRow + bTx];
+                        }
+                        const aB = curBTile ? curBTile[bYInTile | (cx & 31)] : 0;
+                        if (aC <= 0.002 && aB <= 0.02) {
+                            H2[wi] = hOld;
+                            continue;
+                        }
+                        const kWob = vyWob | ((fxWob | 0) & 511);
+                        if (cRaw > 0.02 && aC < 0.96) {
+                            const wob = (uPillow[kWob] * 0.22 + uCrust[kWob] * 0.12);
+                            aC = aC + wob * (1 - Math.abs(aC * 2 - 1));
+                            if (aC < 0)
+                                aC = 0;
+                            else if (aC > 1)
+                                aC = 1;
+                        }
+                        const isTrench = cRaw > 0;
+                        const isShallowCover = hOld <= 0.72;
+                        const tEff = (isTrench && isShallowCover) ? Math.min(1, aC * 1.35) : aC;
+                        const tC = tEff >= 1 ? 1 : tEff * tEff * (3 - 2 * tEff);
+                        let hNext = hOld;
+                        if (tC > 0) {
+                            const deepK = hOld <= 0.68 ? 0 : hOld >= 1.45 ? 1 : (hOld - 0.68) * (1 / 0.77);
+                            const deepS = deepK * deepK * (3 - 2 * deepK);
+                            const shallowFloor = isTrench ? 0 : Math.max(0.01, hOld * 0.14);
+                            const deepFloor = Math.max(0.20, hOld * (isTrench ? 0.10 : 0.56));
+                            const floorH = shallowFloor + (deepFloor - shallowFloor) * deepS;
+                            hNext = hOld - (hOld - floorH) * tC;
+                            if (isTrench && hNext > 0.18)
+                                hNext += dHeight[kWob] * 0.16 * tC;
+                        }
+                        if (aB > 0.02 && hOld > 0.30) {
+                            const invC = 1 - tC;
+                            const bermEnv = invC * invC * invC;
+                            if (bermEnv > 0.002)
+                                hNext += Math.min(1.65, (0.24 + hOld * 0.085) * aB * bermEnv);
+                        }
+                        H2[wi] = hNext > 0.005 ? hNext : 0;
+                    }
+                }
+                const bx0 = fX0 - winX0, bx1 = fX1 - winX0;
+                const byTop = Math.max(hLy0, fY0 - 1 - winY0);
+                const byBot = Math.min(hLy1, fY1 + 1 - winY0);
+                for (let ly = byTop; ly <= byBot; ly++) {
+                    const wRow = ly * winW;
+                    for (let lx = bx0; lx <= bx1; lx++) {
+                        const cx = winX0 + lx;
+                        const wi = wRow + lx;
+                        if (cx === 0 || cx === cW - 1)
+                            tierAcc[wi] = H2[wi];
+                        else
+                            tierAcc[wi] = H2[wi - 1] * 0.20 + H2[wi] * 0.60 + H2[wi + 1] * 0.20;
+                    }
+                }
+                let maxCarvedH = hc.maxPeakH || 0;
+                const wxBl0 = (hc.minGx + fX0 + 0.5) * invScale;
+                const step062 = invScale * 0.62;
+                for (let cy = fY0; cy <= fY1; cy++) {
+                    const ly = cy - winY0;
+                    const wRow = ly * winW;
+                    const cRow = cy * cW;
+                    const lbRow = ((cy >> 3) - cBy0) * bSpanW;
+                    const wy = cWorldY0 + (cy + 0.5) * invScale;
+                    const vy = (Math.floor(wy * 0.62 + 1e-4) & 511) << 9;
+                    let fx062 = _hfPhase512(wxBl0 * 0.62);
+                    for (let cx = fX0; cx <= fX1; cx++, fx062 += step062) {
+                        const wi = wRow + (cx - winX0);
+                        let h;
+                        if (cy === 0 || cy === cH - 1 || cx === 0 || cx === cW - 1) {
+                            h = tierAcc[wi];
+                        }
+                        else {
+                            h = Math.fround(tierAcc[wi - winW] * 0.20 + tierAcc[wi] * 0.60 + tierAcc[wi + winW] * 0.20);
+                            if (h <= 0.02) {
+                                h = 0;
+                            }
+                            else if (h > 0.14) {
+                                const kMap = vy | ((fx062 | 0) & 511);
+                                const amp = Math.min(1, (h - 0.14) * 0.55) * (0.10 + Math.min(0.42, h * 0.024));
+                                const nextH = h + (uPillow[kMap] * 0.44 + uSastrugi[kMap] * 0.44) * amp;
+                                h = nextH > 0.02 ? nextH : 0.02;
+                            }
+                        }
+                        const ci = cRow + cx;
+                        if (Math.abs(fH[ci] - h) > 1e-6) {
+                            fH[ci] = h;
+                            blkDirty[lbRow + ((cx >> 3) - cBx0)] = 1;
+                        }
+                        if (h > maxCarvedH)
+                            maxCarvedH = h;
+                    }
+                }
+                hc.maxPeakH = maxCarvedH;
+            }
+            if (!needCarveWin && (fX0 < mX0 || fX1 > mX1 || fY0 < mY0 || fY1 > mY1)) {
+                for (let cby = cBy0; cby <= cBy1; cby++) {
+                    const lbRow = (cby - cBy0) * bSpanW;
+                    for (let cbx = cBx0; cbx <= cBx1; cbx++) {
+                        const x0 = Math.max(fX0, cbx << 3), x1 = Math.min(fX1, (cbx << 3) + 7);
+                        const y0 = Math.max(fY0, cby << 3), y1 = Math.min(fY1, (cby << 3) + 7);
+                        if (x0 < mX0 || x1 > mX1 || y0 < mY0 || y1 > mY1)
+                            blkDirty[lbRow + (cbx - cBx0)] = 1;
+                    }
+                }
+            }
+        }
+        const blocks = [];
+        for (let cby = cBy0; cby <= cBy1; cby++) {
+            const y0 = Math.max(fY0, cby << 3);
+            const y1 = Math.min(fY1, (cby << 3) + 7);
+            const lbRow = (cby - cBy0) * bSpanW;
+            for (let cbx = cBx0; cbx <= cBx1; cbx++) {
+                const bi = lbRow + (cbx - cBx0);
+                if (blkDirty[bi] === 0)
+                    continue;
+                const x0 = Math.max(fX0, cbx << 3);
+                const x1 = Math.min(fX1, (cbx << 3) + 7);
+                let peak = oldBlkMax[bi];
+                for (let y = y0; y <= y1; y++) {
+                    const rOff = y * cW;
+                    for (let x = x0; x <= x1; x++) {
+                        const v = fH[rOff + x];
+                        if (v > peak)
+                            peak = v;
+                    }
+                }
+                blocks.push(hc.minGx + (cbx << 3), hc.minGy + (cby << 3), peak);
+            }
+        }
+        const extraRect = chunk.hfExtraDirtyRect ?? null;
+        chunk.hfBaseDirtyRect = null;
+        chunk.hfCacheDirtyRect = null;
+        chunk.hfExtraDirtyRect = null;
+        chunk.snowBaseDirty = false;
+        chunk.snowBaseDirtyRect = null;
+        this._touchHfUse(chunk);
+        return { blocks, extraRect };
     }
     /**
      * Zero-readback 100% CPU 3D Heightfield renderer for snow layers `lv = 2..7` (0.5 ft up to 5.0 ft):
@@ -9557,14 +10114,14 @@ export class BloodRenderer {
      *  - Clean Forgotten Adventures winter snow palette (crisp luminous snow whites, airy sky-blue shadows, wind sastrugi,
      *    diamond crystal sparkles, powdery drifted edges) + physically absorbed capillary 3D blood-on-snow shading!
      */
-    _renderSnowHeightfield(ctx, deepSnowList, mctx, bounds, carveList = null, chunk = null, chunkOx = 0, chunkOy = 0, bloodList = null, chunkKey = '', deferClear = false, afterDrawInClip = null, drawUnderlayInClip = null, extraDirtyStains = null, rotClip = null) {
+    _renderSnowHeightfield(ctx, deepSnowList, mctx, bounds, carveList = null, chunk = null, chunkOx = 0, chunkOy = 0, bloodList = null, chunkKey = '', deferClear = false, afterDrawInClip = null, drawUnderlayInClip = null, extraDirtyStains = null, rotClip = null, dirtyBasePatch = null) {
         if (!bounds || !(bounds.x1 > bounds.x0) || !(bounds.y1 > bounds.y0))
             return false;
         if (!deepSnowList.length && !(deferClear && chunk?.hfCache?.H))
             return false;
-        // Group stamps by discrete depth tier (lv = 2..7) and determine tightest required shadow margin
+        // Group stamps by discrete depth tier (lv = 1..7) and determine tightest required shadow margin
         const byLv = [];
-        let maxLv = 2;
+        let maxLv = 1;
         let hasBaseTinted = false;
         let snowFading = false;
         const hasAnyFade = this._fading.size > 0;
@@ -9573,7 +10130,7 @@ export class BloodRenderer {
                 const st = deepSnowList[i];
                 if (hasAnyFade && !snowFading && this._fading.has(st.i))
                     snowFading = true;
-                const lv = Math.max(2, Math.min(7, Math.round(Number(st.lv) || 2)));
+                const lv = Math.max(1, Math.min(7, Math.round(Number(st.lv) || 1)));
                 if (lv > maxLv)
                     maxLv = lv;
                 let bucket = byLv[lv];
@@ -9592,13 +10149,13 @@ export class BloodRenderer {
                 }
             }
             if (chunk?.hfCache && !chunk.hfCacheDirtyRect) {
-                const cLv = Math.max(2, Math.min(7, Math.round(Number(chunk.hfCache.maxLv) || 2)));
+                const cLv = Math.max(1, Math.min(7, Math.round(Number(chunk.hfCache.maxLv) || 1)));
                 if (cLv > maxLv)
                     maxLv = cLv;
             }
         }
         else if (chunk?.hfCache) {
-            maxLv = Math.max(2, Math.min(7, Math.round(Number(chunk.hfCache.maxLv) || 2)));
+            maxLv = Math.max(1, Math.min(7, Math.round(Number(chunk.hfCache.maxLv) || 1)));
             hasBaseTinted = Boolean(chunk.hfCache.baseTint);
         }
         let hasCarveTinted = false;
@@ -9712,6 +10269,8 @@ export class BloodRenderer {
             if (chunk) {
                 chunk.hfCache = null;
                 chunk.hfCacheDirtyRect = null;
+                chunk.hfBaseDirtyRect = null;
+                chunk.hfExtraDirtyRect = null;
             }
             const tr = typeof ctx?.getTransform === 'function' ? ctx.getTransform() : null;
             const isRotMat = Boolean(tr && (Math.abs(tr.b) > 1e-4 || Math.abs(tr.c) > 1e-4));
@@ -9859,9 +10418,8 @@ export class BloodRenderer {
         // Full world-chunk bakes always allocate max-depth padding (HF_CACHE_PAD_NW/SE) so brushing L3..L7 drifts on top
         // of an L2 chunk never shrinks or invalidates `hfCache` bounds!
         let padNW = Math.max(14, Math.ceil(padScene * hfScale) + 2);
-        const extrudeMaxY = maxLv >= 3 ? (maxLv - 2) * 4 - 1 : 0;
-        let padSE = Math.max(18, extrudeMaxY + 22);
-        if ((isWorldChunk && (isFullChunkBake || chunk?.hfCacheDirtyRect)) || (isOverlayBake && isFullChunkBake)) {
+        let padSE = 22;
+        if ((isWorldChunk && isFullChunkBake) || (isOverlayBake && isFullChunkBake)) {
             padNW = HF_CACHE_PAD_NW;
             padSE = HF_CACHE_PAD_SE;
         }
@@ -9873,7 +10431,7 @@ export class BloodRenderer {
         const fullH = innerH + padNW + padSE;
         const worldX0 = (gx0 - padNW) * invScale;
         const worldY0 = (gy0 - padNW) * invScale;
-        const now = this._fading.size ? performance.now() : 0;
+        const now = this._fading.size ? simNowMs() : 0;
         if (!hasCustomBodyRect) {
             bodyDrawX = drawX;
             bodyDrawY = drawY;
@@ -10010,7 +10568,8 @@ export class BloodRenderer {
                 chunk?.hasCarve &&
                 (chunkCarvesSet?.size || 0) > 16 &&
                 (innerW * innerH < 120 * 120 || this._carveRebuildFlushSeq === this._flushSeq));
-            const canUseCarveCache = Boolean((useFinalCache || hfCache.carvedH || hfCache.H) && !carveFading && !needMaskBuf && hasAnyCarvesForCache && !skipEvictedRebuild);
+            const useBasePatchCarved = Boolean(dirtyBasePatch && deferClear && hfCache.carvedH && !hfCache.carveDirty && _isNativeCanvas2D());
+            const canUseCarveCache = Boolean(!useBasePatchCarved && (useFinalCache || hfCache.carvedH || hfCache.H) && !carveFading && !needMaskBuf && hasAnyCarvesForCache && !skipEvictedRebuild);
             if (canUseCarveCache) {
                 let justRebuiltAllCarves = false;
                 if (!hfCache.carvedH || !hfCache.carveAcc || !hfCache.bermAcc || !hfCache.bakedCarveIds) {
@@ -10132,6 +10691,56 @@ export class BloodRenderer {
                 }
                 carvesAlreadyBaked = true;
             }
+            else if (dirtyBasePatch && deferClear && (useFinalCache || useBasePatchCarved) && _isNativeCanvas2D()) {
+                if (useBasePatchCarved)
+                    carvesAlreadyBaked = true;
+                changedBlkMask.fill(0, 0, blkTotal);
+                changedBlkMaxH.fill(0, 0, blkTotal);
+                let marked = 0;
+                const blocks = dirtyBasePatch.blocks;
+                for (let i = 0; i < blocks.length; i += 3) {
+                    const gx = blocks[i];
+                    const gy = blocks[i + 1];
+                    const peak = blocks[i + 2];
+                    const lx0 = gx - reqMinGx;
+                    const ly0 = gy - reqMinGy;
+                    const lx1 = lx0 + 7;
+                    const ly1 = ly0 + 7;
+                    if (lx1 < 0 || ly1 < 0 || lx0 >= fullW || ly0 >= fullH)
+                        continue;
+                    const bx0 = Math.max(0, lx0 >> 3);
+                    const by0 = Math.max(0, ly0 >> 3);
+                    const bx1 = Math.min(blkW - 1, lx1 >> 3);
+                    const by1 = Math.min(blkH - 1, ly1 >> 3);
+                    for (let by = by0; by <= by1; by++) {
+                        const rOff = by * blkW;
+                        for (let bx = bx0; bx <= bx1; bx++) {
+                            const bIdx = rOff + bx;
+                            changedBlkMask[bIdx] = 1;
+                            if (peak > changedBlkMaxH[bIdx])
+                                changedBlkMaxH[bIdx] = peak;
+                            marked++;
+                        }
+                    }
+                }
+                const exRect = dirtyBasePatch.extraRect;
+                if (exRect) {
+                    const ebx0 = Math.max(0, Math.floor((exRect.x0 - worldX0) * hfScale) >> 3);
+                    const eby0 = Math.max(0, Math.floor((exRect.y0 - worldY0) * hfScale) >> 3);
+                    const ebx1 = Math.min(blkW - 1, Math.ceil((exRect.x1 - worldX0) * hfScale) >> 3);
+                    const eby1 = Math.min(blkH - 1, Math.ceil((exRect.y1 - worldY0) * hfScale) >> 3);
+                    for (let by = eby0; by <= eby1; by++) {
+                        const rOff = by * blkW;
+                        for (let bx = ebx0; bx <= ebx1; bx++) {
+                            changedBlkMask[rOff + bx] = 1;
+                            marked++;
+                        }
+                    }
+                }
+                if (marked === 0)
+                    return false;
+                useDirtyBlocks = true;
+            }
             // If `seedCarves` or `newCarves` populated `hfCache.carveTint` when `hasAnyTint` started false,
             // lazily allocate the tint scratch buffers now so bloody footprints never drop tint.
             if (!hasAnyTint && carvesAlreadyBaked && hfCache.carveTint) {
@@ -10153,7 +10762,7 @@ export class BloodRenderer {
             if (useDirtyBlocks && hasBlood && activeBlood) {
                 const mMask = this._hfMeltBlkMask;
                 mMask.fill(0, 0, blkTotal);
-                const cHRef = carvesAlreadyBaked ? hfCache.carvedH : null;
+                const cHRef = carvesAlreadyBaked ? hfCache.carvedH : (useFinalCache ? hfCache.finalH : null);
                 const cWRef = hfCache.w;
                 const cOffXRef = reqMinGx - hfCache.minGx;
                 const cOffYRef = reqMinGy - hfCache.minGy;
@@ -10683,6 +11292,8 @@ export class BloodRenderer {
             if (saveFinalToCache && chunk) {
                 chunk.hfCache = null;
                 chunk.hfCacheDirtyRect = null;
+                chunk.hfBaseDirtyRect = null;
+                chunk.hfExtraDirtyRect = null;
             }
             else if (patchExistingCache && hfCache && pX1 >= pX0 && pY1 >= pY0) {
                 _hfPatchBaseToCache(hfCache, H, snowId, fullW, reqMinGx, reqMinGy, pX0, pY0, pX1, pY1, tintR, tintG, tintB, tintA, outW, outH, gx0 - 1, gy0 - 1, hasBaseTinted, maxLv, boxState.maxPeakH, boxState.snowBoxX0, boxState.snowBoxY0, boxState.snowBoxX1, boxState.snowBoxY1);
@@ -10695,6 +11306,8 @@ export class BloodRenderer {
                     if ((reqMinGx + pX0) * invScale <= reqCovX0 && (reqMinGy + pY0) * invScale <= reqCovY0 &&
                         (reqMinGx + pX1 + 1) * invScale >= reqCovX1 && (reqMinGy + pY1 + 1) * invScale >= reqCovY1) {
                         chunk.hfCacheDirtyRect = null;
+                        chunk.hfBaseDirtyRect = null;
+                        chunk.hfExtraDirtyRect = null;
                     }
                 }
             }
@@ -10809,6 +11422,8 @@ export class BloodRenderer {
                 sBoxGy1: reqMinGy + boxState.snowBoxY1
             };
             chunk.hfCacheDirtyRect = null;
+            chunk.hfBaseDirtyRect = null;
+            chunk.hfExtraDirtyRect = null;
         }
         else if (patchExistingCache && hfCache && pX1 >= pX0 && pY1 >= pY0) {
             if (hfCache.carvedH)
@@ -10865,6 +11480,8 @@ export class BloodRenderer {
                 if ((reqMinGx + pX0) * invScale <= reqCovX0 && (reqMinGy + pY0) * invScale <= reqCovY0 &&
                     (reqMinGx + pX1 + 1) * invScale >= reqCovX1 && (reqMinGy + pY1 + 1) * invScale >= reqCovY1) {
                     chunk.hfCacheDirtyRect = null;
+                    chunk.hfBaseDirtyRect = null;
+                    chunk.hfExtraDirtyRect = null;
                 }
             }
             this._touchHfUse(chunk);
@@ -11414,7 +12031,7 @@ export class BloodRenderer {
                     const sx1 = Math.min(outW, cx1 + 1);
                     const sy1 = Math.min(outH, cy1 + 1);
                     const copyW = sx1 - sx0, copyH = sy1 - sy0;
-                    if (!rotClip && copyW * copyH <= 512 * 512) {
+                    if (!rotClip && copyW * copyH <= 768 * 768) {
                         this._blitDirtySubrect('_hfDirtyAuxSlot', ctx, shU32, shData, shStride, sx0, sy0, copyW, copyH, false, drawX + (sx0 - 1) * invScale, drawY + (sy0 - 1) * invScale, copyW * invScale, copyH * invScale);
                     }
                     else {
@@ -11468,7 +12085,7 @@ export class BloodRenderer {
                         const pPutX1 = Math.min(sbPx1, px1 + 1);
                         const pPutY1 = Math.min(putH, py1 + 1);
                         const copyW = pPutX1 - pPutX0, copyH = pPutY1 - pPutY0;
-                        if (!rotClip && copyW * copyH <= 512 * 512) {
+                        if (!rotClip && copyW * copyH <= 768 * 768) {
                             // Fast path for axis-aligned chunks/overlays: blit via exact-sized scratch tile (zero 4 MB GPU upload!)
                             this._blitDirtySubrect('_hfDirtyBodySlot', ctx, this._hfBodyU32, bodyImg.data, bodyImg.width, pPutX0, pPutY0, copyW, copyH, true, bodyDrawX + (pPutX0 - 1) / bodyScale, bodyDrawY + (pPutY0 - 1) / bodyScale, (copyW + 2) / bodyScale, (copyH + 2) / bodyScale);
                         }
@@ -11542,7 +12159,7 @@ export class BloodRenderer {
                     const sx1 = Math.min(outW, cx1 + 1);
                     const sy1 = Math.min(outH, cy1 + 1);
                     const copyW = sx1 - sx0, copyH = sy1 - sy0;
-                    if (!rotClip && copyW * copyH <= 512 * 512) {
+                    if (!rotClip && copyW * copyH <= 768 * 768) {
                         this._blitDirtySubrect('_hfDirtyBodySlot', ctx, outU32, outData, outStride, sx0, sy0, copyW, copyH, false, drawX + (sx0 - 1) * invScale, drawY + (sy0 - 1) * invScale, copyW * invScale, copyH * invScale);
                     }
                     else {
@@ -11812,6 +12429,8 @@ export class BloodRenderer {
         chunk.snowMask = null;
         chunk.hfCache = null;
         chunk.hfCacheDirtyRect = null;
+        chunk.hfBaseDirtyRect = null;
+        chunk.hfExtraDirtyRect = null;
         chunk.hfUnderlay = null;
         chunk.hfUnderlayValid = false;
         // baseTexture: true is mandatory — without it, an orphaned GL texture
@@ -12642,7 +13261,7 @@ export class BloodRenderer {
         let alphaMul = 1, grow = 1;
         const fade = this._fading.get(st.i);
         if (fade) {
-            const p = Math.min(1, Math.max(0, (performance.now() - fade.start) / Math.max(1, fade.ms)));
+            const p = Math.min(1, Math.max(0, (simNowMs() - fade.start) / Math.max(1, fade.ms)));
             alphaMul = p;
             if (fade.grow)
                 grow = 1 - Math.pow(1 - p, 3);
@@ -12699,7 +13318,7 @@ export class BloodRenderer {
         let alphaMul = 1, grow = 1;
         const fade = this._fading.get(st.i);
         if (fade) {
-            const p = Math.min(1, Math.max(0, (performance.now() - fade.start) / Math.max(1, fade.ms)));
+            const p = Math.min(1, Math.max(0, (simNowMs() - fade.start) / Math.max(1, fade.ms)));
             alphaMul = p;
             if (fade.grow)
                 grow = 1 - Math.pow(1 - p, 3); // easeOutCubic

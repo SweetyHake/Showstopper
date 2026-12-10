@@ -309,6 +309,72 @@
   display: flex;
 }
 
+/* ====== grouped finisher sections ====== */
+
+.showstopper-app .ss-effect-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ss-space-xs);
+}
+
+.showstopper-app .ss-effect-group + .ss-effect-group {
+  margin-top: var(--ss-space-sm);
+}
+
+.showstopper-app .ss-effect-group.hidden {
+  display: none;
+}
+
+.showstopper-app .ss-effect-group-header {
+  display: flex;
+  align-items: center;
+  gap: var(--ss-space-sm2);
+  margin: 0 0 2px 0;
+  padding: 2px var(--ss-space-xs) var(--ss-space-xs);
+  font-size: var(--ss-font-size-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--ss-letter-spacing-caps);
+  color: var(--ss-color-text-secondary);
+  border-bottom: 1px solid var(--ss-color-border-soft);
+}
+
+.showstopper-app .ss-effect-group-header i {
+  width: 14px;
+  text-align: center;
+  color: var(--ss-color-gold);
+  font-size: var(--ss-font-size-xs);
+}
+
+.showstopper-app .ss-effect-header-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ss-space-sm2);
+  margin-bottom: 2px;
+  min-width: 0;
+}
+
+.showstopper-app .ss-effect-header-row .effect-name {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.showstopper-app .ss-damage-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: var(--ss-font-size-xs);
+  font-weight: 600;
+  color: var(--ss-color-text-secondary);
+  background: var(--ss-bg-tertiary);
+  border: 1px solid var(--ss-color-border-soft);
+  border-radius: var(--ss-radius-sm);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
 /* Card — flat filled block: surface fill, subtle border, gentle hover */
 .showstopper-app .effect-card {
   display: flex;

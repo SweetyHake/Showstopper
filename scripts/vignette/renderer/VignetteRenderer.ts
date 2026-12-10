@@ -1,12 +1,13 @@
 import { VIGNETTE_CONFIG } from "../config/VignetteConfig.js";
 
 export class VignetteRenderer {
-  declare _root; declare _layers; declare _styleEl; declare _opacities;
+  declare _root; declare _layers; declare _styleEl; declare _opacities; declare _customStyles;
   constructor() {
     this._root = null;
     this._layers = {};
     this._styleEl = null;
     this._opacities = { health: 1.0, status: 1.0, popup: 1.0 };
+    this._customStyles = new Map();
   }
 
   init() {
@@ -66,8 +67,36 @@ export class VignetteRenderer {
     const layer = this._layers[layerName];
     if (!layer) return;
     const toRemove = [...layer.el.classList].filter(c => c.startsWith("ss-status-"));
+    if (Array.isArray(layer.customClasses)) {
+      for (const c of layer.customClasses) toRemove.push(c);
+    }
     toRemove.forEach(c => layer.el.classList.remove(c));
-    if (cssClass) layer.el.classList.add(cssClass);
+    layer.customClasses = [];
+    if (typeof cssClass === "string" && cssClass.trim()) {
+      const classes = cssClass.trim().split(/\s+/).filter(Boolean);
+      for (const c of classes) layer.el.classList.add(c);
+      layer.customClasses = classes;
+    }
+  }
+
+  injectCustomCSS(id, css) {
+    if (!id || typeof css !== "string" || !css.trim()) return;
+    this.removeCustomCSS(id);
+    if (typeof document === "undefined") return;
+    const el = document.createElement("style");
+    el.dataset.ssVignetteCss = String(id);
+    el.textContent = css;
+    document.head.appendChild(el);
+    this._customStyles.set(String(id), el);
+  }
+
+  removeCustomCSS(id) {
+    const key = String(id ?? "");
+    const el = this._customStyles.get(key);
+    if (el) {
+      el.remove();
+      this._customStyles.delete(key);
+    }
   }
 
   /** Arbitrary per-layer metadata (e.g. apiId from VignetteAPI.show). */
@@ -132,6 +161,8 @@ export class VignetteRenderer {
   destroy() {
     if (this._root) this._root.remove();
     if (this._styleEl) this._styleEl.remove();
+    for (const el of this._customStyles.values()) el.remove();
+    this._customStyles.clear();
     this._root = null;
     this._layers = {};
   }

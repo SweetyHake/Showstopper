@@ -8,22 +8,86 @@ export class StatusLayer {
     this._renderer = renderer;
     this._override = null;
     this._activeStatusId = null;
-    this._cfg = VIGNETTE_CONFIG.STATUS_VIGNETTES;
+    this._cfg = VIGNETTE_CONFIG.STATUS_VIGNETTES.map(s => ({ ...s }));
     this._animCfg = VIGNETTE_CONFIG.ANIMATION;
     this._statusCfg = VIGNETTE_CONFIG.STATUS;
     this._transitioning = false;
     this._pendingStatusDef = null;
     this._gen = 0;
-    this._sortedStatuses = [...this._cfg].sort((a, b) => a.priority - b.priority);
+    this._rebuildSorted();
+  }
+
+  _rebuildSorted() {
+    this._sortedStatuses = [...this._cfg].sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
+  }
+
+  registerStatus(def) {
+    if (!def || typeof def.id !== "string" || !def.id.trim()) {
+      throw new Error("Showstopper | vignette.registerStatus: non-empty string 'id' is required");
+    }
+    if (!def.color || typeof def.color !== "string") {
+      throw new Error(`Showstopper | vignette.registerStatus('${def.id}'): 'color' hex string is required`);
+    }
+    const id = def.id.trim();
+    const entry = {
+      id,
+      color: def.color,
+      priority: Number.isFinite(Number(def.priority)) ? Number(def.priority) : 50,
+      size: Number.isFinite(Number(def.size)) ? Number(def.size) : undefined,
+      cssClass: def.cssClass ?? null
+    };
+    const idx = this._cfg.findIndex(s => s.id === id);
+    if (idx >= 0) this._cfg[idx] = entry;
+    else this._cfg.push(entry);
+    if (typeof def.styles === "string" && def.styles.trim()) {
+      this._renderer.injectCustomCSS(`status:${id}`, def.styles);
+    }
+    this._rebuildSorted();
+    if (this._activeStatusId === id) {
+      this._applyStatus(entry, this._animCfg.statusFadeIn);
+    }
+    return { ...entry };
+  }
+
+  unregisterStatus(id) {
+    if (!id) return false;
+    const idx = this._cfg.findIndex(s => s.id === id);
+    if (idx < 0) return false;
+    this._cfg.splice(idx, 1);
+    this._renderer.removeCustomCSS(`status:${id}`);
+    this._rebuildSorted();
+    if (this._override === id) this._override = null;
+    if (this._activeStatusId === id) this._clearStatus();
+    return true;
+  }
+
+  getStatus(id) {
+    const found = this._cfg.find(s => s.id === id);
+    return found ? { ...found } : null;
+  }
+
+  getStatuses() {
+    return this._sortedStatuses.map(s => ({ ...s }));
   }
 
   get overridden() { return this._override !== null; }
   get activeStatusId() { return this._activeStatusId; }
 
-  setOverride(statusId, options: any = {}) {
-    const statusDef = this._cfg.find(s => s.id === statusId);
+  setOverride(statusIdOrDef, options: any = {}) {
+    if (statusIdOrDef && typeof statusIdOrDef === "object" && statusIdOrDef.color) {
+      const tempDef = {
+        id: statusIdOrDef.id ?? "__custom_override__",
+        color: statusIdOrDef.color,
+        size: statusIdOrDef.size,
+        cssClass: statusIdOrDef.cssClass ?? null
+      };
+      this._override = tempDef;
+      this._applyStatus(tempDef, options.fadeIn ?? this._animCfg.statusFadeIn);
+      return;
+    }
+    const statusDef = this._cfg.find(s => s.id === statusIdOrDef);
     if (!statusDef) return;
-    this._override = statusId;
+    this._override = statusIdOrDef;
     this._applyStatus(statusDef, options.fadeIn ?? this._animCfg.statusFadeIn);
   }
 
@@ -112,7 +176,9 @@ export class StatusLayer {
     // re-apply its visuals (otherwise update() always returns early on
     // _override !== null, leaving the layer dark until manual clearStatusOverride()).
     if (this._override !== null) {
-      const def = this._cfg.find(s => s.id === this._override);
+      const def = typeof this._override === "object"
+        ? this._override
+        : this._cfg.find(s => s.id === this._override);
       if (def) this._applyStatus(def, this._animCfg.statusFadeIn);
     }
   }

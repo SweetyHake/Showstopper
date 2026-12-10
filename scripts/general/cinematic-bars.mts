@@ -3,8 +3,32 @@ import { registerAPI } from "../core/runtime.mjs";
 
 /* ─── State & Styles ─── */
 
+const DEFAULT_CINEMA_ASPECT = 2.39;
+
 let cinematicTimeout = null;
 let cinematicHideAt = 0;
+let activeTargetAspect: number | null = null;
+let resizeBound = false;
+
+/**
+ * Computes per-bar viewport height percentage so the visible frame matches `targetAspect`
+ * (default 2.39:1 Anamorphic CinemaScope):
+ *  - 16:9  (1920x1080, 1280x720) -> 12.81% per bar
+ *  - 16:10 (1920x1200)           -> 16.53% per bar
+ *  - 2.39:1+ ultrawide           ->  0.00% (no double-letterboxing)
+ */
+export function computeAspectBarHeight(targetAspect = DEFAULT_CINEMA_ASPECT): number {
+  const aspect = Number(targetAspect);
+  const tgt = Number.isFinite(aspect) && aspect > 1 ? aspect : DEFAULT_CINEMA_ASPECT;
+  const w = Number(globalThis.window?.innerWidth);
+  const h = Number(globalThis.window?.innerHeight);
+  const curAspect = (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0)
+    ? (w / h)
+    : (16 / 9);
+  if (curAspect >= tgt) return 0;
+  const pct = (1 - curAspect / tgt) * 50;
+  return pct < 0.5 ? 0 : Number(Math.max(0, Math.min(24, pct)).toFixed(2));
+}
 
 const barsStyle = `
   .sweety-cinematic-bars {
@@ -12,22 +36,38 @@ const barsStyle = `
     left: 0;
     width: 100%;
     height: 0;
-    background: linear-gradient(to bottom, #000000, #0a0a0a);
+    background: #000000;
     z-index: 50;
     pointer-events: none;
-    transition: height 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+    transition: height 0.48s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .sweety-cinematic-bars.top { top: 0; box-shadow: 0 2px 10px rgba(0,0,0,0.8); }
-  .sweety-cinematic-bars.bottom { bottom: 0; box-shadow: 0 -2px 10px rgba(0,0,0,0.8); }
-  .sweety-cinematic-bars.active { height: var(--bar-height, 12%); }
+  .sweety-cinematic-bars.top { top: 0; }
+  .sweety-cinematic-bars.bottom { bottom: 0; }
+  .sweety-cinematic-bars.elevated { z-index: 9999; }
+  .sweety-cinematic-bars.active { height: var(--bar-height, 12.81%); }
 `;
 
+function onWindowResize() {
+  if (activeTargetAspect == null) return;
+  const top = document.getElementById("sweety-bar-top");
+  const bottom = document.getElementById("sweety-bar-bottom");
+  if (!top || !bottom || !top.classList.contains("active")) return;
+  const pct = computeAspectBarHeight(activeTargetAspect);
+  top.style.setProperty("--bar-height", `${pct}%`);
+  bottom.style.setProperty("--bar-height", `${pct}%`);
+}
+
 function injectStyles() {
-  if (document.getElementById("sweety-cinematic-styles")) return;
-  const style = document.createElement("style");
-  style.id = "sweety-cinematic-styles";
-  style.textContent = barsStyle;
-  document.head.appendChild(style);
+  if (!document.getElementById("sweety-cinematic-styles")) {
+    const style = document.createElement("style");
+    style.id = "sweety-cinematic-styles";
+    style.textContent = barsStyle;
+    document.head.appendChild(style);
+  }
+  if (!resizeBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    resizeBound = true;
+    window.addEventListener("resize", onWindowResize, { passive: true });
+  }
 }
 
 /* ─── DOM Lifecycle ─── */
@@ -62,20 +102,49 @@ function hideBarsLocal() {
     cinematicTimeout = null;
   }
   cinematicHideAt = 0;
+  activeTargetAspect = null;
   const top = document.getElementById("sweety-bar-top");
   const bottom = document.getElementById("sweety-bar-bottom");
   top?.classList.remove("active");
   bottom?.classList.remove("active");
 }
 
-function showBarsLocal({ duration = 2000, barHeight = 12, fadeOutDuration = 400 } = {}) {
+function showBarsLocal({
+  duration = 2000,
+  barHeight = null,
+  fadeOutDuration = 480,
+  elevated = false,
+  aspect = null
+}: {
+  duration?: number;
+  barHeight?: number | null;
+  fadeOutDuration?: number;
+  elevated?: boolean;
+  aspect?: number | null;
+} = {}) {
   const bars = ensureBars();
 
-  bars.top.style.setProperty("--bar-height", `${barHeight}%`);
-  bars.bottom.style.setProperty("--bar-height", `${barHeight}%`);
+  const useAspect = Number.isFinite(Number(aspect)) && Number(aspect) > 1
+    ? Number(aspect)
+    : (barHeight == null ? DEFAULT_CINEMA_ASPECT : null);
+  activeTargetAspect = useAspect;
+  const resolvedHeight = useAspect != null
+    ? computeAspectBarHeight(useAspect)
+    : Math.max(0, Math.min(24, Number(barHeight) || 0));
 
-  bars.top.classList.add("active");
-  bars.bottom.classList.add("active");
+  bars.top.classList.toggle("elevated", Boolean(elevated));
+  bars.bottom.classList.toggle("elevated", Boolean(elevated));
+
+  bars.top.style.setProperty("--bar-height", `${resolvedHeight}%`);
+  bars.bottom.style.setProperty("--bar-height", `${resolvedHeight}%`);
+
+  if (resolvedHeight > 0.05) {
+    bars.top.classList.add("active");
+    bars.bottom.classList.add("active");
+  } else {
+    bars.top.classList.remove("active");
+    bars.bottom.classList.remove("active");
+  }
 
   const delay = Math.max(0, Number(duration || 0) - Number(fadeOutDuration || 0));
   const nextHideAt = performance.now() + delay;
@@ -91,6 +160,7 @@ function showBarsLocal({ duration = 2000, barHeight = 12, fadeOutDuration = 400 
   cinematicTimeout = setTimeout(() => {
     bars.top.classList.remove("active");
     bars.bottom.classList.remove("active");
+    activeTargetAspect = null;
     cinematicTimeout = null;
     cinematicHideAt = 0;
   }, delay);
@@ -105,14 +175,15 @@ Hooks.on("canvasTearDown", hideBarsLocal);
 
 Hooks.once("init", () => {
   registerAPI("cinematicBars", {
-    showLocal(duration = 2000, barHeight = 12) {
-      showBarsLocal({ duration, barHeight });
+    computeAspectBarHeight,
+    showLocal(duration = 2000, barHeight = null, opts: { elevated?: boolean; aspect?: number | null } = {}) {
+      showBarsLocal({ duration, barHeight, elevated: Boolean(opts?.elevated), aspect: opts?.aspect ?? null });
     },
     hideLocal() {
       hideBarsLocal();
     },
-    async show(duration = 2000, barHeight = 12) {
-      const payload = { duration, barHeight };
+    async show(duration = 2000, barHeight = null, opts: { elevated?: boolean; aspect?: number | null } = {}) {
+      const payload = { duration, barHeight, elevated: Boolean(opts?.elevated), aspect: opts?.aspect ?? null };
       const socket = getSocket();
       if (!socket) {
         showBarsLocal(payload);

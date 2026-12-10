@@ -1,4 +1,5 @@
 <div class="effect-settings-form">
+  <div class="effect-settings-body">
   <fieldset class="settings-fieldset">
     <legend>
       <i class="fas fa-person-running"></i>
@@ -11,6 +12,38 @@
         <input type="checkbox" name="walk" {{#if walk}}checked{{/if}} />
       </div>
       <p class="field-hint">{{localize "showstopper.tokenMovement.WalkHint"}}</p>
+    </div>
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.tokenMovement.CrawlLabel"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="crawl" {{#if crawl}}checked{{/if}} />
+      </div>
+      <p class="field-hint">{{localize "showstopper.tokenMovement.CrawlHint"}}</p>
+    </div>
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.tokenMovement.SwimLabel"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="swim" {{#if swim}}checked{{/if}} />
+      </div>
+      <p class="field-hint">{{localize "showstopper.tokenMovement.SwimHint"}}</p>
+    </div>
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.tokenMovement.ClimbLabel"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="climb" {{#if climb}}checked{{/if}} />
+      </div>
+      <p class="field-hint">{{localize "showstopper.tokenMovement.ClimbHint"}}</p>
+    </div>
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.tokenMovement.BurrowLabel"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="burrow" {{#if burrow}}checked{{/if}} />
+      </div>
+      <p class="field-hint">{{localize "showstopper.tokenMovement.BurrowHint"}}</p>
     </div>
 
     <div class="form-group" data-field-type="checkbox">
@@ -68,6 +101,7 @@
       <p class="field-hint">{{localize "showstopper.tokenMovement.CameraZoomHint"}}</p>
     </div>
   </fieldset>
+  </div>
 
   <footer class="form-footer">
     <button type="submit" class="form-btn btn-primary">

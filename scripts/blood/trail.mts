@@ -17,7 +17,7 @@ import { mixHex } from './colors.mjs';
 import { spawnStepPuff } from './particles.mjs';
 import { trampleSnowStains, absorbBloodIntoSnow, snowLevelAt, snowLevelFromNear, SNOW_LEVEL, SNOW_COLOR, SNOW_SHADOW_COLOR } from './snow-bridge.mjs';
 import { resolveTokenFootprintStyle, footprintSubtypeOfStyle } from './token-color.mjs';
-import { computeJumpDurationMs, computeWalkDurationMs, getTokenMovementSetting, JUMP_LAUNCH_T, JUMP_LAND_T } from '../animations/token-movement.mjs';
+import { computeBurrowDurationMs, computeClimbDurationMs, computeCrawlDurationMs, computeJumpDurationMs, computeSwimDurationMs, computeWalkDurationMs, getTokenMovementSetting, isBurrowActionName, isClimbActionName, isCrawlActionName, isSwimActionName, isTokenProne, JUMP_LAUNCH_T, JUMP_LAND_T } from '../animations/token-movement.mjs';
 import { addTokenBlood } from './bloodied.mjs';
 import { isWildCanvasActive, isWildCanvasWaterAt, isElevationAtWaterLevel } from '../integrations/wild-canvas.mjs';
 
@@ -214,8 +214,29 @@ function _smartMoveDurationMs(dist: number, grid: number, options: any = {}, doc
   const explicitDuration = Number(options?.animation?.duration);
   if (Number.isFinite(explicitDuration) && explicitDuration >= 0) return explicitDuration;
   try {
+    const tokTarget = doc?.object ?? doc;
+    const rawAct = options?.action ?? doc?.movementAction ?? doc?._source?.movementAction;
+    if (typeof isBurrowActionName === 'function' && isBurrowActionName(rawAct) && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('burrow')) {
+      const burrowMs = computeBurrowDurationMs(dist, grid, undefined, { token: tokTarget });
+      if (Number.isFinite(burrowMs) && burrowMs > 0) return Math.round(burrowMs);
+    }
+    const isSwimMove = typeof isSwimActionName === 'function' && isSwimActionName(rawAct);
+    if (isSwimMove && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('swim')) {
+      const swimMs = computeSwimDurationMs(dist, grid, undefined, { token: tokTarget });
+      if (Number.isFinite(swimMs) && swimMs > 0) return Math.round(swimMs);
+    }
+    if (typeof isClimbActionName === 'function' && isClimbActionName(rawAct) && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('climb')) {
+      const climbMs = computeClimbDurationMs(dist, grid, undefined, { token: tokTarget });
+      if (Number.isFinite(climbMs) && climbMs > 0) return Math.round(climbMs);
+    }
+    const isCrawlMove = (typeof isCrawlActionName === 'function' && isCrawlActionName(rawAct))
+      || (typeof isTokenProne === 'function' && isTokenProne(tokTarget));
+    if (isCrawlMove && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('crawl')) {
+      const crawlMs = computeCrawlDurationMs(dist, grid, undefined, { token: tokTarget });
+      if (Number.isFinite(crawlMs) && crawlMs > 0) return Math.round(crawlMs);
+    }
     if (typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('walk')) {
-      const walkMs = computeWalkDurationMs(dist, grid, undefined, { token: doc?.object ?? doc });
+      const walkMs = computeWalkDurationMs(dist, grid, undefined, { token: tokTarget });
       if (Number.isFinite(walkMs) && walkMs > 0) return Math.round(walkMs);
     }
   } catch { /* fallback below */ }

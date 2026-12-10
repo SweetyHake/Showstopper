@@ -1,8 +1,8 @@
 {
   "id": "showstopper",
   "title": "Showstopper",
-  "description": "Extensible cinematic framework (introductions, openings, endings, finishers), token status shaders, dynamic blood & brush, player portraits, screen vignette, damage numbers, combat animations, and roll statistics for Foundry VTT v14.",
-  "version": "14.6.0",
+  "description": "Extensible cinematic framework (introductions, openings, endings, finishers), dynamic blood & brush, player portraits, screen vignette, damage numbers, combat animations, and roll statistics for Foundry VTT v14.",
+  "version": "14.7.0",
   "compatibility": {
     "minimum": "14",
     "verified": "14",

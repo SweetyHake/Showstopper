@@ -17,6 +17,7 @@
 import { MODULE_ID } from "../config.mjs";
 import { registerAPI } from "../core/runtime.mjs";
 import { emitAll, registerRawHandler } from "../core/socket-manager.mjs";
+import { getTimeScale, timeController } from "../core/time-dilation.mjs";
 import { is3DCanvasActive, getToken3D, canvas2DTo3D, project3DToScreen } from "../integrations/levels-3d.mjs";
 const NS_CALC = "ss:dmg-calc";
 const NS_MUTE = "ss:dmg-mute";
@@ -264,7 +265,7 @@ class FloatingCombatPopup {
             ? Math.round(Math.random() * 90)
             : Math.round(slot * 115 + Math.random() * 85);
         if (delayMs > 0) {
-            this.timerId = setTimeout(() => {
+            this.timerId = timeController.setTimeout(() => {
                 this.timerId = null;
                 this._mount();
             }, delayMs);
@@ -393,7 +394,7 @@ class FloatingCombatPopup {
             this.dispose();
             return;
         }
-        const dtSec = this.lastRafMs > 0 ? Math.min(Math.max((nowMs - this.lastRafMs) / 1000, 0), 0.1) : 0;
+        const dtSec = this.lastRafMs > 0 ? Math.min(Math.max((nowMs - this.lastRafMs) / 1000, 0), 0.1) * getTimeScale() : 0;
         this.lastRafMs = nowMs;
         this.elapsedSec += dtSec;
         const s = this.elapsedSec;
@@ -431,7 +432,8 @@ class FloatingCombatPopup {
             this.dispose();
             return;
         }
-        const dtSec = Math.min(Math.max((Number(this.ticker?.deltaMS) || 16.67) / 1000, 0), 0.1);
+        const rawDms = this.ticker?.deltaMS;
+        const dtSec = Math.min(Math.max((Number.isFinite(rawDms) ? rawDms : 16.67) / 1000, 0), 0.1);
         this.elapsedSec += dtSec;
         const s = this.elapsedSec;
         const u = clamp01(s / POPUP_LIFETIME_SEC);
@@ -455,7 +457,7 @@ class FloatingCombatPopup {
         this.disposed = true;
         _livePopups.delete(this);
         if (this.timerId !== null) {
-            clearTimeout(this.timerId);
+            timeController.clearTimeout(this.timerId);
             this.timerId = null;
         }
         if (this.rafId !== null && typeof cancelAnimationFrame === "function") {

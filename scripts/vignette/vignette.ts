@@ -1,20 +1,26 @@
 import { VignetteManager } from "./VignetteManager.js";
-import { VignetteAPI } from "./api/VignetteAPI.js";
+import { VignetteAPI, VIGNETTE_SOCKET_NS } from "./api/VignetteAPI.js";
 import { registerVignetteSettings, applyVignetteOpacities } from "./VignetteSettings.js";
 import { registerAPI, unregisterAPI } from "../core/runtime.mjs";
+import { registerRawHandler } from "../core/socket-manager.mjs";
 
 let _manager = null;
-let _api = null;
+let _api = new VignetteAPI(null);
+
+registerAPI("vignette", _api);
+registerRawHandler(VIGNETTE_SOCKET_NS, (payload) => _api?._handleRemoteCommand(payload));
 
 Hooks.once("init", () => {
   registerVignetteSettings();
+  registerAPI("vignette", _api);
 });
 
 Hooks.once("ready", () => {
     _manager = new VignetteManager();
     _manager.init();
 
-    _api = new VignetteAPI(_manager);
+    if (!_api) _api = new VignetteAPI(_manager);
+    else _api._attachManager(_manager);
 
     registerAPI("vignette", _api);
 
@@ -28,7 +34,7 @@ export function destroyVignette() {
   if (_manager) {
     _manager.destroy();
     _manager = null;
-    _api = null;
+    _api?._attachManager(null);
     unregisterAPI("vignette");
   }
 }

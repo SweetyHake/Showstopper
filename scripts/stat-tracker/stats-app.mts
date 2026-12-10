@@ -56,6 +56,9 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       openSheet: this.#onOpenSheet,
       exportChar: this.#onExportChar,
       exportSummary: this.#onExportSummary,
+      togglePartyOverride: this.#onTogglePartyOverride,
+      purgeChar: this.#onPurgeChar,
+      purgeNonParty: this.#onPurgeNonParty,
       newSession: this.#onNewSession,
       resetStats: this.#onResetStats
     }
@@ -88,6 +91,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   #aggCache: { rev: number; period: string; list: any[] } | null = null;
   #dataTimer: any = null;
   #searchTimer: any = null;
+  #unsubDataRev: (() => void) | null = null;
 
   constructor(charId?: string, options?: any) {
     super(options || {});
@@ -96,9 +100,10 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       this.expandedChars.add(charId);
       this.activeTab = 'characters';
     }
-    const unsubscribe = RollStats.onDataRevChange(() => {
+    this.#unsubDataRev = RollStats.onDataRevChange(() => {
       if (foundry.applications.instances.get('showstopper-stats') !== this) {
-        unsubscribe();
+        this.#unsubDataRev?.();
+        this.#unsubDataRev = null;
         return;
       }
       this.#scheduleDataRender();
@@ -128,6 +133,10 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   async close(options: any = {}) {
+    if (this.#unsubDataRev) {
+      this.#unsubDataRev();
+      this.#unsubDataRev = null;
+    }
     if (this.#dataTimer) {
       clearTimeout(this.#dataTimer);
       this.#dataTimer = null;
@@ -178,7 +187,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     const list = RollStats._getAllCharIds().map(id => {
       const name = RollStats._getCharName(id);
       const isPC = RollStats._isCharPC(id);
-      const portrait = RollStats._getCharPortrait(id);
+      const portrait = RollStats._getCharPortrait(id) || 'icons/svg/mystery-man.svg';
       const data = RollStats._getPeriodData(id, this.period);
       const actor = RollStats._resolveStatActor(id);
       const summonInfo = actor ? RollStats._getSummonInfo(actor) : null;
@@ -222,7 +231,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         nat1,
         luckSortVal
       };
-    }).filter(entry => entry.data);
+    }).filter(entry => entry.data && RollStats._hasActivity(entry.data));
 
     this.#aggCache = { rev, period: this.period, list };
     return list;
@@ -411,7 +420,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         kills: c.kills,
         killsTip: fKills.tip,
         savesRaw: c.saveSortVal,
-        savesDisplay: c.saveTotal > 0 ? `${c.saveSucc}/${c.saveTotal}` : '\u2014',
+        savesDisplay: c.saveTotal > 0 ? `${c.saveSucc}/${c.saveTotal}` : '-',
         savesTip: saveTipParts.join(' · '),
         luckRaw: c.luckSortVal,
         nat20: c.nat20,
@@ -430,33 +439,79 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     const ss = s.saveSummary || {};
     const ds = s.deathSaves || {};
     const conc = s.concentration || {};
+    const dice = s.dice || {};
+    const streaks = s.streaks || {};
+    const combat = s.combat || {};
+    const init = combat.initiative || {};
+    const actions = s.actions || {};
+    const conds = s.conditions || {};
+    const syn = s.synergy || {};
+    const drama = s.drama || {};
 
     const actor = RollStats._resolveStatActor(charEntry.id);
+    const meta = RollStats.getActorMeta(charEntry.id);
+    const partyOverride = RollStats.getPartyOverride(charEntry.id);
     const canOpenSheet = Boolean(actor?.sheet && actor.testUserPermission?.(game.user, CONST.DOCUMENT_OWNERSHIP_LEVELS.OBSERVER));
 
     const chips: string[] = [];
+    if (meta.classLabel) chips.push(meta.classLabel);
     if (charEntry.summonerId) {
-      chips.push(`${t('showstopper.Stats.Summoner')}: ${RollStats._getCharName(charEntry.summonerId)}`);
+      chips.push(`${t('showstopper.Stats.Summoner')} ${RollStats._getCharName(charEntry.summonerId)}`);
     }
-    if ((s.advantageCount || 0) > 0) chips.push(`${t('DND5E.Advantage')}: ${this.#fmtExact(s.advantageCount)}`);
-    if ((s.disadvantageCount || 0) > 0) chips.push(`${t('DND5E.Disadvantage')}: ${this.#fmtExact(s.disadvantageCount)}`);
-    if ((s.dcCount || 0) > 0) chips.push(`${t('showstopper.Stats.AvgDC')}: ${RollStats._avg(s.dcSum || 0, s.dcCount)}`);
+    if ((dice.d20Count || 0) > 0) {
+      chips.push(`${t('showstopper.Stats.AvgD20')} ${RollStats._avg(dice.d20Sum || 0, dice.d20Count)}`);
+    }
+    const knownOutcomes = (atk.hits || 0) + (atk.misses || 0);
+    if (knownOutcomes > 0) {
+      chips.push(`${t('showstopper.Stats.Accuracy')} ${RollStats._pct(atk.hits || 0, knownOutcomes)}%`);
+    }
+    if ((s.advantageCount || 0) > 0) chips.push(`${t('DND5E.Advantage')} ${this.#fmtExact(s.advantageCount)}`);
+    if ((s.disadvantageCount || 0) > 0) chips.push(`${t('DND5E.Disadvantage')} ${this.#fmtExact(s.disadvantageCount)}`);
+    if ((s.dcCount || 0) > 0) chips.push(`${t('showstopper.Stats.AvgDC')} ${RollStats._avg(s.dcSum || 0, s.dcCount)}`);
 
     const fAtk = this.#fmtStat(atk.total || 0);
     const fCrits = this.#fmtStat(atk.crits || 0);
     const fFumbles = this.#fmtStat(atk.fumbles || 0);
     const fKills = this.#fmtStat(s.kills || 0);
+    const fMaxHit = this.#fmtStat(dmg.maxHit || 0);
     const fDealt = this.#fmtStat(dmg.dealt || 0);
     const dealtTip = [
       fDealt.tip,
-      (dmg.summonDealt || 0) > 0 ? `${t('showstopper.Stats.SummonDamage')}: ${this.#fmtExact(dmg.summonDealt)}` : ''
+      (dmg.summonDealt || 0) > 0 ? `${t('showstopper.Stats.SummonDamage')} ${this.#fmtExact(dmg.summonDealt)}` : '',
+      (dmg.overkill || 0) > 0 ? `${t('showstopper.Stats.Overkill')} ${this.#fmtExact(dmg.overkill)}` : '',
+      (dmg.friendlyFire || 0) > 0 ? `${t('showstopper.Stats.FriendlyFire')} ${this.#fmtExact(dmg.friendlyFire)}` : ''
     ].filter(Boolean).join(' · ');
     const fTaken = this.#fmtStat(dmg.taken || 0);
+    const takenTip = [
+      fTaken.tip,
+      (dmg.maxTaken || 0) > 0 ? `${t('showstopper.Stats.MaxTaken')} ${this.#fmtExact(dmg.maxTaken)}` : '',
+      (dmg.mitigated || 0) > 0 ? `${t('showstopper.Stats.Mitigated')} ${this.#fmtExact(dmg.mitigated)}` : '',
+      (dmg.dodged || 0) > 0 ? `${t('showstopper.Stats.Dodged')} ${this.#fmtExact(dmg.dodged)}` : ''
+    ].filter(Boolean).join(' · ');
     const fHealRecv = this.#fmtStat(heal.received ?? heal.total ?? 0);
+    const healRecvTip = [
+      fHealRecv.tip,
+      (heal.tempHpReceived || 0) > 0 ? `${t('showstopper.Stats.TempHpReceived')} ${this.#fmtExact(heal.tempHpReceived)}` : ''
+    ].filter(Boolean).join(' · ');
     const fHealGiven = this.#fmtStat(heal.given || 0);
+    const healGivenTip = [
+      fHealGiven.tip,
+      (heal.revives || 0) > 0 ? `${t('showstopper.Stats.Revives')} ${this.#fmtExact(heal.revives)}` : '',
+      (heal.tempHpGiven || 0) > 0 ? `${t('showstopper.Stats.TempHpGiven')} ${this.#fmtExact(heal.tempHpGiven)}` : '',
+      (heal.overheal || 0) > 0 ? `${t('showstopper.Stats.Overheal')} ${this.#fmtExact(heal.overheal)}` : ''
+    ].filter(Boolean).join(' · ');
+    const killsTip = [
+      fKills.tip,
+      (combat.bossKills || 0) > 0 ? `${t('showstopper.Stats.BossKills')} ${this.#fmtExact(combat.bossKills)}` : '',
+      (combat.finishers || 0) > 0 ? `${t('showstopper.Stats.Finishers')} ${this.#fmtExact(combat.finishers)}` : '',
+      (combat.assists || 0) > 0 ? `${t('showstopper.Stats.Assists')} ${this.#fmtExact(combat.assists)}` : ''
+    ].filter(Boolean).join(' · ');
 
     const critRate = atk.total > 0 ? ` (${RollStats._pct(atk.crits || 0, atk.total)}%)` : '';
     const fumbleRate = atk.total > 0 ? ` (${RollStats._pct(atk.fumbles || 0, atk.total)}%)` : '';
+    const accuracyDisplay = knownOutcomes > 0
+      ? `${atk.hits || 0}/${knownOutcomes} (${RollStats._pct(atk.hits || 0, knownOutcomes)}%)`
+      : '';
 
     const statGroups = [
       {
@@ -464,9 +519,24 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         icon: 'fa-solid fa-crosshairs',
         metrics: [
           { label: t('DND5E.AttackPl'), value: fAtk.text, tooltip: fAtk.tip, toneClass: '' },
+          ...(accuracyDisplay ? [{
+            label: t('showstopper.Stats.Accuracy'),
+            value: accuracyDisplay,
+            tooltip: [
+              (atk.barelyHit || 0) > 0 ? `${t('showstopper.Stats.BarelyHit')} ${atk.barelyHit}` : '',
+              (atk.nearMisses || 0) > 0 ? `${t('showstopper.Stats.NearMisses')} ${atk.nearMisses}` : ''
+            ].filter(Boolean).join(' · '),
+            toneClass: ''
+          }] : []),
           { label: t('DND5E.CriticalHit'), value: `${fCrits.text}${critRate}`, tooltip: fCrits.tip, toneClass: (atk.crits || 0) > 0 ? 'ss-st-tone-crit' : '' },
           { label: t('showstopper.Stats.Fumbles'), value: `${fFumbles.text}${fumbleRate}`, tooltip: fFumbles.tip, toneClass: (atk.fumbles || 0) > 0 ? 'ss-st-tone-fail' : '' },
-          { label: t('showstopper.Stats.Kills'), value: fKills.text, tooltip: fKills.tip, toneClass: (s.kills || 0) > 0 ? 'ss-st-tone-emph' : '' }
+          { label: t('showstopper.Stats.Kills'), value: fKills.text, tooltip: killsTip, toneClass: (s.kills || 0) > 0 ? 'ss-st-tone-emph' : '' },
+          ...((dmg.maxHit || 0) > 0 ? [{
+            label: t('showstopper.Stats.MaxHit'),
+            value: fMaxHit.text,
+            tooltip: [fMaxHit.tip, dmg.maxHitSource || ''].filter(Boolean).join(' · '),
+            toneClass: 'ss-st-tone-crit'
+          }] : [])
         ]
       },
       {
@@ -474,9 +544,9 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         icon: 'fa-solid fa-shield-halved',
         metrics: [
           { label: t('showstopper.Stats.DamageDealt'), value: fDealt.text, tooltip: dealtTip, toneClass: '' },
-          { label: t('showstopper.Stats.Taken'), value: fTaken.text, tooltip: fTaken.tip, toneClass: '' },
-          { label: t('showstopper.Stats.HealingReceived'), value: fHealRecv.text, tooltip: fHealRecv.tip, toneClass: (heal.received || 0) > 0 ? 'ss-st-tone-heal' : '' },
-          { label: t('showstopper.Stats.HealingGiven'), value: fHealGiven.text, tooltip: fHealGiven.tip, toneClass: (heal.given || 0) > 0 ? 'ss-st-tone-heal' : '' },
+          { label: t('showstopper.Stats.Taken'), value: fTaken.text, tooltip: takenTip, toneClass: '' },
+          { label: t('showstopper.Stats.HealingReceived'), value: fHealRecv.text, tooltip: healRecvTip, toneClass: (heal.received || 0) > 0 ? 'ss-st-tone-heal' : '' },
+          { label: t('showstopper.Stats.HealingGiven'), value: fHealGiven.text, tooltip: healGivenTip, toneClass: (heal.given || 0) > 0 ? 'ss-st-tone-heal' : '' },
           ...((dmg.downs || 0) > 0 ? [{ label: t('showstopper.Stats.Downs'), value: this.#fmtExact(dmg.downs), tooltip: '', toneClass: 'ss-st-tone-fail' }] : [])
         ]
       },
@@ -484,15 +554,20 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         title: t('showstopper.Stats.SectionSaves'),
         icon: 'fa-solid fa-dice-d20',
         metrics: [
-          { label: t('DND5E.SAVE.Title.other'), value: ss.total ? `${ss.successes}/${ss.total}` : '\u2014', tooltip: '', toneClass: '' },
-          { label: t('showstopper.Stats.Concentration'), value: conc.total ? `${conc.successes}/${conc.total}` : '\u2014', tooltip: '', toneClass: '' },
+          { label: t('DND5E.SAVE.Title.other'), value: ss.total ? `${ss.successes}/${ss.total}` : '-', tooltip: '', toneClass: '' },
+          {
+            label: t('showstopper.Stats.Concentration'),
+            value: conc.total ? `${conc.successes}/${conc.total}` : '-',
+            tooltip: (conc.broken || 0) > 0 ? `${t('showstopper.Stats.ConcBroken')} ${conc.broken}` : '',
+            toneClass: ''
+          },
           {
             label: t('DND5E.DeathSave'),
-            value: ds.total ? `${ds.successes}/${ds.total}` : '\u2014',
+            value: ds.total ? `${ds.successes}/${ds.total}` : '-',
             tooltip: ds.critSuccess || ds.critFail
               ? [
-                  ds.critSuccess ? `${t('showstopper.Stats.CritSave')}: ${ds.critSuccess}` : '',
-                  ds.critFail ? `${t('showstopper.Stats.CritFail')}: ${ds.critFail}` : ''
+                  ds.critSuccess ? `${t('showstopper.Stats.CritSave')} ${ds.critSuccess}` : '',
+                  ds.critFail ? `${t('showstopper.Stats.CritFail')} ${ds.critFail}` : ''
                 ].filter(Boolean).join(' · ')
               : '',
             toneClass: ''
@@ -500,7 +575,11 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
           {
             label: `${t('showstopper.Stats.Nat20')} / ${t('showstopper.Stats.Nat1')}`,
             value: `${s.nat20 || 0} / ${s.nat1 || 0}`,
-            tooltip: '',
+            tooltip: [
+              (dice.d20Count || 0) > 0 ? `${t('showstopper.Stats.AvgD20')} ${RollStats._avg(dice.d20Sum || 0, dice.d20Count)}` : '',
+              (dice.clutchSuccesses || 0) > 0 ? `${t('showstopper.Stats.Clutch')} ${dice.clutchSuccesses}` : '',
+              (dice.nearFails || 0) > 0 ? `${t('showstopper.Stats.NearFails')} ${dice.nearFails}` : ''
+            ].filter(Boolean).join(' · '),
             toneClass: (s.nat20 || 0) > 0 ? 'ss-st-tone-nat20' : ''
           }
         ]
@@ -516,7 +595,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         name: w.name,
         total: this.#fmtExact(w.total || 0),
         crits: this.#fmtExact(w.crits || 0),
-        damage: w.damage ? fDmg.text : '\u2014',
+        damage: w.damage ? fDmg.text : '-',
         dmgTip: fDmg.tip
       };
     });
@@ -530,8 +609,8 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         const fDmg = this.#fmtStat(v.damage || 0);
         return {
           name,
-          countDisplay: v.count > 0 ? this.#fmtExact(v.count) : '\u2014',
-          dmgDisplay: v.damage > 0 ? fDmg.text : '\u2014',
+          countDisplay: v.count > 0 ? this.#fmtExact(v.count) : '-',
+          dmgDisplay: v.damage > 0 ? fDmg.text : '-',
           dmgTip: fDmg.tip
         };
       });
@@ -582,7 +661,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       .map(([sk, v]) => ({
         label: RollStats._locSkill(sk),
         total: this.#fmtExact(v.total),
-        best: v.best || '\u2014'
+        best: v.best || '-'
       }));
 
     const saves = (Object.entries(s.checks?.save || {}) as [string, any][])
@@ -600,15 +679,309 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       otherChecks.push({
         label: RollStats._locTool(tl),
         total: this.#fmtExact(v.total),
-        best: v.best || '\u2014'
+        best: v.best || '-'
       });
     }
     if ((s.checks?.abilityCheck?.total || 0) > 0) {
       otherChecks.push({
         label: t('showstopper.Stats.AbilityChecks'),
         total: this.#fmtExact(s.checks.abilityCheck.total),
-        best: s.checks.abilityCheck.best || '\u2014'
+        best: s.checks.abilityCheck.best || '-'
       });
+    }
+
+    // Combat telemetry breakdown
+    const combatFacts: { label: string; value: string }[] = [];
+    if ((init.total || 0) > 0) {
+      combatFacts.push({
+        label: t('showstopper.Stats.Initiative'),
+        value: `${RollStats._avg(init.sum || 0, init.total)} (${t('showstopper.Stats.Best')} ${this.#fmtExact(init.best || 0)})`
+      });
+    }
+    if ((combat.turns || 0) > 0) {
+      const avgSec = (combat.turnTimeMs || 0) > 0 ? Math.round((combat.turnTimeMs / combat.turns) / 1000) : 0;
+      const sUnit = t('showstopper.Stats.SecondsShort', 's');
+      combatFacts.push({
+        label: t('showstopper.Stats.CombatTurns'),
+        value: avgSec > 0 ? `${this.#fmtExact(combat.turns)} (${avgSec}${sUnit})` : this.#fmtExact(combat.turns)
+      });
+    }
+    if ((combat.distanceMoved || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.DistanceMoved'), value: this.#fmtExact(combat.distanceMoved) });
+    }
+    if ((combat.finishers || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.Finishers'), value: this.#fmtExact(combat.finishers) });
+    }
+    if ((combat.bossKills || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.BossKills'), value: this.#fmtExact(combat.bossKills) });
+    }
+    if ((combat.firstBloods || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.FirstBloods'), value: this.#fmtExact(combat.firstBloods) });
+    }
+    if ((combat.multiKills || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.MultiKills'), value: this.#fmtExact(combat.multiKills) });
+    }
+    if ((combat.assists || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.Assists'), value: this.#fmtExact(combat.assists) });
+    }
+    if ((dmg.overkill || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.Overkill'), value: this.#fmtExact(dmg.overkill) });
+    }
+    if ((dmg.mitigated || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.Mitigated'), value: this.#fmtExact(dmg.mitigated) });
+    }
+    if ((dmg.dodged || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.Dodged'), value: this.#fmtExact(dmg.dodged) });
+    }
+    if ((dmg.friendlyFire || 0) > 0) {
+      combatFacts.push({ label: t('showstopper.Stats.FriendlyFire'), value: this.#fmtExact(dmg.friendlyFire) });
+    }
+    if ((streaks.bestHit || 0) >= 2) {
+      combatFacts.push({ label: t('showstopper.Stats.BestHitStreak'), value: this.#fmtExact(streaks.bestHit) });
+    }
+    if ((streaks.bestCrit || 0) >= 2) {
+      combatFacts.push({ label: t('showstopper.Stats.BestCritStreak'), value: this.#fmtExact(streaks.bestCrit) });
+    }
+
+    // Conditions & actions breakdown
+    const activityFacts: { label: string; value: string }[] = [];
+    if ((conds.inflictedTotal || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.ConditionsInflicted'), value: this.#fmtExact(conds.inflictedTotal) });
+    }
+    if ((conds.receivedTotal || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.ConditionsReceived'), value: this.#fmtExact(conds.receivedTotal) });
+    }
+    if ((conds.buffsGiven || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.BuffsGiven'), value: this.#fmtExact(conds.buffsGiven) });
+    }
+    if ((heal.revives || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.Revives'), value: this.#fmtExact(heal.revives) });
+    }
+    if ((actions.reactions || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.Reactions'), value: this.#fmtExact(actions.reactions) });
+    }
+    if ((actions.bonusActions || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.BonusActions'), value: this.#fmtExact(actions.bonusActions) });
+    }
+    if ((actions.potions || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.Potions'), value: this.#fmtExact(actions.potions) });
+    }
+    if ((actions.scrolls || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.Scrolls'), value: this.#fmtExact(actions.scrolls) });
+    }
+    if ((actions.consumables || 0) > 0 && (actions.consumables > ((actions.potions || 0) + (actions.scrolls || 0)))) {
+      activityFacts.push({ label: t('showstopper.Stats.Consumables'), value: this.#fmtExact(actions.consumables) });
+    }
+    if ((actions.features || 0) > 0) {
+      activityFacts.push({ label: t('showstopper.Stats.Features'), value: this.#fmtExact(actions.features) });
+    }
+    if ((actions.shortRests || 0) > 0 || (actions.longRests || 0) > 0) {
+      activityFacts.push({
+        label: t('showstopper.Stats.Rests'),
+        value: `${this.#fmtExact(actions.shortRests || 0)} / ${this.#fmtExact(actions.longRests || 0)}`
+      });
+    }
+
+    // Team synergy, dice karma & drama breakdown (only rendered when non-empty)
+    const synergyDramaFacts: { label: string; value: string; tooltip: string; toneClass: string }[] = [];
+    if ((syn.clutchAdvGiven || 0) > 0) {
+      const dmgSuffix = t('showstopper.Stats.DamageUnits', 'dmg');
+      const dmgPart = (syn.clutchAdvDamage || 0) > 0 ? ` (${this.#fmtExact(syn.clutchAdvDamage)} ${dmgSuffix})` : '';
+      const tip = (syn.clutchAdvCrits || 0) > 0
+        ? `${t('showstopper.Stats.ClutchAdvCrits')} ${this.#fmtExact(syn.clutchAdvCrits)}`
+        : '';
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.ClutchAdvGiven'),
+        value: `${this.#fmtExact(syn.clutchAdvGiven)}${dmgPart}`,
+        tooltip: tip,
+        toneClass: 'ss-st-tone-emph'
+      });
+    }
+    const totalBonusSaved = (syn.bonusHitsGiven || 0) + (syn.bonusSavesGiven || 0);
+    if (totalBonusSaved > 0) {
+      const tipParts: string[] = [];
+      if ((syn.bonusHitsGiven || 0) > 0) tipParts.push(`${t('showstopper.Stats.BonusHitsGiven')} ${this.#fmtExact(syn.bonusHitsGiven)}`);
+      if ((syn.bonusSavesGiven || 0) > 0) tipParts.push(`${t('showstopper.Stats.BonusSavesGiven')} ${this.#fmtExact(syn.bonusSavesGiven)}`);
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.BonusRollsSaved'),
+        value: this.#fmtExact(totalBonusSaved),
+        tooltip: tipParts.join(' · '),
+        toneClass: 'ss-st-tone-emph'
+      });
+    }
+    if ((syn.disadvBlocksGiven || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.DisadvBlocksGiven'),
+        value: this.#fmtExact(syn.disadvBlocksGiven),
+        tooltip: '',
+        toneClass: 'ss-st-tone-heal'
+      });
+    }
+    if ((syn.tempHpAbsorbed || 0) > 0 || (syn.tempHpSaves || 0) > 0) {
+      const tip = (syn.tempHpSaves || 0) > 0
+        ? `${t('showstopper.Stats.TempHpSaves')} ${this.#fmtExact(syn.tempHpSaves)}`
+        : '';
+      synergyDramaFacts.push({
+        label: (syn.tempHpAbsorbed || 0) > 0 ? t('showstopper.Stats.TempHpAbsorbed') : t('showstopper.Stats.TempHpSaves'),
+        value: (syn.tempHpAbsorbed || 0) > 0
+          ? `${this.#fmtExact(syn.tempHpAbsorbed)} ${t('showstopper.Stats.HpShort', 'HP')}`
+          : this.#fmtExact(syn.tempHpSaves),
+        tooltip: tip,
+        toneClass: 'ss-st-tone-heal'
+      });
+    }
+    if (syn.pairs && typeof syn.pairs === 'object') {
+      let bestPartnerId = '';
+      let bestPartnerScore = 0;
+      for (const [pId, p] of Object.entries(syn.pairs) as [string, any][]) {
+        if (!p || typeof p !== 'object') continue;
+        const score = (Number(p.revives) || 0) * 10
+          + (Number(p.tempHpSaves) || 0) * 8
+          + (Number(p.clutchAdv) || 0) * 5
+          + (Number(p.disadvBlocks) || 0) * 5
+          + (Number(p.bonusSaves) || 0) * 4
+          + (Number(p.comboKills) || 0) * 4
+          + (Number(p.heals) || 0) * 2
+          + (Number(p.buffs) || 0)
+          + (Number(p.clutchAdvDamage) || 0) / 15;
+        if (score > bestPartnerScore) {
+          bestPartnerScore = score;
+          bestPartnerId = pId;
+        }
+      }
+      if (bestPartnerId && bestPartnerScore > 0) {
+        const partnerName = RollStats._getCharName(bestPartnerId);
+        synergyDramaFacts.push({
+          label: t('showstopper.Stats.TopPartner'),
+          value: partnerName,
+          tooltip: partnerName,
+          toneClass: 'ss-st-tone-emph'
+        });
+      }
+    }
+    if ((dice.doubleNat20 || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.DoubleNat20'),
+        value: this.#fmtExact(dice.doubleNat20),
+        tooltip: '',
+        toneClass: 'ss-st-tone-nat20'
+      });
+    }
+    if ((dice.doubleNat1 || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.DoubleNat1'),
+        value: this.#fmtExact(dice.doubleNat1),
+        tooltip: '',
+        toneClass: 'ss-st-tone-fail'
+      });
+    }
+    if ((dice.stolenCrits || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.StolenCrits'),
+        value: this.#fmtExact(dice.stolenCrits),
+        tooltip: '',
+        toneClass: 'ss-st-tone-fail'
+      });
+    }
+    if ((dice.disadvCrits || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.DisadvCrits'),
+        value: this.#fmtExact(dice.disadvCrits),
+        tooltip: '',
+        toneClass: 'ss-st-tone-crit'
+      });
+    }
+    if ((dice.advTurnedMissToHit || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.AdvTurnedMissToHit'),
+        value: this.#fmtExact(dice.advTurnedMissToHit),
+        tooltip: '',
+        toneClass: ''
+      });
+    }
+    if ((dice.disadvTurnedHitToMiss || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.DisadvTurnedHitToMiss'),
+        value: this.#fmtExact(dice.disadvTurnedHitToMiss),
+        tooltip: '',
+        toneClass: ''
+      });
+    }
+    if ((drama.survivedOnBrink || 0) > 0) {
+      const minHp = Number(drama.minHpSurvived);
+      const minPart = (Number.isFinite(minHp) && minHp > 0 && minHp <= 3)
+        ? ` (${t('showstopper.Stats.MinHpShort')} ${minHp} ${t('showstopper.Stats.HpShort', 'HP')})`
+        : '';
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.SurvivedOnBrink'),
+        value: `${this.#fmtExact(drama.survivedOnBrink)}${minPart}`,
+        tooltip: '',
+        toneClass: 'ss-st-tone-crit'
+      });
+    }
+    if ((drama.survivedTwoDeathFails || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.SurvivedTwoDeathFails'),
+        value: this.#fmtExact(drama.survivedTwoDeathFails),
+        tooltip: '',
+        toneClass: 'ss-st-tone-crit'
+      });
+    }
+    if ((drama.deathCritComeback || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.DeathCritComeback'),
+        value: this.#fmtExact(drama.deathCritComeback),
+        tooltip: '',
+        toneClass: 'ss-st-tone-nat20'
+      });
+    }
+    if ((drama.vendettas || 0) > 0) {
+      synergyDramaFacts.push({
+        label: t('showstopper.Stats.Vendettas'),
+        value: this.#fmtExact(drama.vendettas),
+        tooltip: '',
+        toneClass: 'ss-st-tone-emph'
+      });
+    }
+    if (drama.nemesisBySource && typeof drama.nemesisBySource === 'object') {
+      let topEnemy = '';
+      let topEntry: any = null;
+      let topWeight = 0;
+      for (const [enemyName, entry] of Object.entries(drama.nemesisBySource) as [string, any][]) {
+        if (!entry || typeof entry !== 'object') continue;
+        const w = (Number(entry.downs) || 0) * 1000
+          + (Number(entry.killedByMe) || 0) * 500
+          + (Number(entry.damage) || 0)
+          + (Number(entry.hits) || 0) * 5;
+        if (w > topWeight) {
+          topWeight = w;
+          topEnemy = enemyName;
+          topEntry = entry;
+        }
+      }
+      if (topEnemy && topEntry && topWeight > 0) {
+        const dmgVal = Number(topEntry.damage || 0);
+        const valText = dmgVal > 0
+          ? `${topEnemy} (${this.#fmtExact(dmgVal)} ${t('showstopper.Stats.DamageUnits', 'dmg')})`
+          : topEnemy;
+        synergyDramaFacts.push({
+          label: t('showstopper.Stats.Nemesis'),
+          value: valText,
+          tooltip: valText,
+          toneClass: (topEntry.downs || 0) > 0 ? 'ss-st-tone-fail' : ''
+        });
+      }
+    }
+    if (this.period === 'session') {
+      const records = RollStats.getPersonalRecords(charEntry.id);
+      if (records.length > 0) {
+        synergyDramaFacts.push({
+          label: t('showstopper.Stats.PersonalRecords'),
+          value: this.#fmtExact(records.length),
+          tooltip: '',
+          toneClass: 'ss-st-tone-crit'
+        });
+      }
     }
 
     const hasBreakdowns = weapons.length > 0
@@ -617,13 +990,23 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       || spellLevels.length > 0
       || skills.length > 0
       || saves.length > 0
-      || otherChecks.length > 0;
+      || otherChecks.length > 0
+      || combatFacts.length > 0
+      || activityFacts.length > 0
+      || synergyDramaFacts.length > 0;
 
     return {
       id: charEntry.id,
       name: charEntry.name,
       portrait: charEntry.portrait,
       isPC: charEntry.isPC,
+      isGM: Boolean(game.user?.isGM),
+      partyOverride,
+      partyToggleNext: charEntry.isPC ? 'exclude' : 'include',
+      partyToggleLabel: charEntry.isPC
+        ? t('showstopper.Stats.ExcludeFromParty')
+        : t('showstopper.Stats.IncludeInParty'),
+      partyToggleIcon: charEntry.isPC ? 'fa-solid fa-user-minus' : 'fa-solid fa-user-plus',
       canOpenSheet,
       chips,
       statGroups,
@@ -635,6 +1018,9 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       skills,
       saves,
       otherChecks,
+      combatFacts,
+      activityFacts,
+      synergyDramaFacts,
       labels: {
         weapon: t('TYPES.Item.weapon', 'Weapon'),
         weapons: t('TYPES.Item.weaponPl', t('TYPES.Item.weapon', 'Weapons'))
@@ -664,7 +1050,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     for (const e of entries) {
       if (this.pcOnly && !RollStats._isCharPC(e.actorId)) continue;
       const actorName = RollStats._getCharName(e.actorId);
-      const portrait = RollStats._getCharPortrait(e.actorId);
+      const portrait = RollStats._getCharPortrait(e.actorId) || 'icons/svg/mystery-man.svg';
 
       let rollLabel = '';
       if (e.cat === 'skill') rollLabel = RollStats._locSkill(e.name);
@@ -687,7 +1073,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       else if (e.success === false) badges.push({ tone: 'fail', label: t('showstopper.Stats.Fail') });
 
       const hasTotal = e.total !== undefined && e.total !== null;
-      const totalDisplay = hasTotal ? e.total : (e.result ?? '\u2014');
+      const totalDisplay = hasTotal ? e.total : (e.result ?? '-');
       const d20Sub = (hasTotal && e.result && e.result !== e.total) ? `d20: ${e.result}` : '';
 
       rows.push({
@@ -732,9 +1118,18 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       };
     });
 
+    const partyFilter = RollStats.getPartyFilterMode();
+    const partyFilterOptions = [
+      { value: 'auto', label: t('showstopper.Stats.PartyFilter.Auto'), selected: partyFilter === 'auto' },
+      { value: 'primaryParty', label: t('showstopper.Stats.PartyFilter.PrimaryParty'), selected: partyFilter === 'primaryParty' },
+      { value: 'assignedOnly', label: t('showstopper.Stats.PartyFilter.AssignedOnly'), selected: partyFilter === 'assignedOnly' },
+      { value: 'allOwned', label: t('showstopper.Stats.PartyFilter.AllOwned'), selected: partyFilter === 'allOwned' }
+    ];
+
     return {
       isGM: Boolean(game.user?.isGM),
       statsEnabled: Boolean(game.settings.get(MODULE_ID, 'statsEnabled')),
+      partyFilterOptions,
       isSession: this.period === 'session',
       isAllTime: this.period === 'all',
       sessionDuration: this.#formatSessionDuration(),
@@ -775,6 +1170,15 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         enabledInput.addEventListener('change', async () => {
           if (!game.user?.isGM) return;
           await game.settings.set(MODULE_ID, 'statsEnabled', Boolean(enabledInput.checked));
+        });
+      }
+
+      const partySelect = this.element?.querySelector('.ss-st-party-select');
+      if (partySelect) {
+        partySelect.addEventListener('change', async () => {
+          if (!game.user?.isGM) return;
+          await RollStats.setPartyFilterMode(partySelect.value);
+          this.render({ force: true });
         });
       }
 
@@ -938,6 +1342,43 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
 
   static #onExportSummary(this: StatsApp) {
     RollStats._exportSummaryToChat(this.period, this.pcOnly);
+  }
+
+  static async #onTogglePartyOverride(this: StatsApp, _event: any, target: any) {
+    if (!game.user?.isGM) return;
+    const charId = target?.closest('[data-char]')?.dataset.char || this.selectedCharId;
+    const nextMode = target?.dataset?.mode;
+    if (!charId || (nextMode !== 'include' && nextMode !== 'exclude')) return;
+    const current = RollStats.getPartyOverride(charId);
+    const resolved = current && current !== nextMode ? null : nextMode;
+    await RollStats.setPartyOverride(charId, resolved);
+    this.render({ force: true });
+  }
+
+  static async #onPurgeChar(this: StatsApp, _event: any, target: any) {
+    if (!game.user?.isGM) return;
+    const charId = target?.closest('[data-char]')?.dataset.char || this.selectedCharId;
+    if (!charId) return;
+    const confirmed = await foundry.applications.api.DialogV2.confirm({
+      window: { title: 'showstopper.Stats.ConfirmPurgeCharTitle', icon: 'fa-solid fa-trash-can' },
+      content: `<p class="ss-dialog-text">${tf('showstopper.Stats.ConfirmPurgeCharContent', { name: RollStats._esc(RollStats._getCharName(charId)) })}</p>`
+    });
+    if (!confirmed) return;
+    await RollStats.purgeActorStats(charId);
+    if (this.selectedCharId === charId) this.selectedCharId = null;
+    this.render({ force: true });
+  }
+
+  static async #onPurgeNonParty(this: StatsApp) {
+    if (!game.user?.isGM) return;
+    const confirmed = await foundry.applications.api.DialogV2.confirm({
+      window: { title: 'showstopper.Stats.ConfirmPurgeNonPartyTitle', icon: 'fa-solid fa-broom' },
+      content: `<p class="ss-dialog-text">${t('showstopper.Stats.ConfirmPurgeNonPartyContent')}</p>`
+    });
+    if (!confirmed) return;
+    const count = await RollStats.purgeNonPartyStats();
+    ui.notifications?.info?.(tf('showstopper.Stats.PurgeNonPartyDone', { count: String(count) }));
+    this.render({ force: true });
   }
 
   static async #onNewSession(this: StatsApp) {

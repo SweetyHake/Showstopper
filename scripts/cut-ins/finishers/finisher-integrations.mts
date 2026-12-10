@@ -246,6 +246,9 @@ export function splatterSplash(token, { size = 2, color = null } = {}) {
 export function sequencerShake({ duration = 500, strength = 20 } = {}) {
   if (!hasSequencer()) return false;
   try {
+    if (canvas?.photosensitiveMode === true || game?.settings?.get?.('core', 'photosensitiveMode') === true) return false;
+  } catch { /* ignore */ }
+  try {
     new Sequence().canvasPan().shake({ duration, strength }).play({ local: true });
     return true;
   } catch {

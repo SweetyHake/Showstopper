@@ -19,6 +19,11 @@ import { MODULE_ID } from '../config.mjs';
 import { hashStr, mintSeed, Rng } from './rng.mjs';
 import { parseColor, toHex8, mixHex } from './colors.mjs';
 import { sceneWeatherInfo } from './util.mjs';
+import {
+  WARP_FLOATS,
+  getTextureVideoElement,
+  sampleVideoMotionWarp
+} from './video-motion.mjs';
 
 const STAMP_POOL_COUNT = 20;
 const STAMP_DIM = 448;
@@ -569,14 +574,35 @@ uniform sampler2D uCoat2;
 uniform vec3 uPigment;
 uniform float uCoatOpacity;
 uniform float uSeverity;
+uniform vec4 uWarpRect;
+uniform vec2 uWarp[16];
 
 void main() {
   vec2 mapUv = (uMapMatrix * vec3(vTextureCoord, 1.0)).xy;
   float inside = step(uClipRect.x, mapUv.x) * step(mapUv.x, uClipRect.z)
                * step(uClipRect.y, mapUv.y) * step(mapUv.y, uClipRect.w);
 
+  // Smooth 4x4 bilinear warp mapped onto the tight character silhouette box (uWarpRect).
+  // Zero for static tokens; tracks sub-pixel animated video motion with 0 extra texture taps.
+  vec2 boxUv = clamp((mapUv - uWarpRect.xy) * uWarpRect.zw, 0.0, 1.0);
+  float gx = clamp((boxUv.x - 0.14) * 4.1666667, 0.0, 3.0);
+  float gy = clamp((boxUv.y - 0.14) * 4.1666667, 0.0, 3.0);
+  float wx0 = clamp(1.0 - gx, 0.0, 1.0);
+  float wx1 = max(0.0, 1.0 - abs(gx - 1.0));
+  float wx2 = max(0.0, 1.0 - abs(gx - 2.0));
+  float wx3 = clamp(gx - 2.0, 0.0, 1.0);
+  float wy0 = clamp(1.0 - gy, 0.0, 1.0);
+  float wy1 = max(0.0, 1.0 - abs(gy - 1.0));
+  float wy2 = max(0.0, 1.0 - abs(gy - 2.0));
+  float wy3 = clamp(gy - 2.0, 0.0, 1.0);
+  vec2 wRow0 = uWarp[0]  * wx0 + uWarp[1]  * wx1 + uWarp[2]  * wx2 + uWarp[3]  * wx3;
+  vec2 wRow1 = uWarp[4]  * wx0 + uWarp[5]  * wx1 + uWarp[6]  * wx2 + uWarp[7]  * wx3;
+  vec2 wRow2 = uWarp[8]  * wx0 + uWarp[9]  * wx1 + uWarp[10] * wx2 + uWarp[11] * wx3;
+  vec2 wRow3 = uWarp[12] * wx0 + uWarp[13] * wx1 + uWarp[14] * wx2 + uWarp[15] * wx3;
+  vec2 warpShift = wRow0 * wy0 + wRow1 * wy1 + wRow2 * wy2 + wRow3 * wy3;
+
   vec4 portrait = texture2D(uSampler, clamp(vTextureCoord, inputClamp.xy, inputClamp.zw));
-  vec2 uv = clamp(mapUv, 0.0, 1.0);
+  vec2 uv = clamp(mapUv - warpShift, 0.0, 1.0);
   vec3 c0 = texture2D(uCoat0, uv).rgb;
   vec3 c1 = texture2D(uCoat1, uv).rgb;
   vec2 c2 = texture2D(uCoat2, uv).rg;
@@ -636,7 +662,9 @@ function getWoundCoatFilterClass(): any {
         uCoat2: triplet.coat2,
         uPigment: new Float32Array([0.66, 0.06, 0.09]),
         uCoatOpacity: DEFAULT_BLOOD_OPACITY,
-        uSeverity: 0
+        uSeverity: 0,
+        uWarpRect: new Float32Array([0, 0, 1, 1]),
+        uWarp: new Float32Array(WARP_FLOATS)
       });
       this.targetSprite = sprite;
       this.padding = 0;
@@ -692,9 +720,12 @@ class WoundCoatSprite extends PIXI.Sprite {
   declare geomSignature: string;
   declare activeSpanKey: number;
   declare activeSeedId: string;
+  declare _videoEl: any;
+  declare _hasActiveWarp: boolean;
+  declare _lastVideoTime: number;
   declare _tickStep: () => void;
 
-  constructor(token: any) {
+  constructor(token: any, seedOverride?: string) {
     super(PIXI.Texture.EMPTY);
     this.name = 'ssWoundCoat';
     this.eventMode = 'none';
@@ -706,8 +737,11 @@ class WoundCoatSprite extends PIXI.Sprite {
     this.goalSeverity = 0;
     this._activeRate = TRANSITION_RATE_PER_SEC;
     this.geomSignature = '';
+    this._videoEl = null;
+    this._hasActiveWarp = false;
+    this._lastVideoTime = -1;
 
-    const seedId = getTokenBloodSeed(token);
+    const seedId = seedOverride || getTokenBloodSeed(token);
     const span = computeTokenFocusSpan(token);
     this.activeSeedId = seedId;
     this.activeSpanKey = Math.round(span * 20);
@@ -763,7 +797,8 @@ class WoundCoatSprite extends PIXI.Sprite {
       canvas?.app?.ticker?.remove?.(this._tickStep);
       return;
     }
-    const dtSec = Math.min(Math.max((Number(canvas?.app?.ticker?.deltaMS) || 16.67) / 1000, 0), 0.1);
+    const rawDms = canvas?.app?.ticker?.deltaMS;
+    const dtSec = Math.min(Math.max((Number.isFinite(rawDms) ? rawDms : 16.67) / 1000, 0), 0.1);
     const diff = this.goalSeverity - this.currentSeverity;
     const rate = this._activeRate || (diff < 0 ? WASH_RATE_PER_SEC : TRANSITION_RATE_PER_SEC);
     const maxStep = rate * dtSec;
@@ -784,6 +819,23 @@ class WoundCoatSprite extends PIXI.Sprite {
     }
   }
 
+  _updateVideoWarp(video: any): void {
+    const uniforms = this.coatFilter?.uniforms;
+    const uWarp = uniforms?.uWarp;
+    if (!uWarp) return;
+    const t = Number(video.currentTime);
+    if (this._hasActiveWarp && Number.isFinite(t) && t === this._lastVideoTime) return;
+    const active = sampleVideoMotionWarp(video, uWarp, this.texture, uniforms.uWarpRect);
+    if (active) {
+      this._hasActiveWarp = true;
+      this._lastVideoTime = Number.isFinite(t) ? t : -1;
+    } else if (this._hasActiveWarp) {
+      uWarp.fill(0);
+      this._hasActiveWarp = false;
+      this._lastVideoTime = -1;
+    }
+  }
+
   render(renderer: any): void {
     const hostMesh: any = this.parent;
     const eraseMode = PIXI.BLEND_MODES?.ERASE;
@@ -794,10 +846,19 @@ class WoundCoatSprite extends PIXI.Sprite {
         return;
       }
     }
+    // Catch async texture swaps (e.g. Multiple Rings replacing static art with a video subject)
+    if (hostMesh?.texture && hostMesh.texture !== this.texture && hostMesh.texture.valid) {
+      this.alignWithHostMesh();
+      if (!this.visible) return;
+    }
+    const video = this._videoEl;
+    if (video) {
+      this._updateVideoWarp(video);
+    }
     super.render(renderer);
   }
 
-  alignWithHostMesh(): void {
+  alignWithHostMesh(opts?: { isTransitionTarget?: boolean; seedOverride?: string }): void {
     const token = this.tokenRef;
     const mesh = token?.mesh;
     if (!mesh || mesh.destroyed || this.destroyed) return;
@@ -813,11 +874,21 @@ class WoundCoatSprite extends PIXI.Sprite {
     }
     if (this.texture !== artTex) {
       this.texture = artTex;
+      this._videoEl = getTextureVideoElement(artTex);
+      this._lastVideoTime = -1;
+      if (!this._videoEl && this._hasActiveWarp) {
+        const u = this.coatFilter?.uniforms;
+        u?.uWarp?.fill(0);
+        if (u?.uWarpRect) {
+          u.uWarpRect[0] = 0; u.uWarpRect[1] = 0; u.uWarpRect[2] = 1; u.uWarpRect[3] = 1;
+        }
+        this._hasActiveWarp = false;
+      }
     }
 
     const span = computeTokenFocusSpan(token);
     const spanKey = Math.round(span * 20);
-    const storedSeed = _readStoredBloodSeed(token);
+    const storedSeed = opts?.seedOverride || _readStoredBloodSeed(token);
     const targetSeed = storedSeed || this.activeSeedId;
     if ((spanKey !== this.activeSpanKey || targetSeed !== this.activeSeedId) && this.coatFilter?.uniforms) {
       this.activeSpanKey = spanKey;
@@ -836,13 +907,20 @@ class WoundCoatSprite extends PIXI.Sprite {
     const padX = Number(mesh.paddingX) || 0;
     const padY = Number(mesh.paddingY) || 0;
 
-    const texDoc = token.document?.texture ?? {};
-    const meshMirX = (Number(mesh.scale?.x) || 1) < 0;
-    const meshMirY = (Number(mesh.scale?.y) || 1) < 0;
-    const docMirX = (Number(texDoc.scaleX) || 1) < 0;
-    const docMirY = (Number(texDoc.scaleY) || 1) < 0;
-    const flipX = docMirX !== meshMirX ? -1 : 1;
-    const flipY = docMirY !== meshMirY ? -1 : 1;
+    // Transition target meshes are rendered unflipped into `renderTexture` (Foundry's
+    // `TextureTransitionFilter` projects that snapshot onto the live `token.mesh`, which
+    // already carries any negative document `scaleX`/`scaleY`), so never double-flip them.
+    let flipX = 1;
+    let flipY = 1;
+    if (!opts?.isTransitionTarget) {
+      const texDoc = token.document?.texture ?? {};
+      const meshMirX = (Number(mesh.scale?.x) || 1) < 0;
+      const meshMirY = (Number(mesh.scale?.y) || 1) < 0;
+      const docMirX = (Number(texDoc.scaleX) || 1) < 0;
+      const docMirY = (Number(texDoc.scaleY) || 1) < 0;
+      flipX = docMirX !== meshMirX ? -1 : 1;
+      flipY = docMirY !== meshMirY ? -1 : 1;
+    }
 
     const sig = `${origW}|${origH}|${ax}|${ay}|${ringScaleAdj}|${padX}|${padY}|${flipX}|${flipY}`;
     if (sig !== this.geomSignature) {
@@ -890,6 +968,9 @@ class WoundCoatSprite extends PIXI.Sprite {
   destroy(options?: any): void {
     canvas?.app?.ticker?.remove?.(this._tickStep);
     this.texture = PIXI.Texture.EMPTY;
+    this._videoEl = null;
+    this._hasActiveWarp = false;
+    this._lastVideoTime = -1;
     if (this.coatFilter) {
       try { this.coatFilter.destroy(); } catch { /* noop */ }
       this.coatFilter = null;
@@ -1363,6 +1444,175 @@ function updateAllSceneCoats(): void {
   }
 }
 
+/* ------------------- texture-transition blood preservation ------------------- */
+
+const _patchedTransitionProtos = new WeakSet<object>();
+
+function isTextureTransitionFilter(f: any): boolean {
+  if (!f || typeof f !== 'object') return false;
+  const Cls = (globalThis as any).foundry?.canvas?.rendering?.filters?.TextureTransitionFilter;
+  if (typeof Cls === 'function' && f instanceof Cls) return true;
+  return Boolean(f.uniforms && 'targetTexture' in f.uniforms && 'progress' in f.uniforms);
+}
+
+/**
+ * Preserve the token's bloodied coat across Foundry v14 animated texture transitions
+ * (e.g. Sweety Utilities Appearance Manager switching looks with `{ animate: true }`).
+ *
+ * Core `Token#_handleTransitionChanges` clones the token into a temporary `targetMesh`
+ * that never passes through `drawToken`, baking an unbloodied `renderTexture` for
+ * `TextureTransitionFilter` — causing blood to fade out to 0% during the swap and pop
+ * back in after `redraw`. By attaching a matching `WoundCoatSprite` to `targetMesh`
+ * right after `preAnimate` builds `renderTexture` and re-rendering into that exact
+ * `renderTexture` (preserving Foundry's precomputed bounds), blood transitions smoothly
+ * from the old silhouette onto the new silhouette without disappearing.
+ */
+export function installTransitionBloodPatch(TokenClass?: any): boolean {
+  const candidates = [
+    TokenClass,
+    (globalThis as any).CONFIG?.Token?.objectClass,
+    (globalThis as any).foundry?.canvas?.placeables?.Token
+  ].filter(c => c?.prototype);
+
+  let patchedAny = false;
+  for (const Cls of candidates) {
+    const proto = Cls.prototype;
+    if (_patchedTransitionProtos.has(proto)) continue;
+    if (!Object.prototype.hasOwnProperty.call(proto, '_prepareAnimation') && Cls !== candidates[candidates.length - 1]) {
+      continue;
+    }
+    const origPrepare = proto._prepareAnimation;
+    if (typeof origPrepare !== 'function') continue;
+
+    _patchedTransitionProtos.add(proto);
+    patchedAny = true;
+
+    proto._prepareAnimation = function (from: any, changes: any, context: any, options: any = {}) {
+      const preList = Array.isArray(context?.preAnimate) ? context.preAnimate : null;
+      const preLenBefore = preList ? preList.length : 0;
+      const prevFilters = Array.isArray(this?.mesh?.filters) ? new Set(this.mesh.filters) : null;
+
+      const attrs = origPrepare.call(this, from, changes, context, options);
+
+      if (!preList || preList.length <= preLenBefore || !this?.mesh || this.destroyed) {
+        return attrs;
+      }
+
+      const textureChanged = Boolean(changes && ('texture' in changes) && changes.texture && ('src' in changes.texture));
+      const ringEnabled = Boolean(this.document?.ring?.enabled);
+      const subjectChanged = Boolean(
+        ringEnabled && changes && ('ring' in changes) && changes.ring?.subject && ('texture' in changes.ring.subject)
+      );
+      if (!textureChanged && !subjectChanged) return attrs;
+
+      const allowed = isOverlaySettingEnabled()
+        && !this.document?.hidden
+        && !hasExternalTokenBlood();
+      const severity = allowed ? getTokenBlood(this) : 0;
+      if (!(severity > 0.002)) return attrs;
+
+      const meshFilters = Array.isArray(this.mesh.filters) ? this.mesh.filters : [];
+      const transitionFilter = meshFilters.find((f: any) => (!prevFilters || !prevFilters.has(f)) && isTextureTransitionFilter(f));
+      if (!transitionFilter) return attrs;
+
+      const sourceToken = this;
+      const sourceDoc = sourceToken.document;
+      const docId = sourceDoc?.id;
+      const sourceSeed = getTokenBloodSeed(sourceToken);
+      const sourcePigment = resolvePigmentForToken(sourceToken);
+      const addedPre = preList.splice(preLenBefore);
+
+      let cancelled = false;
+      let targetCoat: WoundCoatSprite | null = null;
+
+      preList.push(async (ctx: any) => {
+        let capturedTargetToken: any = null;
+        // `Token.#prepareTargetToken` uses `this.document.clone()` (no `keepId`), so the
+        // temporary clone has `document.id === null` while preserving `actorId`/`name`.
+        const onCreateTokenMesh = (tok: any) => {
+          if (!tok || tok === sourceToken) return;
+          const td = tok.document;
+          if (td && td.id !== null && td.id !== undefined && docId !== undefined && td.id !== docId) return;
+          if (td && sourceDoc) {
+            if (sourceDoc.actorId !== undefined && td.actorId !== sourceDoc.actorId) return;
+            if (sourceDoc.name !== undefined && td.name !== sourceDoc.name) return;
+          }
+          capturedTargetToken = tok;
+        };
+        const hookId = typeof Hooks?.on === 'function'
+          ? Hooks.on('createTokenMesh', onCreateTokenMesh)
+          : null;
+
+        try {
+          await Promise.all(addedPre.map((fn: any) => fn(ctx)));
+        } finally {
+          if (hookId !== null && typeof Hooks?.off === 'function') {
+            Hooks.off('createTokenMesh', hookId);
+          }
+        }
+
+        if (cancelled || sourceToken.destroyed) return;
+
+        // Re-align source coat in case `Token.#updatePadding` adjusted `sourceToken.mesh.paddingX/Y`
+        try { _activeCoats.get(sourceToken)?.alignWithHostMesh(); } catch { /* noop */ }
+
+        const targetToken = capturedTargetToken;
+        const targetMesh = targetToken?.mesh;
+        const renderTexture = transitionFilter.uniforms?.targetTexture;
+        const renderer = canvas?.app?.renderer;
+        if (!targetToken || !targetMesh || targetMesh.destroyed || !renderTexture || renderTexture.valid === false || !renderer) {
+          return;
+        }
+
+        try {
+          const liveSeverity = isOverlaySettingEnabled() && !sourceToken.document?.hidden && !hasExternalTokenBlood()
+            ? getTokenBlood(sourceToken)
+            : 0;
+          if (!(liveSeverity > 0.002)) return;
+
+          const coat = new WoundCoatSprite(targetToken, sourceSeed);
+          if (coat.coatFilter && Number.isFinite(Number(renderTexture.resolution)) && Number(renderTexture.resolution) > 0) {
+            coat.coatFilter.resolution = Number(renderTexture.resolution);
+          }
+          coat.updatePigment(sourcePigment);
+          coat.alignWithHostMesh({ isTransitionTarget: true, seedOverride: sourceSeed });
+          coat.driveSeverity(liveSeverity, false);
+          if (!coat.visible) {
+            coat.destroy({ children: true });
+            return;
+          }
+          targetCoat = coat;
+          // Re-render `targetMesh` (with `targetCoat` attached) into the EXISTING `renderTexture`
+          // so its dimensions/framing remain byte-identical to what Foundry computed before adding
+          // children; any `context.onAnimate` ring-effect re-renders will also include `targetCoat`.
+          renderer.render(targetMesh, { renderTexture, clear: true });
+        } catch {
+          if (targetCoat && !targetCoat.destroyed) {
+            try { targetCoat.destroy({ children: true }); } catch { /* noop */ }
+          }
+          targetCoat = null;
+        }
+      });
+
+      if (Array.isArray(context?.postAnimate)) {
+        context.postAnimate.push(async () => {
+          cancelled = true;
+          await Promise.resolve();
+          if (targetCoat && !targetCoat.destroyed) {
+            try { targetCoat.destroy({ children: true }); } catch { /* noop */ }
+          }
+          targetCoat = null;
+          // Foundry resets `this.mesh.padding = 0` in its own `postAnimate`; re-sync `uClipRect`.
+          try { _activeCoats.get(sourceToken)?.alignWithHostMesh(); } catch { /* noop */ }
+        });
+      }
+
+      return attrs;
+    };
+  }
+  return patchedAny;
+}
+
 /* -------------------------------- public contract -------------------------------- */
 
 export function syncBloodiedAll(): void {
@@ -1370,6 +1620,7 @@ export function syncBloodiedAll(): void {
 }
 
 export function registerBloodiedOverlay(): void {
+  installTransitionBloodPatch();
   Hooks.on('canvasReady', () => updateAllSceneCoats());
   Hooks.on('drawToken', (token: any) => updateTokenWoundCoat(token, { animate: false }));
   Hooks.on('refreshToken', (token: any) => _activeCoats.get(token)?.alignWithHostMesh());

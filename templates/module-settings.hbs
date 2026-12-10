@@ -1,4 +1,5 @@
 <div class="effect-settings-form">
+  <div class="effect-settings-body">
   <fieldset class="settings-fieldset">
     <legend>
       <i class="fas fa-sliders-h" aria-hidden="true"></i>
@@ -46,6 +47,42 @@
       <p class="field-hint">{{localize "showstopper.Settings.SpeakingShake.Hint"}}</p>
     </div>
   </fieldset>
+
+  <fieldset class="settings-fieldset">
+    <legend>
+      <i class="fas fa-hand" aria-hidden="true"></i>
+      {{localize "showstopper.Settings.Fieldset.Requests"}}
+    </legend>
+
+    {{#if isGM}}
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.Settings.RequestsEnabled.Name"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="requestsEnabled" {{checked requestsEnabled}}>
+      </div>
+      <p class="field-hint">{{localize "showstopper.Settings.RequestsEnabled.Hint"}}</p>
+    </div>
+    {{/if}}
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.Settings.RequestsSound.Name"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="requestsSound" {{checked requestsSound}}>
+      </div>
+      <p class="field-hint">{{localize "showstopper.Settings.RequestsSound.Hint"}}</p>
+    </div>
+
+    {{#if isGM}}
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.Settings.RequestsChatAnnounce.Name"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="requestsChatAnnounce" {{checked requestsChatAnnounce}}>
+      </div>
+      <p class="field-hint">{{localize "showstopper.Settings.RequestsChatAnnounce.Hint"}}</p>
+    </div>
+    {{/if}}
+  </fieldset>
+  </div>
 
   <footer class="form-footer">
     <button type="submit" class="form-btn btn-primary">

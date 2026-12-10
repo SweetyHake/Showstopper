@@ -1,0 +1,1570 @@
+import { registerAPI } from "../core/runtime.mjs";
+import { emitGM, emitRaw, registerRawHandler } from "../core/socket-manager.mjs";
+import { getTimeScale } from "../core/time-dilation.mjs";
+import { PEEK_PASSABLE_THRESHOLD, clearDoorPeek, getDoorOpenThreshold, hasAnyRestriction, isAnimatedDoor, isDoorLightingEnabled, registerPeekBridge, syncDoorPeek } from "./door-lighting.mjs";
+/* ─── Configuration & Constants ─── */
+const MODULE_ID = "showstopper";
+const SK = "doorPeek";
+const FLAG_KEY = "doorPeek";
+const NET_NS = "door-peek";
+const COMMIT_NS = "door-peek-commit";
+const DEFAULTS = {
+    enabled: true,
+    requireAlt: false
+};
+const DEFAULT_DURATION_MS = 750;
+const NORMAL_STEP = 0.10;
+const FINE_STEP = 0.035;
+const SNAP_EPS = 0.025;
+const BOUNDARY_EPS = 0.005;
+const SETTLE_EPS = 0.0015;
+const MAX_FRAME_DT = 0.05;
+const SPRING_OMEGA = 18;
+const CLICK_OMEGA = 10;
+const HOVER_DWELL_MS = 140;
+const ZOOM_GUARD_MS = 350;
+const ACTIVE_SCROLL_GRACE_MS = 700;
+const COMMIT_DEBOUNCE_MS = 380;
+const NET_THROTTLE_MS = 40;
+const CREAK_COOLDOWN_MS = 340;
+const CREAK_MIN_DELTA = 0.045;
+const LOCKED_TEST_COOLDOWN_MS = 700;
+const RING_HOLD_MS = 750;
+const RING_FADE_MS = 450;
+const COLOR_PEEK = 0xd0b8a3;
+const COLOR_PASSABLE = 0xff5500;
+const COLOR_TRACK = 0x000000;
+let _enabled = DEFAULTS.enabled;
+let _requireAlt = DEFAULTS.requireAlt;
+let _patched = false;
+let _tickerAttached = false;
+let _wheelAttachedView = null;
+let _hoveredControl = null;
+let _hoverEnteredAt = 0;
+let _lastCanvasZoomAt = 0;
+let _activeScrollWallId = null;
+let _lastDoorScrollAt = 0;
+let _lastLockedTestAt = 0;
+let _localSeq = 0;
+let _lastTickMs = 0;
+const _entries = new Map();
+const _remoteSeq = new Map();
+const _soundTimers = new Set();
+const _suppressNativeAnimateIds = new Set();
+function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+}
+function nowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+}
+function readEnabled() {
+    try {
+        return Boolean(game.settings.get(MODULE_ID, `${SK}.enabled`));
+    }
+    catch {
+        return DEFAULTS.enabled;
+    }
+}
+function readRequireAlt() {
+    try {
+        return Boolean(game.settings.get(MODULE_ID, `${SK}.requireAlt`));
+    }
+    catch {
+        return DEFAULTS.requireAlt;
+    }
+}
+function syncCache() {
+    _enabled = readEnabled();
+    _requireAlt = readRequireAlt();
+}
+function isFeatureActive() {
+    return Boolean(_enabled && isDoorLightingEnabled());
+}
+function readSavedFlag(doc) {
+    if (!doc || doc.ds === CONST.WALL_DOOR_STATES?.LOCKED)
+        return null;
+    const val = doc.getFlag?.(MODULE_ID, FLAG_KEY);
+    if (typeof val === "number" && Number.isFinite(val) && val > 0.005 && val < 0.995) {
+        return val;
+    }
+    return null;
+}
+function getDoorDurationMs(doc) {
+    const raw = Number(doc?.animation?.duration);
+    if (!Number.isFinite(raw) || raw <= 0)
+        return DEFAULT_DURATION_MS;
+    return clamp(raw, 150, 10000);
+}
+function getDoorStepScale(doc) {
+    const dur = getDoorDurationMs(doc);
+    return clamp(Math.pow(DEFAULT_DURATION_MS / dur, 0.7), 0.22, 2.2);
+}
+function getDoorSpringOmega(doc) {
+    const dur = getDoorDurationMs(doc);
+    return clamp(SPRING_OMEGA * Math.pow(DEFAULT_DURATION_MS / dur, 0.85), 3.0, 32.0);
+}
+function getDoorClickOmega(doc) {
+    const dur = getDoorDurationMs(doc);
+    return clamp(CLICK_OMEGA * (DEFAULT_DURATION_MS / dur), 1.8, 24.0);
+}
+function getDoorCreakCooldownMs(doc) {
+    const dur = getDoorDurationMs(doc);
+    return clamp(CREAK_COOLDOWN_MS * Math.pow(dur / DEFAULT_DURATION_MS, 0.4), 240, 650);
+}
+function hasPositiveStrength(doc) {
+    const raw = doc?.animation?.strength;
+    if (raw === undefined || raw === null)
+        return true;
+    const s = Number(raw);
+    return !Number.isFinite(s) || s > 0;
+}
+function getEffectiveProgress(doc) {
+    if (!doc?.id || !isFeatureActive() || !isAnimatedDoor(doc))
+        return null;
+    if (doc.ds === CONST.WALL_DOOR_STATES?.LOCKED)
+        return null;
+    const entry = _entries.get(doc.id);
+    if (entry) {
+        return (entry.current > 0.005 && entry.current < 0.995) ? entry.current : null;
+    }
+    return readSavedFlag(doc);
+}
+/* ─── DoorMesh Pose Interpolation ─── */
+function terminateNativeDoorAnimation(mesh) {
+    const animId = mesh?.animationId;
+    if (!animId)
+        return;
+    const CA = foundry.canvas?.animation?.CanvasAnimation
+        ?? (typeof CanvasAnimation !== "undefined" ? CanvasAnimation : null);
+    if (!CA)
+        return;
+    const active = CA.animations?.[animId] ?? CA.getAnimation?.(animId);
+    if (active) {
+        try {
+            CA.terminateAnimation(animId);
+        }
+        catch { /* noop */ }
+    }
+}
+function toRgbTuple(val) {
+    const ColorCls = foundry.utils?.Color;
+    if (val && Array.isArray(val.rgb) && val.rgb.length >= 3) {
+        return [val.rgb[0], val.rgb[1], val.rgb[2]];
+    }
+    if (ColorCls?.from) {
+        try {
+            const c = ColorCls.from(val);
+            if (Array.isArray(c?.rgb) && c.rgb.length >= 3) {
+                return [c.rgb[0], c.rgb[1], c.rgb[2]];
+            }
+        }
+        catch { /* fallback below */ }
+    }
+    const n = Number(val) || 0xffffff;
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+function lerpColor(fromVal, toVal, t) {
+    const a = toRgbTuple(fromVal);
+    const b = toRgbTuple(toVal);
+    const r = clamp(a[0] + (b[0] - a[0]) * t, 0, 1);
+    const g = clamp(a[1] + (b[1] - a[1]) * t, 0, 1);
+    const bl = clamp(a[2] + (b[2] - a[2]) * t, 0, 1);
+    const ColorCls = foundry.utils?.Color;
+    if (ColorCls?.fromRGB) {
+        return ColorCls.fromRGB([r, g, bl]);
+    }
+    return (Math.round(r * 255) << 16) | (Math.round(g * 255) << 8) | Math.round(bl * 255);
+}
+function applySingleMeshProgress(mesh, doc, progress) {
+    if (!mesh || mesh.destroyed || !mesh._closedPosition || !mesh._animatedPosition)
+        return;
+    if (typeof mesh._getAnimationAttributes !== "function")
+        return;
+    terminateNativeDoorAnimation(mesh);
+    const p = clamp(progress, 0, 1);
+    let closedAttrs;
+    let openAttrs;
+    try {
+        closedAttrs = mesh._getAnimationAttributes(false) || [];
+        openAttrs = mesh._getAnimationAttributes(true) || [];
+    }
+    catch {
+        return;
+    }
+    for (let i = 0; i < openAttrs.length; i++) {
+        const openAttr = openAttrs[i];
+        if (!openAttr?.parent || !openAttr.attribute)
+            continue;
+        const closedAttr = closedAttrs[i]?.attribute === openAttr.attribute
+            ? closedAttrs[i]
+            : closedAttrs.find((a) => a?.attribute === openAttr.attribute);
+        const fromVal = closedAttr !== undefined
+            ? closedAttr.to
+            : foundry.utils.getProperty(mesh._closedPosition, openAttr.attribute);
+        const toVal = openAttr.to;
+        const isColorAttr = openAttr.attribute === "tint"
+            || Boolean(toVal && typeof toVal === "object" && Array.isArray(toVal.rgb));
+        const nextVal = isColorAttr
+            ? lerpColor(fromVal, toVal, p)
+            : (Number(fromVal) || 0) + ((Number(toVal) || 0) - (Number(fromVal) || 0)) * p;
+        foundry.utils.setProperty(openAttr.parent, openAttr.attribute, nextVal);
+    }
+    // Descending doors keep closed elevation while moving and sink behind scene only when fully open
+    if (doc?.animation?.type === "descend") {
+        if (p >= 0.999) {
+            mesh._animatedPosition.elevation = 0;
+            mesh._animatedPosition.sort = Infinity;
+        }
+        else {
+            mesh._animatedPosition.elevation = mesh._closedPosition.elevation;
+            mesh._animatedPosition.sort = mesh._closedPosition.sort;
+        }
+    }
+    try {
+        mesh.refresh();
+    }
+    catch { /* noop */ }
+}
+function applyDoorMeshesProgress(wall, doc, progress) {
+    if (!wall?.doorMeshes?.size)
+        return;
+    for (const mesh of wall.doorMeshes) {
+        applySingleMeshProgress(mesh, doc, progress);
+    }
+}
+function estimateCurrentProgress(wall, doc) {
+    const existing = _entries.get(doc.id);
+    if (existing)
+        return existing.current;
+    const saved = readSavedFlag(doc);
+    if (saved !== null)
+        return saved;
+    // If the door is mid-flight in a vanilla CanvasAnimation, read its live progress directly
+    const meshes = wall?.doorMeshes?.size ? [...wall.doorMeshes] : [];
+    for (const mesh of meshes) {
+        if (!mesh || mesh.destroyed || !mesh._animatedPosition || !mesh._closedPosition)
+            continue;
+        if (typeof mesh._getAnimationAttributes !== "function")
+            continue;
+        try {
+            const closedAttrs = mesh._getAnimationAttributes(false) || [];
+            const openAttrs = mesh._getAnimationAttributes(true) || [];
+            for (let i = 0; i < openAttrs.length; i++) {
+                const o = openAttrs[i];
+                if (!o?.parent || !o.attribute || o.attribute === "tint")
+                    continue;
+                const c = closedAttrs[i]?.attribute === o.attribute
+                    ? closedAttrs[i]
+                    : closedAttrs.find((a) => a?.attribute === o.attribute);
+                const fromVal = Number(c?.to);
+                const toVal = Number(o.to);
+                const span = toVal - fromVal;
+                if (!Number.isFinite(span) || Math.abs(span) < 1e-4)
+                    continue;
+                const curVal = Number(foundry.utils.getProperty(o.parent, o.attribute));
+                if (!Number.isFinite(curVal))
+                    continue;
+                return clamp((curVal - fromVal) / span, 0, 1);
+            }
+        }
+        catch { /* fallback below */ }
+    }
+    return doc.isOpen ? 1 : 0;
+}
+/* ─── DoorControl Progress Ring (PIXI) ─── */
+function ensureControlRing(control) {
+    if (!control || control.destroyed)
+        return null;
+    let ring = control.__ssPeekRing;
+    if (!ring || ring.destroyed) {
+        ring = new PIXI.Graphics();
+        ring.name = "ss-door-peek-ring";
+        ring.eventMode = "none";
+        ring.visible = false;
+        control.__ssPeekRing = ring;
+        control.addChild(ring);
+    }
+    else if (ring.parent !== control) {
+        control.addChild(ring);
+    }
+    return ring;
+}
+function buildRoundedRectPerimeter(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    const mx = x + w * 0.5;
+    const halfTop = Math.max(0, w * 0.5 - rr);
+    const sideW = Math.max(0, w - 2 * rr);
+    const sideH = Math.max(0, h - 2 * rr);
+    const corner = Math.PI * 0.5 * rr;
+    const segs = [
+        { kind: "line", x0: mx, y0: y, x1: x + w - rr, y1: y, len: halfTop },
+        { kind: "arc", cx: x + w - rr, cy: y + rr, r: rr, a0: -Math.PI * 0.5, a1: 0, len: corner },
+        { kind: "line", x0: x + w, y0: y + rr, x1: x + w, y1: y + h - rr, len: sideH },
+        { kind: "arc", cx: x + w - rr, cy: y + h - rr, r: rr, a0: 0, a1: Math.PI * 0.5, len: corner },
+        { kind: "line", x0: x + w - rr, y0: y + h, x1: x + rr, y1: y + h, len: sideW },
+        { kind: "arc", cx: x + rr, cy: y + h - rr, r: rr, a0: Math.PI * 0.5, a1: Math.PI, len: corner },
+        { kind: "line", x0: x, y0: y + h - rr, x1: x, y1: y + rr, len: sideH },
+        { kind: "arc", cx: x + rr, cy: y + rr, r: rr, a0: Math.PI, a1: Math.PI * 1.5, len: corner },
+        { kind: "line", x0: x + rr, y0: y, x1: mx, y1: y, len: halfTop }
+    ];
+    const total = halfTop * 2 + sideW + sideH * 2 + corner * 4;
+    return { segs, total };
+}
+function strokeRoundedRectProgress(g, segs, length) {
+    if (length <= 0 || !segs.length)
+        return;
+    const first = segs[0];
+    g.moveTo(first.x0, first.y0);
+    let rem = length;
+    for (const seg of segs) {
+        if (rem <= 1e-4)
+            break;
+        if (seg.len <= 1e-4)
+            continue;
+        const t = Math.min(1, rem / seg.len);
+        if (seg.kind === "line") {
+            g.lineTo(seg.x0 + (seg.x1 - seg.x0) * t, seg.y0 + (seg.y1 - seg.y0) * t);
+        }
+        else {
+            g.arc(seg.cx, seg.cy, seg.r, seg.a0, seg.a0 + (seg.a1 - seg.a0) * t);
+        }
+        rem -= seg.len;
+    }
+}
+function samplePerimeterPoint(segs, dist) {
+    let rem = dist;
+    for (const seg of segs) {
+        if (seg.len <= 1e-4)
+            continue;
+        if (rem <= seg.len || seg === segs[segs.length - 1]) {
+            const t = clamp(rem / seg.len, 0, 1);
+            if (seg.kind === "line") {
+                const dx = seg.x1 - seg.x0;
+                const dy = seg.y1 - seg.y0;
+                const inv = 1 / Math.max(1e-4, Math.hypot(dx, dy));
+                // Outward normal for clockwise traversal
+                return { x: seg.x0 + dx * t, y: seg.y0 + dy * t, nx: dy * inv, ny: -dx * inv };
+            }
+            const ang = seg.a0 + (seg.a1 - seg.a0) * t;
+            const cos = Math.cos(ang);
+            const sin = Math.sin(ang);
+            return { x: seg.cx + cos * seg.r, y: seg.cy + sin * seg.r, nx: cos, ny: sin };
+        }
+        rem -= seg.len;
+    }
+    return null;
+}
+function syncControlIconTexture(control) {
+    if (!control || control.destroyed || !control.icon || typeof control._getTexture !== "function")
+        return;
+    try {
+        const tex = control._getTexture();
+        if (tex && control.icon.texture?.baseTexture !== tex.baseTexture) {
+            control.icon.texture = tex;
+        }
+    }
+    catch { /* noop */ }
+}
+function drawControlRing(control, progress, highlight) {
+    if (!control || control.destroyed)
+        return;
+    syncControlIconTexture(control);
+    const p = clamp(progress, 0, 1);
+    const isPartial = p > 0.005 && p < 0.995;
+    const hi = clamp(highlight, 0, 1);
+    if (!isPartial && hi <= 0.01) {
+        const existing = control.__ssPeekRing;
+        if (existing && !existing.destroyed) {
+            existing.clear();
+            existing.visible = false;
+        }
+        return;
+    }
+    const ring = ensureControlRing(control);
+    if (!ring)
+        return;
+    // Match native DoorControl border geometry: drawRoundedRect(-2 * s, -2 * s, 44 * s, 44 * s, 5 * s)
+    const s = canvas?.dimensions?.uiScale || 1;
+    const x = -2 * s;
+    const y = -2 * s;
+    const w = 44 * s;
+    const h = 44 * s;
+    const r = 5 * s;
+    const restAlpha = isPartial ? 0.68 : 0;
+    const alpha = restAlpha + (0.95 - restAlpha) * hi;
+    const openThreshold = getDoorOpenThreshold(control?.wall?.document);
+    const passable = p >= openThreshold;
+    const strokeColor = passable ? COLOR_PASSABLE : COLOR_PEEK;
+    const strokeWidth = (1.6 + 0.6 * hi) * s;
+    ring.clear();
+    ring.visible = true;
+    // Native dark frame track matching DoorControl rounded square
+    ring.lineStyle({ width: (strokeWidth + 1.0 * s), color: COLOR_TRACK, alpha: 0.55 * alpha });
+    ring.drawRoundedRect(x, y, w, h, r);
+    const { segs, total } = buildRoundedRectPerimeter(x, y, w, h, r);
+    // Progress stroke tracing the native rounded square clockwise from top-center
+    if (p > 0.005) {
+        ring.lineStyle({
+            width: strokeWidth,
+            color: strokeColor,
+            alpha,
+            cap: PIXI.LINE_CAP?.ROUND ?? "round",
+            join: PIXI.LINE_JOIN?.ROUND ?? "round"
+        });
+        strokeRoundedRectProgress(ring, segs, total * p);
+    }
+    // Subtle tick on the passable threshold while actively scrolling
+    if (hi > 0.08) {
+        const pt = samplePerimeterPoint(segs, total * openThreshold);
+        if (pt) {
+            const halfTick = 2.2 * s;
+            ring.lineStyle({ width: 1.4 * s, color: 0xf0e6d2, alpha: 0.85 * hi, cap: PIXI.LINE_CAP?.ROUND ?? "round" });
+            ring.moveTo(pt.x - pt.nx * halfTick, pt.y - pt.ny * halfTick);
+            ring.lineTo(pt.x + pt.nx * halfTick, pt.y + pt.ny * halfTick);
+        }
+    }
+}
+function clearControlRing(control) {
+    if (!control || control.destroyed)
+        return;
+    const ring = control.__ssPeekRing;
+    if (ring && !ring.destroyed) {
+        ring.clear();
+        ring.visible = false;
+    }
+    syncControlIconTexture(control);
+}
+/* ─── Localized Creak & Latch Audio ─── */
+function pickDoorSoundSrc(doc, interaction) {
+    const doorSound = CONFIG.Wall?.doorSounds?.[doc?.doorSound];
+    let sounds = doorSound?.[interaction] ?? doorSound?.open ?? doorSound?.close;
+    if (sounds && !Array.isArray(sounds))
+        sounds = [sounds];
+    if (!sounds?.length)
+        return null;
+    return sounds[Math.floor(Math.random() * sounds.length)] ?? null;
+}
+function playPeekAudio(wall, doc, mode, opening = true) {
+    if (!wall || !doc || !canvas?.sounds?.playAtPosition)
+        return;
+    const interaction = mode === "close" ? "close" : (mode === "open" ? "open" : (opening ? "open" : "close"));
+    const src = pickDoorSoundSrc(doc, interaction);
+    if (!src)
+        return;
+    const radius = (wall.soundRadius || ((canvas.dimensions?.distance || 5) * 12)) * (mode === "creak" ? 0.65 : 1.0);
+    const volume = mode === "creak" ? 0.28 : (mode === "close" ? 0.65 : 0.7);
+    const opts = {
+        volume,
+        easing: true,
+        walls: false,
+        gmAlways: true,
+        muffledEffect: { type: "lowpass", intensity: 5 }
+    };
+    if (mode === "creak") {
+        opts.playbackOptions = { fade: 40 };
+    }
+    try {
+        const p = canvas.sounds.playAtPosition(src, wall.center, radius, opts);
+        if (mode === "creak" && p && typeof p.then === "function") {
+            p.then((sound) => {
+                if (!sound)
+                    return;
+                const tFade = setTimeout(() => {
+                    _soundTimers.delete(tFade);
+                    try {
+                        sound.fade?.(0, { duration: 160 });
+                    }
+                    catch { /* noop */ }
+                }, 140);
+                const tStop = setTimeout(() => {
+                    _soundTimers.delete(tStop);
+                    try {
+                        sound.stop?.();
+                    }
+                    catch { /* noop */ }
+                }, 320);
+                _soundTimers.add(tFade);
+                _soundTimers.add(tStop);
+            }).catch(() => { });
+        }
+    }
+    catch { /* non-critical */ }
+}
+/* ─── Entry Management & Ticker ─── */
+function getOrCreateEntry(wall, doc, initialProgress) {
+    let entry = _entries.get(doc.id);
+    if (!entry) {
+        const start = initialProgress !== undefined ? clamp(initialProgress, 0, 1) : estimateCurrentProgress(wall, doc);
+        entry = {
+            wallId: doc.id,
+            doc,
+            wall,
+            current: start,
+            target: start,
+            omega: getDoorSpringOmega(doc),
+            ringActiveUntil: 0,
+            ringFadeStart: 0,
+            commitTimer: null,
+            netTimer: null,
+            lastNetSentAt: 0,
+            lastNetProgress: start,
+            lastSoundAt: 0,
+            lastSoundProgress: start,
+            lastSnowProgress: start,
+            pendingCommit: false,
+            commitSoundMode: "none",
+            localOrigin: false,
+            settled: true,
+            seq: 0
+        };
+        _entries.set(doc.id, entry);
+    }
+    else {
+        entry.doc = doc;
+        if (wall)
+            entry.wall = wall;
+    }
+    return entry;
+}
+function clearEntryTimers(entry) {
+    if (entry.commitTimer) {
+        clearTimeout(entry.commitTimer);
+        entry.commitTimer = null;
+    }
+    if (entry.netTimer) {
+        clearTimeout(entry.netTimer);
+        entry.netTimer = null;
+    }
+}
+function removeEntry(wallId, { clearRing = true } = {}) {
+    const entry = _entries.get(wallId);
+    if (!entry)
+        return;
+    clearEntryTimers(entry);
+    if (clearRing)
+        clearControlRing(entry.wall?.doorControl);
+    _entries.delete(wallId);
+    if (!_entries.size)
+        detachTicker();
+}
+function attachTicker() {
+    if (_tickerAttached || !canvas?.app?.ticker)
+        return;
+    // Run right BEFORE door-lighting (LOW + 0.5) and app.render (LOW) so meshes & lighting sync in the same frame
+    const priority = (PIXI.UPDATE_PRIORITY?.LOW ?? -25) + 0.8;
+    _lastTickMs = nowMs();
+    canvas.app.ticker.add(onTickerFrame, undefined, priority);
+    _tickerAttached = true;
+}
+function detachTicker() {
+    if (!_tickerAttached)
+        return;
+    try {
+        canvas?.app?.ticker?.remove(onTickerFrame);
+    }
+    catch { /* noop */ }
+    _tickerAttached = false;
+}
+function computeRingHighlight(entry, now) {
+    if (entry.ringActiveUntil <= 0)
+        return 0;
+    if (now <= entry.ringActiveUntil)
+        return 1;
+    const elapsed = now - entry.ringActiveUntil;
+    if (elapsed >= RING_FADE_MS) {
+        entry.ringActiveUntil = 0;
+        return 0;
+    }
+    return 1 - elapsed / RING_FADE_MS;
+}
+function onTickerFrame() {
+    if (!_entries.size || !canvas?.ready) {
+        detachTicker();
+        return;
+    }
+    const now = nowMs();
+    const rawDt = Math.min(MAX_FRAME_DT, Math.max(0.001, (now - _lastTickMs) / 1000));
+    _lastTickMs = now;
+    // Door leaf motion follows global time dilation (slow-mo / freeze / speed-up); ring UI stays real-time
+    const timeScale = getTimeScale();
+    const dt = rawDt * (Number.isFinite(timeScale) ? Math.max(0, timeScale) : 1);
+    let anyActive = false;
+    for (const [wallId, entry] of [..._entries.entries()]) {
+        const doc = entry.doc;
+        const wall = entry.wall ?? doc?.object;
+        if (!doc || !wall || wall.destroyed || !isFeatureActive() || !isAnimatedDoor(doc)) {
+            removeEntry(wallId);
+            continue;
+        }
+        entry.wall = wall;
+        const diff = entry.target - entry.current;
+        const moving = Math.abs(diff) > SETTLE_EPS;
+        let poseChanged = false;
+        if (moving) {
+            const alpha = 1 - Math.exp(-entry.omega * dt);
+            entry.current += diff * alpha;
+            if (Math.abs(entry.target - entry.current) <= SETTLE_EPS) {
+                entry.current = entry.target;
+            }
+            poseChanged = true;
+            entry.settled = false;
+            anyActive = true;
+        }
+        else if (!entry.settled) {
+            entry.current = entry.target;
+            poseChanged = true;
+            entry.settled = true;
+        }
+        if (poseChanged) {
+            applyDoorMeshesProgress(wall, doc, entry.current);
+            const snowDelta = Math.abs(entry.current - entry.lastSnowProgress);
+            if (snowDelta >= 0.08 || (entry.settled && snowDelta >= 0.02)) {
+                globalThis.showstopper?.bloodSdk?.notifyDoorProgress?.(doc, entry.lastSnowProgress, entry.current, { live: true, settled: entry.settled });
+                entry.lastSnowProgress = entry.current;
+            }
+            if (hasAnyRestriction(doc)) {
+                if (entry.current > 0.005 && entry.current < 0.995) {
+                    syncDoorPeek(doc, wall, entry.current, { immediate: true, includeSounds: false });
+                }
+                else {
+                    // At exact 0 or 1, hand edge state back to door-lighting (or keep sync until commit completes)
+                    const atOpen = entry.current >= 0.995;
+                    if (Boolean(doc.isOpen) === atOpen) {
+                        clearDoorPeek(doc, wall, { immediate: true, triggerPerception: true });
+                    }
+                    else {
+                        // Keep accurate edges while waiting for debounced ds update so light never flashes
+                        syncDoorPeek(doc, wall, atOpen ? 0.994 : 0.006, { immediate: true, includeSounds: false });
+                    }
+                }
+            }
+        }
+        const highlight = computeRingHighlight(entry, now);
+        if (highlight > 0)
+            anyActive = true;
+        drawControlRing(wall.doorControl, entry.current, highlight);
+        // Finalize entries that settled cleanly at 0 or 1 with no pending commit and finished ring fade
+        const atBoundary = entry.current <= 0.005 || entry.current >= 0.995;
+        if (entry.settled && atBoundary && !entry.pendingCommit && !entry.commitTimer && highlight <= 0) {
+            const wantOpen = entry.current >= 0.995;
+            if (Boolean(doc.isOpen) === wantOpen) {
+                if (hasAnyRestriction(doc)) {
+                    clearDoorPeek(doc, wall, { immediate: false, triggerPerception: true });
+                }
+                removeEntry(wallId, { clearRing: true });
+            }
+        }
+    }
+    if (!anyActive) {
+        detachTicker();
+    }
+}
+/* ─── Networking & Persistence ─── */
+function sendNetworkUpdate(entry, soundMode, opening, omega = SPRING_OMEGA) {
+    const sceneId = canvas?.scene?.id;
+    if (!sceneId)
+        return;
+    const now = nowMs();
+    const dispatch = () => {
+        entry.netTimer = null;
+        entry.lastNetSentAt = nowMs();
+        entry.lastNetProgress = entry.target;
+        entry.seq = ++_localSeq;
+        emitRaw(NET_NS, {
+            sceneId,
+            wallId: entry.wallId,
+            progress: Math.round(entry.target * 1000) / 1000,
+            userId: game.user?.id,
+            seq: entry.seq,
+            soundMode,
+            opening,
+            omega
+        });
+    };
+    if (soundMode !== "none" || (now - entry.lastNetSentAt) >= NET_THROTTLE_MS) {
+        if (entry.netTimer) {
+            clearTimeout(entry.netTimer);
+            entry.netTimer = null;
+        }
+        dispatch();
+    }
+    else if (!entry.netTimer) {
+        const delay = Math.max(8, NET_THROTTLE_MS - (now - entry.lastNetSentAt));
+        entry.netTimer = setTimeout(dispatch, delay);
+    }
+}
+function scheduleCommit(entry, delayMs = COMMIT_DEBOUNCE_MS) {
+    if (!entry.localOrigin)
+        return;
+    entry.pendingCommit = true;
+    if (entry.commitTimer)
+        clearTimeout(entry.commitTimer);
+    entry.commitTimer = setTimeout(() => {
+        entry.commitTimer = null;
+        commitEntryState(entry);
+    }, delayMs);
+}
+async function commitEntryState(entry) {
+    entry.pendingCommit = false;
+    const doc = entry.doc;
+    const sceneId = canvas?.scene?.id;
+    if (!doc?.id || !sceneId)
+        return;
+    const progress = clamp(entry.target, 0, 1);
+    const atClosed = progress <= BOUNDARY_EPS;
+    const atOpen = progress >= (1 - BOUNDARY_EPS);
+    const openThreshold = getDoorOpenThreshold(doc);
+    const states = CONST.WALL_DOOR_STATES;
+    // Play soft latch sound when settling fully closed by scroll
+    if (atClosed && entry.commitSoundMode === "close") {
+        playPeekAudio(entry.wall, doc, "close", false);
+        entry.commitSoundMode = "none";
+    }
+    else if (atOpen && entry.commitSoundMode === "open") {
+        playPeekAudio(entry.wall, doc, "open", true);
+        entry.commitSoundMode = "none";
+    }
+    const hasActiveGM = Boolean(game.users?.some((u) => u.isGM && u.active));
+    if (game.user?.isGM) {
+        await applyWallCommit(sceneId, doc.id, progress, false);
+        return;
+    }
+    if (hasActiveGM) {
+        emitGM(COMMIT_NS, {
+            sceneId,
+            wallId: doc.id,
+            progress: atClosed ? 0 : (atOpen ? 1 : Math.round(progress * 1000) / 1000),
+            userId: game.user?.id
+        });
+        return;
+    }
+    // No GM online: players can still natively commit ds changes (including crossing the open threshold)
+    const wantDs = progress >= openThreshold ? states.OPEN : states.CLOSED;
+    if (doc.ds !== wantDs) {
+        try {
+            await doc.update({ ds: wantDs }, { sound: false, ssDoorPeekCommit: true });
+        }
+        catch { /* noop */ }
+    }
+}
+function resolveWallDoc(sceneId, wallId) {
+    const scene = (sceneId && game.scenes?.get?.(sceneId))
+        ?? ((!sceneId || canvas?.scene?.id === sceneId) ? canvas?.scene : null);
+    const fromScene = scene?.walls?.get?.(wallId);
+    if (fromScene)
+        return fromScene;
+    if ((!sceneId || sceneId === canvas?.scene?.id) && canvas?.walls?.placeables) {
+        const placeable = canvas.walls.placeables.find((w) => w?.id === wallId || w?.document?.id === wallId);
+        if (placeable?.document)
+            return placeable.document;
+    }
+    return null;
+}
+function forEachSceneWallDoc(fn) {
+    const seen = new Set();
+    if (canvas?.scene?.walls) {
+        for (const doc of canvas.scene.walls) {
+            if (!doc?.id)
+                continue;
+            seen.add(doc.id);
+            fn(doc, doc.object);
+        }
+    }
+    if (canvas?.walls?.placeables) {
+        for (const wall of canvas.walls.placeables) {
+            const doc = wall?.document;
+            if (!doc?.id || seen.has(doc.id))
+                continue;
+            seen.add(doc.id);
+            fn(doc, wall);
+        }
+    }
+}
+async function applyWallCommit(sceneId, wallId, progress, clearFlagOnly = false) {
+    const doc = resolveWallDoc(sceneId, wallId);
+    if (!doc || !isAnimatedDoor(doc))
+        return;
+    const states = CONST.WALL_DOOR_STATES;
+    if (doc.ds === states.LOCKED)
+        return;
+    const existingFlag = doc.getFlag?.(MODULE_ID, FLAG_KEY);
+    const updateData = {};
+    const wantDs = progress >= getDoorOpenThreshold(doc) ? states.OPEN : states.CLOSED;
+    if (clearFlagOnly) {
+        if (existingFlag !== undefined) {
+            updateData[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+        }
+    }
+    else if (progress <= BOUNDARY_EPS) {
+        if (existingFlag !== undefined)
+            updateData[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+        if (doc.ds !== states.CLOSED)
+            updateData.ds = states.CLOSED;
+    }
+    else if (progress >= (1 - BOUNDARY_EPS)) {
+        if (existingFlag !== undefined)
+            updateData[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+        if (doc.ds !== states.OPEN)
+            updateData.ds = states.OPEN;
+    }
+    else {
+        const rounded = Math.round(progress * 1000) / 1000;
+        if (existingFlag !== rounded) {
+            updateData[`flags.${MODULE_ID}.${FLAG_KEY}`] = rounded;
+        }
+        if (doc.ds !== wantDs) {
+            updateData.ds = wantDs;
+        }
+    }
+    if (!Object.keys(updateData).length)
+        return;
+    try {
+        await doc.update(updateData, { sound: false, ssDoorPeekCommit: true });
+    }
+    catch (err) {
+        console.warn(`${MODULE_ID} | doorPeek commit failed:`, err);
+    }
+}
+function isPrimaryActiveGM() {
+    if (!game.user?.isGM)
+        return false;
+    const activeGM = game.users?.activeGM;
+    if (activeGM)
+        return activeGM.id === game.user.id;
+    return true;
+}
+function handleRemotePeek(data) {
+    if (!data || !isFeatureActive() || !canvas?.ready)
+        return;
+    if (data.sceneId !== canvas.scene?.id)
+        return;
+    if (data.userId && data.userId === game.user?.id)
+        return;
+    const doc = resolveWallDoc(data.sceneId, data.wallId);
+    const wall = doc?.object ?? canvas?.walls?.placeables?.find?.((w) => w?.id === data.wallId);
+    if (!doc || !wall || !isAnimatedDoor(doc))
+        return;
+    const sender = game.users?.get?.(data.userId);
+    if (!sender?.isGM) {
+        if (game.paused)
+            return;
+        if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED)
+            return;
+        if (doc.door === CONST.WALL_DOOR_TYPES.SECRET)
+            return;
+    }
+    const seqKey = `${data.wallId}:${data.userId || "anon"}`;
+    const prevSeq = _remoteSeq.get(seqKey) ?? 0;
+    if (typeof data.seq === "number" && data.seq <= prevSeq)
+        return;
+    if (typeof data.seq === "number")
+        _remoteSeq.set(seqKey, data.seq);
+    const progress = clamp(Number(data.progress) || 0, 0, 1);
+    const entry = getOrCreateEntry(wall, doc);
+    clearEntryTimers(entry);
+    entry.localOrigin = false;
+    entry.pendingCommit = false;
+    entry.target = progress;
+    entry.omega = Number(data.omega) || SPRING_OMEGA;
+    entry.settled = false;
+    entry.ringActiveUntil = nowMs() + RING_HOLD_MS;
+    if (data.soundMode && data.soundMode !== "none") {
+        playPeekAudio(wall, doc, data.soundMode, Boolean(data.opening));
+    }
+    attachTicker();
+}
+function handleGMCommit(data) {
+    if (!isPrimaryActiveGM() || !data)
+        return;
+    const sender = game.users?.get?.(data.userId);
+    if (!sender)
+        return;
+    const doc = resolveWallDoc(data.sceneId, data.wallId);
+    if (!doc || !isAnimatedDoor(doc))
+        return;
+    if (!sender.isGM) {
+        if (game.paused)
+            return;
+        if (!sender.can?.("WALL_DOORS"))
+            return;
+        if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED)
+            return;
+        if (doc.door === CONST.WALL_DOOR_TYPES.SECRET)
+            return;
+    }
+    applyWallCommit(data.sceneId, data.wallId, Number(data.progress) || 0, Boolean(data.clearFlagOnly));
+}
+/* ─── Wheel Interception & Hit Testing ─── */
+function canControlDoor(control) {
+    if (!control || control.destroyed || !control.visible || !control.parent)
+        return false;
+    const wall = control.wall;
+    const doc = wall?.document;
+    if (!wall || wall.destroyed || wall.isPreview || !doc?.id)
+        return false;
+    if (!isAnimatedDoor(doc) || !hasPositiveStrength(doc))
+        return false;
+    if (!game.user?.can?.("WALL_DOORS"))
+        return false;
+    if (game.paused && !game.user?.isGM)
+        return false;
+    if (doc.door === CONST.WALL_DOOR_TYPES.SECRET && !game.user?.isGM)
+        return false;
+    return true;
+}
+function hitTestDoorControl(clientX, clientY) {
+    const doors = canvas?.controls?.doors?.children;
+    if (!doors?.length || !canvas?.stage)
+        return null;
+    let worldPt = null;
+    if (typeof canvas.canvasCoordinatesFromClient === "function") {
+        const pt = canvas.canvasCoordinatesFromClient({ x: clientX, y: clientY });
+        if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y))
+            worldPt = pt;
+    }
+    if (!worldPt) {
+        const view = canvas.app?.view;
+        if (!view || typeof canvas.stage.worldTransform?.applyInverse !== "function")
+            return null;
+        const rect = view.getBoundingClientRect();
+        worldPt = canvas.stage.worldTransform.applyInverse({ x: clientX - rect.left, y: clientY - rect.top });
+    }
+    if (!worldPt)
+        return null;
+    const s = canvas.dimensions?.uiScale || 1;
+    const pad = 4 * s;
+    for (let i = doors.length - 1; i >= 0; i--) {
+        const ctrl = doors[i];
+        if (!canControlDoor(ctrl))
+            continue;
+        const minX = ctrl.x - 2 * s - pad;
+        const minY = ctrl.y - 2 * s - pad;
+        const maxX = ctrl.x + 42 * s + pad;
+        const maxY = ctrl.y + 42 * s + pad;
+        if (worldPt.x >= minX && worldPt.x <= maxX && worldPt.y >= minY && worldPt.y <= maxY) {
+            return ctrl;
+        }
+    }
+    return null;
+}
+function normalizeWheelMagnitude(event) {
+    const raw = Number(event?.deltaY) || 0;
+    if (!raw)
+        return 0;
+    const scaled = event.deltaMode === 1
+        ? raw / 3
+        : event.deltaMode === 2
+            ? raw * 3
+            : raw / 100;
+    return clamp(Math.abs(scaled), 0.2, 1.5);
+}
+function onCanvasWheelCapture(event) {
+    if (!isFeatureActive() || !canvas?.ready)
+        return;
+    if (event.target !== canvas.app?.view)
+        return;
+    const rawDeltaY = Number(event.deltaY) || 0;
+    if (!rawDeltaY)
+        return;
+    const now = nowMs();
+    // Resolve hovered door control (prefer PIXI hover tracking, fall back to world hit-test)
+    let control = _hoveredControl;
+    if (!canControlDoor(control)) {
+        control = hitTestDoorControl(event.clientX, event.clientY);
+        if (control) {
+            if (_hoveredControl !== control) {
+                _hoveredControl = control;
+                _hoverEnteredAt = now;
+            }
+        }
+        else {
+            return;
+        }
+    }
+    else {
+        // Verify cursor is still over this control in case pointerout was missed
+        const hit = hitTestDoorControl(event.clientX, event.clientY);
+        if (!hit) {
+            _hoveredControl = null;
+            return;
+        }
+        if (hit !== control) {
+            control = hit;
+            _hoveredControl = hit;
+            _hoverEnteredAt = now;
+        }
+    }
+    const wall = control.wall;
+    const doc = wall.document;
+    const isContinuing = _activeScrollWallId === doc.id && (now - _lastDoorScrollAt) < ACTIVE_SCROLL_GRACE_MS;
+    // Guard against accidental door opening while zooming the map or using token rotation modifiers
+    if (!isContinuing) {
+        if (event.ctrlKey || event.metaKey || event.shiftKey)
+            return;
+        if (_requireAlt) {
+            if (!event.altKey)
+                return;
+        }
+        else {
+            if ((now - _lastCanvasZoomAt) < ZOOM_GUARD_MS)
+                return;
+            if (!event.altKey && (now - _hoverEnteredAt) < HOVER_DWELL_MS)
+                return;
+        }
+    }
+    else if (event.ctrlKey || event.metaKey || event.shiftKey) {
+        return;
+    }
+    // Claim wheel event before SmoothCamera / vanilla canvas zoom / SmoothScroll
+    event.__ssDoorPeekClaimed = true;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation?.();
+    const dir = rawDeltaY < 0 ? 1 : -1; // wheel up -> open more, wheel down -> close more
+    // Locked doors cannot be scrolled open; play localized lock rattle on open attempt
+    if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED) {
+        if (dir > 0 && (now - _lastLockedTestAt) >= LOCKED_TEST_COOLDOWN_MS) {
+            _lastLockedTestAt = now;
+            try {
+                wall._playDoorSound("test");
+            }
+            catch { /* noop */ }
+        }
+        return;
+    }
+    _activeScrollWallId = doc.id;
+    _lastDoorScrollAt = now;
+    const entry = getOrCreateEntry(wall, doc);
+    const useFine = !_requireAlt && Boolean(event.altKey);
+    const stepScale = getDoorStepScale(doc);
+    const springOmega = getDoorSpringOmega(doc);
+    const step = (useFine ? FINE_STEP : NORMAL_STEP) * stepScale * normalizeWheelMagnitude(event);
+    const snapEps = Math.min(SNAP_EPS, Math.max(0.008, step * 0.65));
+    let nextTarget = clamp(entry.target + dir * step, 0, 1);
+    if (dir < 0 && nextTarget <= snapEps)
+        nextTarget = 0;
+    else if (dir > 0 && nextTarget >= (1 - snapEps))
+        nextTarget = 1;
+    const prevTarget = entry.target;
+    if (Math.abs(nextTarget - prevTarget) < 1e-6) {
+        if (entry.current > 0.005 && entry.current < 0.995) {
+            entry.ringActiveUntil = now + RING_HOLD_MS;
+            attachTicker();
+        }
+        else if (_entries.has(doc.id) && entry.settled && !entry.pendingCommit && !entry.commitTimer) {
+            removeEntry(doc.id, { clearRing: true });
+        }
+        return;
+    }
+    entry.target = nextTarget;
+    entry.omega = springOmega;
+    entry.localOrigin = true;
+    entry.settled = false;
+    entry.ringActiveUntil = now + RING_HOLD_MS;
+    let soundMode = "none";
+    if (nextTarget === 0 && prevTarget > 0) {
+        entry.commitSoundMode = "close";
+    }
+    else if (nextTarget === 1 && prevTarget < 1) {
+        entry.commitSoundMode = "none";
+    }
+    else {
+        entry.commitSoundMode = "none";
+    }
+    // Soft creak impulse with duration-scaled cooldown and travel threshold
+    const creakCooldown = getDoorCreakCooldownMs(doc);
+    const creakMinDelta = Math.min(CREAK_MIN_DELTA, Math.max(0.012, step * 0.45));
+    if (Math.abs(nextTarget - prevTarget) > 1e-4 &&
+        (now - entry.lastSoundAt) >= creakCooldown &&
+        Math.abs(nextTarget - entry.lastSoundProgress) >= creakMinDelta &&
+        nextTarget > 0 && nextTarget < 1) {
+        entry.lastSoundAt = now;
+        entry.lastSoundProgress = nextTarget;
+        soundMode = "creak";
+        playPeekAudio(wall, doc, "creak", dir > 0);
+    }
+    sendNetworkUpdate(entry, soundMode, dir > 0, springOmega);
+    const openThreshold = getDoorOpenThreshold(doc);
+    const crossesOpenState = Boolean(doc.isOpen) !== (nextTarget >= openThreshold);
+    scheduleCommit(entry, (nextTarget === 0 || nextTarget === 1 || crossesOpenState) ? 220 : COMMIT_DEBOUNCE_MS);
+    attachTicker();
+}
+function onCanvasWheelBubble(event) {
+    if (event.__ssDoorPeekClaimed)
+        return;
+    if (event.target !== canvas?.app?.view)
+        return;
+    if (!event.deltaY)
+        return;
+    _lastCanvasZoomAt = nowMs();
+}
+function attachCanvasWheelListeners() {
+    const view = canvas?.app?.view;
+    if (!view || _wheelAttachedView === view)
+        return;
+    detachCanvasWheelListeners();
+    view.addEventListener("wheel", onCanvasWheelCapture, { capture: true, passive: false });
+    view.addEventListener("wheel", onCanvasWheelBubble, { capture: false, passive: true });
+    _wheelAttachedView = view;
+}
+function detachCanvasWheelListeners() {
+    if (!_wheelAttachedView)
+        return;
+    try {
+        _wheelAttachedView.removeEventListener("wheel", onCanvasWheelCapture, { capture: true });
+        _wheelAttachedView.removeEventListener("wheel", onCanvasWheelBubble, { capture: false });
+    }
+    catch { /* noop */ }
+    _wheelAttachedView = null;
+}
+/* ─── DoorControl Click & Hover Integration ─── */
+function smoothSlideToBoundary(wall, doc, target, playSound) {
+    const entry = getOrCreateEntry(wall, doc);
+    const clickOmega = getDoorClickOmega(doc);
+    entry.target = target;
+    entry.omega = clickOmega;
+    entry.localOrigin = true;
+    entry.settled = false;
+    entry.ringActiveUntil = nowMs() + 250;
+    entry.commitSoundMode = "none";
+    const soundMode = playSound ? (target === 0 ? "close" : "open") : "none";
+    if (soundMode !== "none") {
+        playPeekAudio(wall, doc, soundMode, target === 1);
+    }
+    sendNetworkUpdate(entry, soundMode, target === 1, clickOmega);
+    scheduleCommit(entry, clamp(Math.round(getDoorDurationMs(doc) * 0.45), 220, 900));
+    attachTicker();
+}
+function installPatches() {
+    if (_patched)
+        return;
+    _patched = true;
+    const DoorControlCls = foundry.canvas?.containers?.DoorControl;
+    if (!DoorControlCls?.prototype)
+        return;
+    const hasLibWrapper = typeof libWrapper !== "undefined" && Boolean(game.modules?.get("lib-wrapper")?.active);
+    const wrapMouseOver = function (wrapped, event) {
+        const res = wrapped.call(this, event);
+        if (res !== false) {
+            if (_hoveredControl !== this) {
+                _hoveredControl = this;
+                _hoverEnteredAt = nowMs();
+            }
+        }
+        return res;
+    };
+    const wrapMouseOut = function (wrapped, event) {
+        if (_hoveredControl === this) {
+            _hoveredControl = null;
+        }
+        return wrapped.call(this, event);
+    };
+    const wrapGetTexture = function (wrapped) {
+        const doc = this?.wall?.document;
+        if (doc?.id && isFeatureActive() && isAnimatedDoor(doc) && doc.ds !== CONST.WALL_DOOR_STATES.LOCKED) {
+            const entry = _entries.get(doc.id);
+            const p = entry ? entry.current : readSavedFlag(doc);
+            if (p !== null) {
+                const icons = CONFIG.controlIcons;
+                const getTex = foundry.canvas?.getTexture;
+                if (icons && typeof getTex === "function") {
+                    const path = p >= getDoorOpenThreshold(doc)
+                        ? icons.doorOpen
+                        : (doc.door === CONST.WALL_DOOR_TYPES.SECRET ? icons.doorSecret : icons.doorClosed);
+                    const tex = getTex(path);
+                    if (tex)
+                        return tex;
+                }
+            }
+        }
+        return wrapped.call(this);
+    };
+    const wrapDraw = async function (wrapped) {
+        const res = await wrapped.call(this);
+        const doc = this?.wall?.document;
+        if (doc?.id && isFeatureActive() && isAnimatedDoor(doc)) {
+            const p = getEffectiveProgress(doc);
+            if (p !== null) {
+                const entry = _entries.get(doc.id);
+                const hi = entry ? computeRingHighlight(entry, nowMs()) : 0;
+                drawControlRing(this, p, hi);
+            }
+            else {
+                clearControlRing(this);
+            }
+        }
+        return res;
+    };
+    const wrapMouseDown = function (wrapped, event) {
+        if (event?.button !== 0 || !isFeatureActive()) {
+            return wrapped.call(this, event);
+        }
+        const wall = this.wall;
+        const doc = wall?.document;
+        if (!doc?.id || !isAnimatedDoor(doc)) {
+            return wrapped.call(this, event);
+        }
+        if (!game.user?.can?.("WALL_DOORS"))
+            return wrapped.call(this, event);
+        if (game.paused && !game.user?.isGM)
+            return wrapped.call(this, event);
+        if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED)
+            return wrapped.call(this, event);
+        const p = getEffectiveProgress(doc);
+        if (p === null) {
+            return wrapped.call(this, event);
+        }
+        event.stopPropagation();
+        const states = CONST.WALL_DOOR_STATES;
+        const sound = !(game.user?.isGM && game.keyboard?.isModifierActive?.("ALT"));
+        // Below open threshold (considered closed) -> open fully; at/above threshold (considered open) -> close fully
+        const wantOpen = p < getDoorOpenThreshold(doc);
+        const wantDs = wantOpen ? states.OPEN : states.CLOSED;
+        if (doc.ds === wantDs) {
+            // Document already has target ds -> animate back smoothly ourselves and clear peek flag
+            smoothSlideToBoundary(wall, doc, wantOpen ? 1 : 0, sound);
+            return true;
+        }
+        // Document ds will change -> clear local peek state and let native DoorMesh#animate finish from current pose
+        removeEntry(doc.id, { clearRing: true });
+        const hasFlag = doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined;
+        if (game.user?.isGM) {
+            const data = { ds: wantDs };
+            if (hasFlag)
+                data[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+            return doc.update(data, { sound });
+        }
+        if (hasFlag && game.users?.some((u) => u.isGM && u.active)) {
+            emitGM(COMMIT_NS, {
+                sceneId: canvas?.scene?.id,
+                wallId: doc.id,
+                progress: wantOpen ? 1 : 0,
+                clearFlagOnly: true,
+                userId: game.user?.id
+            });
+        }
+        return doc.update({ ds: wantDs }, { sound });
+    };
+    const wrapRightDown = function (wrapped, event) {
+        const wall = this.wall;
+        const doc = wall?.document;
+        if (game.user?.isGM && doc?.id && isFeatureActive() && isAnimatedDoor(doc)) {
+            const p = getEffectiveProgress(doc);
+            if (p !== null && doc.ds === CONST.WALL_DOOR_STATES.CLOSED) {
+                // Locking a partially opened door snaps it shut cleanly and clears the peek flag
+                removeEntry(doc.id, { clearRing: true });
+                applyDoorMeshesProgress(wall, doc, 0);
+                if (hasAnyRestriction(doc)) {
+                    clearDoorPeek(doc, wall, { immediate: true, triggerPerception: true });
+                }
+                const hasFlag = doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined;
+                if (hasFlag) {
+                    event?.stopPropagation?.();
+                    const sound = !(game.user.isGM && game.keyboard?.isModifierActive?.("ALT"));
+                    return doc.update({
+                        ds: CONST.WALL_DOOR_STATES.LOCKED,
+                        [`flags.${MODULE_ID}.-=${FLAG_KEY}`]: null
+                    }, { sound });
+                }
+            }
+        }
+        return wrapped.call(this, event);
+    };
+    const patchMethod = (name, wrapper, type = "WRAPPER") => {
+        if (hasLibWrapper) {
+            libWrapper.register(MODULE_ID, `foundry.canvas.containers.DoorControl.prototype.${name}`, wrapper, type);
+            return;
+        }
+        const orig = DoorControlCls.prototype[name];
+        if (typeof orig !== "function" || orig.__showstopperDoorPeek)
+            return;
+        const patched = function (...args) {
+            return wrapper.call(this, orig, ...args);
+        };
+        patched.__showstopperDoorPeek = true;
+        DoorControlCls.prototype[name] = patched;
+    };
+    patchMethod("_onMouseOver", wrapMouseOver, "WRAPPER");
+    patchMethod("_onMouseOut", wrapMouseOut, "WRAPPER");
+    patchMethod("_getTexture", wrapGetTexture, "MIXED");
+    patchMethod("draw", wrapDraw, "WRAPPER");
+    patchMethod("_onMouseDown", wrapMouseDown, "MIXED");
+    patchMethod("_onRightDown", wrapRightDown, "MIXED");
+    // Keep DoorMesh at its partial peek pose when crossing the open threshold updates WallDocument.ds
+    const WallCls = foundry.canvas?.placeables?.Wall;
+    if (WallCls?.prototype?._onUpdate) {
+        const wrapWallOnUpdate = function (wrapped, changed, options, userId) {
+            const doc = this?.document;
+            const flagPatch = changed?.flags?.[MODULE_ID];
+            const nextPeekFlag = flagPatch && (FLAG_KEY in flagPatch) ? flagPatch[FLAG_KEY] : undefined;
+            const isThresholdPeekCommit = Boolean(doc?.id &&
+                ("ds" in changed) &&
+                ((typeof nextPeekFlag === "number" && nextPeekFlag > 0.005 && nextPeekFlag < 0.995) ||
+                    (options?.ssDoorPeekCommit && getEffectiveProgress(doc) !== null)));
+            if (isThresholdPeekCommit) {
+                _suppressNativeAnimateIds.add(doc.id);
+            }
+            try {
+                return wrapped.call(this, changed, options, userId);
+            }
+            finally {
+                if (isThresholdPeekCommit) {
+                    _suppressNativeAnimateIds.delete(doc.id);
+                }
+            }
+        };
+        if (hasLibWrapper) {
+            libWrapper.register(MODULE_ID, "foundry.canvas.placeables.Wall.prototype._onUpdate", wrapWallOnUpdate, "WRAPPER");
+        }
+        else if (!WallCls.prototype._onUpdate.__showstopperDoorPeek) {
+            const orig = WallCls.prototype._onUpdate;
+            const patched = function (changed, options, userId) {
+                return wrapWallOnUpdate.call(this, orig, changed, options, userId);
+            };
+            patched.__showstopperDoorPeek = true;
+            WallCls.prototype._onUpdate = patched;
+        }
+    }
+}
+/* ─── Scene Synchronization & Cleanup ─── */
+function restoreScenePeekDoors() {
+    if (!isFeatureActive())
+        return;
+    forEachSceneWallDoc((doc, wall) => {
+        if (!isAnimatedDoor(doc) || !wall)
+            return;
+        const saved = readSavedFlag(doc);
+        if (saved === null)
+            return;
+        applyDoorMeshesProgress(wall, doc, saved);
+        drawControlRing(wall.doorControl, saved, 0);
+        if (hasAnyRestriction(doc)) {
+            syncDoorPeek(doc, wall, saved, { immediate: false, includeSounds: false });
+        }
+    });
+}
+function resetAllPeekVisuals() {
+    detachTicker();
+    for (const [wallId, entry] of [..._entries.entries()]) {
+        clearEntryTimers(entry);
+        const doc = entry.doc;
+        const wall = entry.wall ?? doc?.object;
+        clearControlRing(wall?.doorControl);
+        if (doc && wall && !wall.destroyed && isAnimatedDoor(doc)) {
+            applyDoorMeshesProgress(wall, doc, doc.isOpen ? 1 : 0);
+            if (hasAnyRestriction(doc)) {
+                clearDoorPeek(doc, wall, { immediate: false, triggerPerception: true });
+            }
+        }
+        _entries.delete(wallId);
+    }
+    // Also reset any saved-flag doors that had no active entry (including Boundless virtual doors)
+    forEachSceneWallDoc((doc, wall) => {
+        if (!isAnimatedDoor(doc) || !wall)
+            return;
+        if (readSavedFlag(doc) === null)
+            return;
+        clearControlRing(wall.doorControl);
+        applyDoorMeshesProgress(wall, doc, doc.isOpen ? 1 : 0);
+        if (hasAnyRestriction(doc)) {
+            clearDoorPeek(doc, wall, { immediate: false, triggerPerception: true });
+        }
+    });
+}
+function clearSoundTimers() {
+    for (const t of _soundTimers)
+        clearTimeout(t);
+    _soundTimers.clear();
+}
+/* ─── Lifecycle Hooks & Public API ─── */
+Hooks.once("init", () => {
+    game.settings.register(MODULE_ID, `${SK}.enabled`, {
+        name: "showstopper.DoorPeek.Enabled.Name",
+        hint: "showstopper.DoorPeek.Enabled.Hint",
+        scope: "world",
+        config: false,
+        type: Boolean,
+        default: DEFAULTS.enabled,
+        onChange: () => {
+            syncCache();
+            if (isFeatureActive()) {
+                restoreScenePeekDoors();
+            }
+            else {
+                resetAllPeekVisuals();
+            }
+        }
+    });
+    game.settings.register(MODULE_ID, `${SK}.requireAlt`, {
+        name: "showstopper.DoorPeek.RequireAlt.Name",
+        hint: "showstopper.DoorPeek.RequireAlt.Hint",
+        scope: "client",
+        config: false,
+        type: Boolean,
+        default: DEFAULTS.requireAlt,
+        onChange: () => {
+            syncCache();
+        }
+    });
+    syncCache();
+    installPatches();
+    registerPeekBridge({
+        getProgress: (doc) => getEffectiveProgress(doc),
+        shouldSuppressAnimate: (doc) => _suppressNativeAnimateIds.has(doc.id),
+        onMeshInit: (doc, wall, mesh) => {
+            if (!isFeatureActive())
+                return;
+            const p = getEffectiveProgress(doc);
+            if (p !== null) {
+                applySingleMeshProgress(mesh, doc, p);
+                drawControlRing(wall?.doorControl, p, 0);
+            }
+        },
+        onMeshAnimate: (doc, wall, _mesh, _targetOpen) => {
+            const entry = _entries.get(doc.id);
+            if (entry) {
+                removeEntry(doc.id, { clearRing: true });
+            }
+            else {
+                clearControlRing(wall?.doorControl);
+            }
+        },
+        onAnimateSkipped: (doc, wall, _mesh, targetOpen) => {
+            // If a prior threshold ds commit kept DoorMesh.#open out of sync with the live pose,
+            // smoothly finish the slide toward the newly requested open/closed state here.
+            if (!doc?.id || !wall || wall.destroyed || !isFeatureActive())
+                return;
+            if (_suppressNativeAnimateIds.has(doc.id))
+                return;
+            if (readSavedFlag(doc) !== null)
+                return;
+            const goal = targetOpen ? 1 : 0;
+            const cur = estimateCurrentProgress(wall, doc);
+            if (Math.abs(cur - goal) <= 0.02)
+                return;
+            const entry = getOrCreateEntry(wall, doc, cur);
+            entry.localOrigin = false;
+            entry.pendingCommit = false;
+            entry.target = goal;
+            entry.omega = getDoorClickOmega(doc);
+            entry.settled = false;
+            entry.ringActiveUntil = 0;
+            attachTicker();
+        },
+        onLightingToggle: (enabled) => {
+            if (enabled && _enabled) {
+                restoreScenePeekDoors();
+            }
+            else {
+                resetAllPeekVisuals();
+            }
+        }
+    });
+    registerRawHandler(NET_NS, handleRemotePeek);
+    registerRawHandler(COMMIT_NS, handleGMCommit);
+    registerAPI("doorPeek", {
+        PASSABLE_THRESHOLD: PEEK_PASSABLE_THRESHOLD,
+        getOpenThreshold: (wallOrDoc) => getDoorOpenThreshold(wallOrDoc?.document ?? wallOrDoc),
+        isEnabled: () => _enabled,
+        isActive: () => isFeatureActive(),
+        isRequireAlt: () => _requireAlt,
+        async setEnabled(value) {
+            await game.settings.set(MODULE_ID, `${SK}.enabled`, Boolean(value));
+        },
+        async setRequireAlt(value) {
+            await game.settings.set(MODULE_ID, `${SK}.requireAlt`, Boolean(value));
+        },
+        getProgress(wallOrDoc) {
+            const doc = wallOrDoc?.document ?? wallOrDoc;
+            if (!doc)
+                return 0;
+            const p = getEffectiveProgress(doc);
+            return p !== null ? p : (doc.isOpen ? 1 : 0);
+        },
+        setProgress(wallOrDoc, progress, { broadcast = true, commit = true } = {}) {
+            const doc = wallOrDoc?.document ?? wallOrDoc;
+            const wall = doc?.object ?? wallOrDoc;
+            if (!doc?.id || !wall || !isFeatureActive() || !isAnimatedDoor(doc))
+                return false;
+            const target = clamp(Number(progress) || 0, 0, 1);
+            const entry = getOrCreateEntry(wall, doc);
+            entry.target = target;
+            entry.omega = getDoorSpringOmega(doc);
+            entry.localOrigin = commit;
+            entry.settled = false;
+            entry.ringActiveUntil = nowMs() + RING_HOLD_MS;
+            if (broadcast)
+                sendNetworkUpdate(entry, "none", target > entry.current, SPRING_OMEGA);
+            if (commit)
+                scheduleCommit(entry, 250);
+            attachTicker();
+            return true;
+        }
+    });
+});
+Hooks.on("canvasReady", () => {
+    attachCanvasWheelListeners();
+    restoreScenePeekDoors();
+});
+Hooks.on("updateWall", (doc, changed, options) => {
+    if (!doc?.id || !canvas?.ready || doc.parent?.id !== canvas.scene?.id)
+        return;
+    const wall = doc.object;
+    const flagChanged = changed?.flags?.[MODULE_ID];
+    const nextPeekVal = flagChanged && (FLAG_KEY in flagChanged) ? flagChanged[FLAG_KEY] : undefined;
+    const isThresholdPeekCommit = Boolean(options?.ssDoorPeekCommit ||
+        (typeof nextPeekVal === "number" && nextPeekVal > 0.005 && nextPeekVal < 0.995));
+    if ("ds" in changed && !isThresholdPeekCommit) {
+        // External door toggle/lock -> drop active peek immediately
+        removeEntry(doc.id, { clearRing: true });
+        if (isPrimaryActiveGM() && doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined) {
+            doc.update({ [`flags.${MODULE_ID}.-=${FLAG_KEY}`]: null }, { sound: false, ssDoorPeekCommit: true }).catch(() => { });
+        }
+        return;
+    }
+    if (flagChanged && (FLAG_KEY in flagChanged || `-=${FLAG_KEY}` in flagChanged)) {
+        const saved = readSavedFlag(doc);
+        const existing = _entries.get(doc.id);
+        // Do not snap back while local user is still actively scrolling this wall
+        if (existing?.localOrigin && (existing.commitTimer || !existing.settled))
+            return;
+        if (saved !== null && isFeatureActive() && wall && isAnimatedDoor(doc)) {
+            const entry = getOrCreateEntry(wall, doc);
+            entry.localOrigin = false;
+            entry.target = saved;
+            entry.omega = getDoorSpringOmega(doc);
+            entry.settled = false;
+            attachTicker();
+        }
+        else if (saved === null) {
+            if (existing && !existing.localOrigin) {
+                const target = doc.isOpen ? 1 : 0;
+                existing.target = target;
+                existing.settled = false;
+                attachTicker();
+            }
+            else if (!existing && wall) {
+                clearControlRing(wall.doorControl);
+            }
+        }
+    }
+});
+Hooks.on("deleteWall", (doc) => {
+    if (!doc?.id)
+        return;
+    removeEntry(doc.id, { clearRing: false });
+});
+Hooks.on("canvasTearDown", () => {
+    detachCanvasWheelListeners();
+    detachTicker();
+    clearSoundTimers();
+    for (const entry of _entries.values())
+        clearEntryTimers(entry);
+    _entries.clear();
+    _remoteSeq.clear();
+    _suppressNativeAnimateIds.clear();
+    _hoveredControl = null;
+    _activeScrollWallId = null;
+});

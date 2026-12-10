@@ -19,6 +19,8 @@
  * stack: stain IDs are per-scene, so cross-scene undo would delete unrelated stains).
  */
 
+import { setTokenBlood } from './bloodied.mjs';
+
 let _wire = null; // () => ({ store, renderer })
 const _stack = [];
 const MAX_OPS = 30;
@@ -46,8 +48,9 @@ export function pushBloodOp(kind, records) {
     const added = Array.isArray(records.added) ? records.added : [];
     const removed = Array.isArray(records.removed) ? records.removed : [];
     const replacedPrev = Array.isArray(records.replacedPrev) ? records.replacedPrev : [];
-    if (!added.length && !removed.length && !replacedPrev.length) return;
-    _stack.push({ kind: 'batch', added, removed, replacedPrev });
+    const tokenBlood = Array.isArray(records.tokenBlood) ? records.tokenBlood : [];
+    if (!added.length && !removed.length && !replacedPrev.length && !tokenBlood.length) return;
+    _stack.push({ kind: 'batch', added, removed, replacedPrev, tokenBlood });
   } else {
     if (!records.length) return;
     _stack.push({ kind, records });
@@ -60,7 +63,9 @@ export function undoLastBloodOp() {
   const op = _stack.pop();
   if (!op) return;
   const store = _wire?.()?.store;
-  if (!store) {
+  const needsStore = op.kind !== 'batch'
+    || Boolean(op.added?.length || op.removed?.length || op.replacedPrev?.length);
+  if (needsStore && !store) {
     _stack.push(op); // store unavailable — keep op on stack for next attempt
     return;
   }
@@ -68,19 +73,28 @@ export function undoLastBloodOp() {
     const removeIds = op.added?.length ? op.added.map(r => r.i) : [];
     const replacePrev = op.replacedPrev?.length ? op.replacedPrev : [];
     const restoreRecs = op.removed?.length ? op.removed : [];
-    if (typeof store.applyBatch === 'function') {
-      store.applyBatch({
-        remove: removeIds.length ? removeIds : null,
-        replace: replacePrev.length ? replacePrev : null,
-        add: restoreRecs.length ? restoreRecs : null
-      });
-    } else {
-      if (removeIds.length) store.remove(removeIds);
-      if (replacePrev.length) {
-        store.remove(replacePrev.map(r => r.i));
-        store.add(replacePrev);
+    if (store && (removeIds.length || replacePrev.length || restoreRecs.length)) {
+      if (typeof store.applyBatch === 'function') {
+        store.applyBatch({
+          remove: removeIds.length ? removeIds : null,
+          replace: replacePrev.length ? replacePrev : null,
+          add: restoreRecs.length ? restoreRecs : null
+        });
+      } else {
+        if (removeIds.length) store.remove(removeIds);
+        if (replacePrev.length) {
+          store.remove(replacePrev.map(r => r.i));
+          store.add(replacePrev);
+        }
+        if (restoreRecs.length) store.add(restoreRecs);
       }
-      if (restoreRecs.length) store.add(restoreRecs);
+    }
+    if (op.tokenBlood?.length) {
+      for (const tb of op.tokenBlood) {
+        if (tb?.target && tb.level > 0) {
+          setTokenBlood(tb.target, tb.level, tb.color ? { color: tb.color } : {});
+        }
+      }
     }
     return;
   }

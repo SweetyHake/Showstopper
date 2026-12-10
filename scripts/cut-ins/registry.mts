@@ -6,6 +6,7 @@
 
 import { MODULE_ID } from '../config.mjs';
 import { registerSocketHandler, unregisterSocketHandler } from '../core/socket-manager.mjs';
+import { resolveIntroTarget } from './utils/actor-intro-data.mjs';
 
 export interface CategoryDefinition {
   id: string;
@@ -209,6 +210,32 @@ class EffectRegistry {
     if (!EffectClass.category) throw new Error(`EffectRegistry: Effect '${EffectClass.id}' must have static 'category' property`);
     if (typeof EffectClass.execute !== 'function') throw new Error(`EffectRegistry: Effect '${EffectClass.id}' must have static execute()`);
 
+    if (EffectClass.category === 'introductions' && !EffectClass.__ssIntroHookWrapped) {
+      const originalExecute = EffectClass.execute;
+      EffectClass.__ssIntroHookWrapped = true;
+      EffectClass.execute = async function (localOnlyOrOptions: any = false) {
+        const resolved = resolveIntroTarget({
+          ...(typeof localOnlyOrOptions === 'boolean'
+            ? { localOnly: localOnlyOrOptions }
+            : (localOnlyOrOptions && typeof localOnlyOrOptions === 'object' ? localOnlyOrOptions : {})),
+          silent: true
+        });
+        const result = await originalExecute.call(this, localOnlyOrOptions);
+        if (result !== null && result !== undefined && resolved.actor) {
+          safeCallHook('showstopper.introductionPlayed', {
+            effectId: this.id,
+            effect: this,
+            actor: resolved.actor,
+            token: resolved.token,
+            tokenDoc: resolved.tokenDoc,
+            localOnly: resolved.localOnly,
+            payload: result
+          });
+        }
+        return result;
+      };
+    }
+
     const prevClass = this.#effects.get(EffectClass.id);
     const isReplacement = Boolean(prevClass);
     if (isReplacement) {
@@ -386,10 +413,16 @@ class EffectRegistry {
     styleEl.id = styleId;
 
     const styles: string[] = [];
+    const seenShared = new Set<string>();
     for (const [, EffectClass] of this.#effects) {
       if (typeof EffectClass.getStyles === 'function') {
+        const sharedKey = EffectClass.sharedStyleKey;
+        if (sharedKey) {
+          if (seenShared.has(sharedKey)) continue;
+          seenShared.add(sharedKey);
+        }
         const css = EffectClass.getStyles();
-        if (css?.trim()) styles.push(`/* ${EffectClass.id} */\n${css}`);
+        if (css?.trim()) styles.push(`/* ${sharedKey || EffectClass.id} */\n${css}`);
       }
     }
 
@@ -403,9 +436,11 @@ class EffectRegistry {
     const styleEl = document.getElementById('showstopper-effect-styles');
     if (!styleEl) return;
     if (typeof EffectClass.getStyles !== 'function') return;
+    const sharedKey = EffectClass.sharedStyleKey;
+    if (sharedKey && styleEl.textContent?.includes(`/* ${sharedKey} */`)) return;
     const css = EffectClass.getStyles();
     if (!css?.trim()) return;
-    styleEl.textContent += `\n\n/* ${EffectClass.id} */\n${css}`;
+    styleEl.textContent += `\n\n/* ${sharedKey || EffectClass.id} */\n${css}`;
   }
 }
 

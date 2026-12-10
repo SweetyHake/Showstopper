@@ -1093,6 +1093,39 @@ th[aria-sort] .ss-st-sort-icon {
   transition: width var(--ss-transition-fast) ease;
 }
 
+.ss-st-party-select {
+  height: 28px;
+  padding: 0 var(--ss-space-sm);
+  border: 1px solid var(--ss-color-border);
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-bg-tertiary);
+  color: var(--ss-color-text-emphatic);
+  font-size: var(--ss-font-size-sm);
+  cursor: pointer;
+  max-width: 155px;
+}
+
+.ss-st-party-select:hover,
+.ss-st-party-select:focus-visible {
+  border-color: var(--ss-accent);
+}
+
+.ss-st-kv-list--card {
+  padding: var(--ss-space-sm) var(--ss-space-md);
+}
+
+.ss-st-kv__val-ellipsis {
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ss-st-card--synergy {
+  border-color: color-mix(in srgb, var(--ss-accent) 28%, var(--ss-color-border-soft));
+}
+
 /* ====== roll log table ====== */
 
 .ss-st-col-time {

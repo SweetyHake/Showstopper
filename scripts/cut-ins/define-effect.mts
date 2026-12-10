@@ -355,11 +355,11 @@ export function defineEffect(def: Record<string, any>) {
           const src = payload.soundPath;
           if (!src) return null;
           const vol = volumeOverride ?? payload.soundVolume ?? 0.8;
+          if (!(vol > 0)) return null;
           try {
-            const interfaceVolume = globalThis.game?.settings?.get?.('core', 'globalInterfaceVolume') ?? 0.5;
             const snd = await foundry.audio.AudioHelper.play({
               src,
-              volume: vol * interfaceVolume,
+              volume: vol,
               autoplay: true,
               loop: false
             }, false);

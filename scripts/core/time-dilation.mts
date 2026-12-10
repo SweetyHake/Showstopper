@@ -1,0 +1,1763 @@
+/**
+ * Global real-time Time Dilation (slow-motion / freeze / speed-up) engine for Showstopper.
+ *
+ * Drives all canvas animations in real time from a single authoritative controller:
+ *  1. PIXI Tickers (`canvas.app.ticker`, `CanvasAnimation.ticker`, `PIXI.Ticker.shared`)
+ *     via native `ticker.speed` — automatically scales `CanvasAnimation` (token movement,
+ *     dynamic token rings, pan), Foundry lighting & weather shaders, `AnimatedSprite`,
+ *     Showstopper damage numbers, blood particles, finishers, and third-party canvas effects.
+ *  2. Live `HTMLVideoElement` textures — Sequencer effects (JB2A, Eskie, Showstopper WebM),
+ *     video tiles, and video tokens have their `playbackRate` synchronized every frame
+ *     (and cleanly paused/resumed below Chromium's minimum `playbackRate` threshold of 0.0625).
+ *  3. Sequencer lifecycle bridge — patches `CanvasEffect.prototype` (`_setTimeout`,
+ *     `_fadeOut`, `_scaleOut`, `_rotateOut`, `_calculateDuration`, `playMedia`,
+ *     `_destroyDependencies`) so effect durations, fade-outs, and loop restarts run on
+ *     scaled simulation time instead of wall-clock `setTimeout` and never clip early in slow-mo.
+ *  4. Composable named layers (`id` + `priority`), smooth real-time ramps (even out of a
+ *     `scale = 0` freeze), `snap()` acceleration bursts, `pulse()`, scaled timers (`wait`,
+ *     `setTimeout`), optional 0-FBO GPU tint overlay & procedural WebAudio warp SFX, and
+ *     multiplayer sync over Showstopper's native `module.showstopper` socket channel.
+ */
+
+import { MODULE_ID } from '../config.mjs';
+import { registerAPI } from './runtime.mjs';
+import { registerRawHandler, emitRaw } from './socket-manager.mjs';
+
+const SOCKET_NS = 'ss:time-dilation';
+const SETTING_TOGGLE_SCALE = 'timeDilationScale';
+
+const MIN_SCALE = 0;
+const MAX_SCALE = 8;
+const MIN_VIDEO_PLAYBACK_RATE = 0.0625;
+const MAX_VIDEO_PLAYBACK_RATE = 16;
+const MIN_AUDIO_PLAYBACK_RATE = 0.0625;
+const MAX_AUDIO_PLAYBACK_RATE = 4;
+const EPSILON = 1e-4;
+const MAX_RAW_DT_MS = 100;
+
+const PROTO_PATCHED = Symbol('showstopper.timeDilation.patched');
+const EFFECT_MANAGER_PATCHED = Symbol('showstopper.timeDilation.emPatched');
+const WAIT_SECTION_PATCHED = Symbol('showstopper.timeDilation.waitPatched');
+const SOUND_PATCHED = Symbol('showstopper.timeDilation.soundPatched');
+const AUDIO_CTX_PATCHED = Symbol('showstopper.timeDilation.audioCtxPatched');
+
+let _fallbackAudioCtx: any = null;
+
+export const TIME_PRESETS = Object.freeze({
+  NORMAL: 1.0,
+  SLOW: 0.35,
+  BULLET_TIME: 0.15,
+  ULTRA_SLOW: 0.08,
+  FREEZE: 0.0,
+  FAST: 2.0
+});
+
+const EASINGS: Record<string, (t: number) => number> = {
+  linear: (t) => t,
+  easeInQuad: (t) => t * t,
+  easeOutQuad: (t) => 1 - (1 - t) * (1 - t),
+  easeInOutQuad: (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2),
+  easeInCubic: (t) => t * t * t,
+  easeOutCubic: (t) => 1 - Math.pow(1 - t, 3),
+  easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+  easeInOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
+  easeOutExpo: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t))
+};
+
+const VISUAL_STYLES: Record<string, { tint: number; alpha: number }> = {
+  none: { tint: 0xffffff, alpha: 0 },
+  bulletTime: { tint: 0x467cd4, alpha: 0.50 },
+  chrono: { tint: 0x4ca6d8, alpha: 0.42 },
+  freeze: { tint: 0x6ea8e0, alpha: 0.56 }
+};
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function resolveEasing(easing: any): (t: number) => number {
+  if (typeof easing === 'function') return easing;
+  if (typeof easing === 'string' && EASINGS[easing]) return EASINGS[easing];
+  return EASINGS.easeOutCubic;
+}
+
+function parseColorHex(raw: any): number | null {
+  if (raw === null || raw === undefined || raw === false) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw & 0xffffff;
+  if (typeof raw === 'string') {
+    const clean = raw.trim().replace(/^#/, '');
+    if (clean.length === 3) {
+      const n = parseInt(clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2], 16);
+      return Number.isFinite(n) ? n : null;
+    }
+    if (clean.length >= 6) {
+      const n = parseInt(clean.slice(0, 6), 16);
+      return Number.isFinite(n) ? n : null;
+    }
+  }
+  return null;
+}
+
+function sanitizeScale(raw: any, fallback = 1): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return clamp(n, MIN_SCALE, MAX_SCALE);
+}
+
+function nowRealMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/* ─── Procedural Time-Warp Audio (Zero External Assets) ─── */
+
+function playTimeWarpSfx(kind: 'enter' | 'exit' = 'enter'): void {
+  try {
+    const AC = (globalThis as any).AudioContext || (globalThis as any).webkitAudioContext;
+    const gameCtx = (globalThis as any).game?.audio?.context;
+    let ctx = gameCtx && typeof gameCtx.createOscillator === 'function' ? gameCtx : null;
+    if (!ctx) {
+      if (!AC) return;
+      if (!_fallbackAudioCtx || _fallbackAudioCtx.state === 'closed') {
+        _fallbackAudioCtx = new AC();
+      }
+      ctx = _fallbackAudioCtx;
+    }
+    if (!ctx || typeof ctx.createOscillator !== 'function') return;
+    if (ctx.state === 'suspended') void ctx.resume?.().catch?.(() => {});
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const filt = ctx.createBiquadFilter();
+    filt.type = 'lowpass';
+
+    if (kind === 'enter') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(185, now);
+      osc.frequency.exponentialRampToValueAtTime(30, now + 0.36);
+      filt.frequency.setValueAtTime(750, now);
+      filt.frequency.exponentialRampToValueAtTime(90, now + 0.38);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.24, now + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+      osc.connect(filt);
+      filt.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.44);
+    } else {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(36, now);
+      osc.frequency.exponentialRampToValueAtTime(280, now + 0.22);
+      filt.frequency.setValueAtTime(135, now);
+      filt.frequency.exponentialRampToValueAtTime(1250, now + 0.22);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.22, now + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      osc.connect(filt);
+      filt.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.28);
+    }
+  } catch { /* audio unavailable or blocked */ }
+}
+
+/* ─── Types ─── */
+
+interface TimeLayer {
+  id: string;
+  scale: number;
+  priority: number;
+  affectCamera: boolean;
+  affectAudio: boolean;
+  tint: number | null;
+  tintAlpha: number;
+  expiresAt: number | null;
+}
+
+interface RampState {
+  from: number;
+  to: number;
+  elapsedMs: number;
+  durationMs: number;
+  ease: (t: number) => number;
+  resolvers: Array<() => void>;
+}
+
+interface ScaledTimerEntry {
+  id: number;
+  remainingMs: number;
+  fn: () => void;
+  cancelled: boolean;
+  ownerEffect: any;
+}
+
+interface TrackedVideoState {
+  baseRate: number;
+  pausedByUs: boolean;
+}
+
+interface TrackedAudioState {
+  baseRate: number;
+  pausedByUs: boolean;
+  origPreservesPitch?: boolean;
+  cleanupBound?: boolean;
+}
+
+/* ─── Core Controller ─── */
+
+class TimeDilationController {
+  declare _layers: Map<string, TimeLayer>;
+  declare _scale: number;
+  declare _targetScale: number;
+  declare _ramp: RampState | null;
+  declare _virtualNowMs: number;
+  declare _rawDeltaMS: number;
+  declare _scaledDeltaMS: number;
+  declare _lastTickMs: number;
+  declare _tickerRunning: boolean;
+  declare _boundTick: () => void;
+  declare _listeners: Set<(scale: number, prevScale: number) => void>;
+  declare _timers: Map<number, ScaledTimerEntry>;
+  declare _effectTimers: WeakMap<object, Set<ScaledTimerEntry>>;
+  declare _nextTimerId: number;
+  declare _trackedVideos: Set<any>;
+  declare _videoStates: WeakMap<object, TrackedVideoState>;
+  declare _trackedAudioNodes: Set<any>;
+  declare _audioNodeStates: WeakMap<object, TrackedAudioState>;
+  declare _trackedAudioElements: Set<any>;
+  declare _audioElementStates: WeakMap<object, TrackedAudioState>;
+  declare _exemptObjects: WeakSet<object>;
+  declare _affectCamera: boolean;
+  declare _affectAudio: boolean;
+  declare _tintSprite: any;
+  declare _tintCurrentAlpha: number;
+  declare _tintTargetColor: number;
+  declare _tintTargetAlpha: number;
+  declare _pulseGen: Map<string, number>;
+  declare _lastControlActive: boolean;
+  declare _simAnchorReal: number;
+  declare _simAnchorValue: number;
+
+  constructor() {
+    this._layers = new Map();
+    this._scale = 1.0;
+    this._targetScale = 1.0;
+    this._ramp = null;
+    this._virtualNowMs = 0;
+    this._rawDeltaMS = 16.6667;
+    this._scaledDeltaMS = 16.6667;
+    this._lastTickMs = 0;
+    this._tickerRunning = false;
+    this._boundTick = () => this._tick();
+    this._listeners = new Set();
+    this._timers = new Map();
+    this._effectTimers = new WeakMap();
+    this._nextTimerId = 1;
+    this._trackedVideos = new Set();
+    this._videoStates = new WeakMap();
+    this._trackedAudioNodes = new Set();
+    this._audioNodeStates = new WeakMap();
+    this._trackedAudioElements = new Set();
+    this._audioElementStates = new WeakMap();
+    this._exemptObjects = new WeakSet();
+    this._affectCamera = false;
+    this._affectAudio = true;
+    this._tintSprite = null;
+    this._tintCurrentAlpha = 0;
+    this._tintTargetColor = 0x5282cc;
+    this._tintTargetAlpha = 0;
+    this._pulseGen = new Map();
+    this._lastControlActive = false;
+    const t0 = nowRealMs();
+    this._simAnchorReal = t0;
+    this._simAnchorValue = t0;
+  }
+
+  /**
+   * Scaled simulation clock in ms: a drop-in replacement for `performance.now()` in canvas
+   * animations. Integrates real time x current scale exactly (rebased on every scale change),
+   * runs 1:1 with `performance.now()` while time is normal and stands still during a freeze.
+   * Always advances (unlike `now()`, which only moves while the controller ticker runs).
+   */
+  simNow(): number {
+    return this._simAnchorValue + (nowRealMs() - this._simAnchorReal) * this._scale;
+  }
+
+  /* ── Public Read-Only State ── */
+
+  get scale(): number {
+    return this._scale;
+  }
+
+  get targetScale(): number {
+    return this._targetScale;
+  }
+
+  get isActive(): boolean {
+    return Math.abs(this._scale - 1) > EPSILON
+      || Math.abs(this._targetScale - 1) > EPSILON
+      || this._layers.size > 0;
+  }
+
+  get isSlowMo(): boolean {
+    return this._scale < 1 - EPSILON;
+  }
+
+  get isFrozen(): boolean {
+    return this._scale <= 0.001;
+  }
+
+  get affectCamera(): boolean {
+    return this._affectCamera;
+  }
+
+  get affectAudio(): boolean {
+    return this._affectAudio;
+  }
+
+  get rawDeltaMS(): number {
+    return this._rawDeltaMS;
+  }
+
+  get scaledDeltaMS(): number {
+    return this._scaledDeltaMS;
+  }
+
+  now(): number {
+    return this._virtualNowMs;
+  }
+
+  getLayers(): Array<{ id: string; scale: number; priority: number; affectCamera: boolean }> {
+    return [...this._layers.values()].map((l) => ({
+      id: l.id,
+      scale: l.scale,
+      priority: l.priority,
+      affectCamera: l.affectCamera
+    }));
+  }
+
+  onChange(fn: (scale: number, prevScale: number) => void): () => void {
+    if (typeof fn !== 'function') return () => {};
+    this._listeners.add(fn);
+    return () => { this._listeners.delete(fn); };
+  }
+
+  markExempt(target: any, exempt = true): void {
+    if (!target || typeof target !== 'object') return;
+    if (exempt) {
+      this._exemptObjects.add(target);
+      // Immediately restore if it is a tracked video element
+      const video = this._extractEffectVideo(target) ?? (this._isVideoElement(target) ? target : null);
+      if (video) {
+        this._exemptObjects.add(video);
+        this._restoreSingleVideo(video);
+      }
+    } else {
+      this._exemptObjects.delete(target);
+      const video = this._extractEffectVideo(target) ?? (this._isVideoElement(target) ? target : null);
+      if (video) this._exemptObjects.delete(video);
+    }
+  }
+
+  isExempt(target: any): boolean {
+    return Boolean(target && typeof target === 'object' && this._exemptObjects.has(target));
+  }
+
+  /* ── Scaled Timers ── */
+
+  setTimeout(fn: () => void, ms: number, ownerEffect: any = null): number {
+    if (typeof fn !== 'function') return 0;
+    const delay = Number(ms);
+    if (!Number.isFinite(delay) || delay <= 0) {
+      const id = this._nextTimerId++;
+      const entry: ScaledTimerEntry = { id, remainingMs: 0, fn, cancelled: false, ownerEffect };
+      this._timers.set(id, entry);
+      if (ownerEffect && typeof ownerEffect === 'object') {
+        let set = this._effectTimers.get(ownerEffect);
+        if (!set) { set = new Set(); this._effectTimers.set(ownerEffect, set); }
+        set.add(entry);
+      }
+      this._ensureTicker();
+      return id;
+    }
+
+    const id = this._nextTimerId++;
+    const entry: ScaledTimerEntry = { id, remainingMs: delay, fn, cancelled: false, ownerEffect };
+    this._timers.set(id, entry);
+    if (ownerEffect && typeof ownerEffect === 'object') {
+      let set = this._effectTimers.get(ownerEffect);
+      if (!set) { set = new Set(); this._effectTimers.set(ownerEffect, set); }
+      set.add(entry);
+    }
+    this._ensureTicker();
+    return id;
+  }
+
+  clearTimeout(id: number): void {
+    const entry = this._timers.get(id);
+    if (!entry) return;
+    entry.cancelled = true;
+    this._timers.delete(id);
+    if (entry.ownerEffect) {
+      this._effectTimers.get(entry.ownerEffect)?.delete(entry);
+    }
+  }
+
+  clearTimersForEffect(effect: any): void {
+    if (!effect || typeof effect !== 'object') return;
+    const set = this._effectTimers.get(effect);
+    if (!set) return;
+    for (const entry of set) {
+      entry.cancelled = true;
+      this._timers.delete(entry.id);
+    }
+    set.clear();
+    this._effectTimers.delete(effect);
+  }
+
+  wait(ms: number): Promise<void> {
+    const delay = Number(ms);
+    if (!Number.isFinite(delay) || delay <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.setTimeout(() => resolve(), delay);
+    });
+  }
+
+  waitReal(ms: number): Promise<void> {
+    const delay = Math.max(0, Number(ms) || 0);
+    if (delay <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      globalThis.setTimeout(resolve, delay);
+    });
+  }
+
+  /* ── Layer & Ramp Control ── */
+
+  set(scale: number, options: any = {}): Promise<void> {
+    const cleanScale = sanitizeScale(scale, 1);
+    const id = String(options.id ?? 'default');
+    const duration = options.duration !== undefined ? Math.max(0, Number(options.duration) || 0) : 260;
+    const easingName = typeof options.easing === 'string' ? options.easing : 'easeOutCubic';
+    const priority = Number.isFinite(Number(options.priority)) ? Number(options.priority) : 0;
+    const affectCamera = Boolean(options.affectCamera);
+    const affectAudio = options.affectAudio !== false;
+    const ttl = Number(options.ttl) > 0 ? Number(options.ttl) : null;
+    const styleKey = typeof options.style === 'string' && VISUAL_STYLES[options.style] ? options.style : 'none';
+    const stylePreset = VISUAL_STYLES[styleKey];
+    const explicitTint = parseColorHex(options.tint);
+    const tint = explicitTint !== null ? explicitTint : (stylePreset.alpha > 0 ? stylePreset.tint : null);
+    const tintAlpha = explicitTint !== null
+      ? clamp(Number(options.tintAlpha ?? 0.42), 0, 0.9)
+      : (options.tintAlpha !== undefined ? clamp(Number(options.tintAlpha), 0, 0.9) : stylePreset.alpha);
+
+    if (this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'set',
+        scale: cleanScale,
+        options: {
+          id,
+          duration,
+          easing: easingName,
+          priority,
+          affectCamera,
+          affectAudio,
+          ttl,
+          style: styleKey,
+          tint,
+          tintAlpha,
+          sfx: options.sfx ?? false,
+          from: options.from
+        }
+      });
+    }
+
+    if (options.sfx === true || options.sfx === 'enter' || options.sfx === 'exit') {
+      const kind = options.sfx === 'exit' || (options.sfx === true && cleanScale >= 0.99 && this._scale < 0.99)
+        ? 'exit'
+        : 'enter';
+      playTimeWarpSfx(kind);
+    }
+
+    return this._applyLayerLocal({
+      id,
+      scale: cleanScale,
+      priority,
+      affectCamera,
+      affectAudio,
+      tint,
+      tintAlpha,
+      expiresAt: ttl ? nowRealMs() + ttl : null
+    }, {
+      duration,
+      easing: options.easing ?? easingName,
+      from: options.from !== undefined ? sanitizeScale(options.from, this._scale) : undefined
+    });
+  }
+
+  slowMo(scale = TIME_PRESETS.BULLET_TIME, options: any = {}): Promise<void> {
+    return this.set(scale, options);
+  }
+
+  freeze(options: any = {}): Promise<void> {
+    return this.set(0, options);
+  }
+
+  /**
+   * Snap out of slow-motion with a brief acceleration peak (`peakScale`, e.g. 2.25)
+   * that smoothly settles back to `target` (default 1.0) over `duration` ms.
+   */
+  snap(peakScale = 2.25, options: any = {}): Promise<void> {
+    const peak = sanitizeScale(peakScale, 2.25);
+    const target = sanitizeScale(options.target ?? 1.0, 1.0);
+    const id = options.id !== undefined ? String(options.id) : 'default';
+    const all = Boolean(options.all);
+    const duration = options.duration !== undefined ? Math.max(0, Number(options.duration) || 0) : 360;
+    const easingName = typeof options.easing === 'string' ? options.easing : 'easeOutCubic';
+
+    if (this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'snap',
+        peakScale: peak,
+        options: {
+          target,
+          id,
+          all,
+          duration,
+          easing: easingName,
+          sfx: options.sfx ?? false
+        }
+      });
+    }
+
+    if (options.sfx === true || options.sfx === 'exit') {
+      playTimeWarpSfx('exit');
+    }
+
+    if (all) {
+      this._layers.clear();
+    } else {
+      this._layers.delete(id);
+    }
+
+    if (Math.abs(target - 1) > EPSILON) {
+      this._layers.set(id, {
+        id,
+        scale: target,
+        priority: Number(options.priority) || 0,
+        affectCamera: Boolean(options.affectCamera),
+        affectAudio: options.affectAudio !== false,
+        tint: null,
+        tintAlpha: 0,
+        expiresAt: null
+      });
+    }
+
+    return this._recomputeTarget({
+      duration,
+      easing: options.easing ?? easingName,
+      from: peak
+    });
+  }
+
+  /**
+   * One-shot time-dilation pulse: ramp to `to`, hold for `hold` real ms, then ramp back (or snap).
+   */
+  async pulse(options: any = {}): Promise<void> {
+    const id = String(options.id ?? `pulse-${Date.now()}`);
+    const gen = (this._pulseGen.get(id) ?? 0) + 1;
+    this._pulseGen.set(id, gen);
+
+    const to = sanitizeScale(options.to ?? options.scale ?? TIME_PRESETS.BULLET_TIME, TIME_PRESETS.BULLET_TIME);
+    const enter = Math.max(0, Number(options.enter ?? 140) || 0);
+    const hold = Math.max(0, Number(options.hold ?? 500) || 0);
+    const exit = Math.max(0, Number(options.exit ?? 280) || 0);
+    const snapPeak = options.snapPeak !== undefined ? sanitizeScale(options.snapPeak, 1.0) : null;
+    const common = {
+      id,
+      priority: options.priority ?? 0,
+      affectCamera: options.affectCamera ?? false,
+      local: options.local,
+      broadcast: options.broadcast
+    };
+
+    await this.set(to, {
+      ...common,
+      duration: enter,
+      easing: options.enterEasing ?? 'easeOutCubic',
+      style: options.style,
+      tint: options.tint,
+      tintAlpha: options.tintAlpha,
+      sfx: options.sfx ? 'enter' : false
+    });
+
+    if (this._pulseGen.get(id) !== gen) return;
+    if (hold > 0) await this.waitReal(hold);
+    if (this._pulseGen.get(id) !== gen) return;
+
+    if (snapPeak !== null && Math.abs(snapPeak - 1) > EPSILON) {
+      await this.snap(snapPeak, {
+        ...common,
+        duration: exit,
+        easing: options.exitEasing ?? 'easeOutCubic',
+        sfx: options.sfx ? 'exit' : false
+      });
+    } else {
+      await this.reset({
+        ...common,
+        duration: exit,
+        easing: options.exitEasing ?? 'easeOutCubic',
+        sfx: options.sfx ? 'exit' : false
+      });
+    }
+  }
+
+  reset(options: any = {}): Promise<void> {
+    const id = options.id !== undefined ? String(options.id) : null;
+    const all = Boolean(options.all) || id === null;
+    const duration = options.duration !== undefined ? Math.max(0, Number(options.duration) || 0) : 260;
+    const easingName = typeof options.easing === 'string' ? options.easing : 'easeOutCubic';
+
+    if (this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'reset',
+        options: {
+          id,
+          all,
+          duration,
+          easing: easingName,
+          sfx: options.sfx ?? false
+        }
+      });
+    }
+
+    if (options.sfx === true || options.sfx === 'exit') {
+      playTimeWarpSfx('exit');
+    }
+
+    if (all) {
+      this._layers.clear();
+      this._pulseGen.clear();
+    } else if (id !== null) {
+      this._layers.delete(id);
+      this._pulseGen.delete(id);
+    }
+
+    return this._recomputeTarget({ duration, easing: options.easing ?? easingName });
+  }
+
+  clear(options: any = {}): Promise<void> {
+    return this.reset({ ...options, all: true });
+  }
+
+  toggle(scale?: number, options: any = {}): boolean {
+    const id = String(options.id ?? 'gm-toggle');
+    if (this._layers.has(id) || this.isActive) {
+      void this.reset({
+        ...options,
+        id: this._layers.has(id) ? id : undefined,
+        all: !this._layers.has(id)
+      });
+      return false;
+    }
+    const target = scale !== undefined ? sanitizeScale(scale, 0.25) : readToggleScaleSetting();
+    void this.set(target, { ...options, id });
+    return true;
+  }
+
+  /* ── Internal Layer Resolution & Tick ── */
+
+  _shouldBroadcast(options: any): boolean {
+    if (options?.local === true || options?.broadcast === false) return false;
+    const g = (globalThis as any).game;
+    if (!g?.socket) return false;
+    // Only GMs are authorized to broadcast global time-dilation to other clients
+    return Boolean(g.user?.isGM);
+  }
+
+  _isAuthorizedSender(senderId: any): boolean {
+    const users = (globalThis as any).game?.users;
+    if (!users) return true;
+    if (!senderId) return false;
+    const user = typeof users.get === 'function'
+      ? users.get(senderId)
+      : (Array.isArray(users) ? users.find((u: any) => u?.id === senderId) : null);
+    return Boolean(user?.isGM);
+  }
+
+  _handleRemoteMessage(payload: any): void {
+    if (!payload || typeof payload !== 'object') return;
+    if (!this._isAuthorizedSender(payload.senderId)) return;
+    const opts = { ...(payload.options ?? {}), local: true, broadcast: false };
+    switch (payload.action) {
+      case 'set':
+        void this.set(payload.scale, opts);
+        break;
+      case 'snap':
+        void this.snap(payload.peakScale, opts);
+        break;
+      case 'reset':
+        void this.reset(opts);
+        break;
+    }
+  }
+
+  _applyLayerLocal(layer: TimeLayer, rampOpts: { duration: number; easing: any; from?: number }): Promise<void> {
+    if (Math.abs(layer.scale - 1) <= EPSILON && layer.tint === null && !layer.affectCamera) {
+      this._layers.delete(layer.id);
+    } else {
+      this._layers.set(layer.id, layer);
+    }
+    return this._recomputeTarget(rampOpts);
+  }
+
+  _resolveEffectiveLayer(): { scale: number; affectCamera: boolean; affectAudio: boolean; tint: number | null; tintAlpha: number } {
+    if (this._layers.size === 0) {
+      return { scale: 1.0, affectCamera: false, affectAudio: true, tint: null, tintAlpha: 0 };
+    }
+
+    let maxPriority = -Infinity;
+    for (const l of this._layers.values()) {
+      if (l.priority > maxPriority) maxPriority = l.priority;
+    }
+
+    let hasSlow = false;
+    let minSlow = 1.0;
+    let maxFast = 1.0;
+    let affectCamera = false;
+    let affectAudio = false;
+    let tint: number | null = null;
+    let tintAlpha = 0;
+
+    for (const l of this._layers.values()) {
+      if (l.affectCamera) affectCamera = true;
+      if (l.affectAudio !== false) affectAudio = true;
+      if (l.tint !== null && l.tintAlpha > tintAlpha) {
+        tint = l.tint;
+        tintAlpha = l.tintAlpha;
+      }
+      if (l.priority !== maxPriority) continue;
+      if (l.scale < 1 - EPSILON) {
+        hasSlow = true;
+        if (l.scale < minSlow) minSlow = l.scale;
+      } else if (l.scale > maxFast) {
+        maxFast = l.scale;
+      }
+    }
+
+    return {
+      scale: hasSlow ? minSlow : maxFast,
+      affectCamera,
+      affectAudio,
+      tint,
+      tintAlpha
+    };
+  }
+
+  _recomputeTarget(rampOpts: { duration: number; easing: any; from?: number }): Promise<void> {
+    const eff = this._resolveEffectiveLayer();
+    this._targetScale = eff.scale;
+    this._affectCamera = eff.affectCamera;
+    this._affectAudio = eff.affectAudio;
+    if (eff.tint !== null) this._tintTargetColor = eff.tint;
+    this._tintTargetAlpha = eff.tintAlpha;
+
+    // Resolve any superseded ramp promises so callers never hang
+    if (this._ramp) {
+      const prevResolvers = this._ramp.resolvers;
+      this._ramp = null;
+      for (const r of prevResolvers) r();
+    }
+
+    const startScale = rampOpts.from !== undefined ? rampOpts.from : this._scale;
+    if (rampOpts.from !== undefined) {
+      this._applyScaleImmediate(startScale);
+    }
+
+    const durationMs = Math.max(0, Number(rampOpts.duration) || 0);
+    this._syncControlsButton();
+
+    if (durationMs <= 0 || Math.abs(startScale - eff.scale) <= EPSILON) {
+      this._applyScaleImmediate(eff.scale);
+      if (this._needsTicker()) this._ensureTicker();
+      else this._stopTicker();
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      this._ramp = {
+        from: startScale,
+        to: eff.scale,
+        elapsedMs: 0,
+        durationMs,
+        ease: resolveEasing(rampOpts.easing),
+        resolvers: [resolve]
+      };
+      this._ensureTicker();
+    });
+  }
+
+  _needsTicker(): boolean {
+    return this._ramp !== null
+      || this._layers.size > 0
+      || Math.abs(this._scale - 1) > EPSILON
+      || this._timers.size > 0
+      || this._tintCurrentAlpha > 0.002
+      || this._tintTargetAlpha > 0.002;
+  }
+
+  _ensureTicker(): void {
+    if (this._tickerRunning) return;
+    const tk = (globalThis as any).canvas?.app?.ticker;
+    if (!tk || typeof tk.add !== 'function') return;
+    this._lastTickMs = nowRealMs();
+    this._tickerRunning = true;
+    const prio = (globalThis as any).PIXI?.UPDATE_PRIORITY?.HIGH ?? 25;
+    tk.add(this._boundTick, undefined, prio);
+  }
+
+  _stopTicker(): void {
+    if (!this._tickerRunning) return;
+    this._tickerRunning = false;
+    try {
+      (globalThis as any).canvas?.app?.ticker?.remove?.(this._boundTick);
+    } catch { /* ticker already torn down */ }
+  }
+
+  /** Step one frame (also callable directly in headless unit tests via `rawDtMs`). */
+  _tick(overrideRawDtMs?: number): void {
+    const now = nowRealMs();
+    let rawDtMs: number;
+    if (typeof overrideRawDtMs === 'number' && Number.isFinite(overrideRawDtMs)) {
+      rawDtMs = clamp(overrideRawDtMs, 0, MAX_RAW_DT_MS);
+    } else {
+      const appTicker = (globalThis as any).canvas?.app?.ticker;
+      const tickerElapsed = Number(appTicker?.elapsedMS);
+      const measured = this._lastTickMs > 0 ? (now - this._lastTickMs) : 16.6667;
+      rawDtMs = clamp(
+        Number.isFinite(tickerElapsed) && tickerElapsed > 0 ? tickerElapsed : measured,
+        0,
+        MAX_RAW_DT_MS
+      );
+    }
+    this._lastTickMs = now;
+    this._rawDeltaMS = rawDtMs;
+
+    // 1) Expire TTL layers if any
+    if (this._layers.size > 0) {
+      let expired = false;
+      for (const [id, layer] of this._layers) {
+        if (layer.expiresAt !== null && now >= layer.expiresAt) {
+          this._layers.delete(id);
+          expired = true;
+        }
+      }
+      if (expired) {
+        void this._recomputeTarget({ duration: 240, easing: 'easeOutCubic' });
+      }
+    }
+
+    // 2) Advance active scale ramp on REAL (unscaled) time so scale=0 can always unfreeze
+    if (this._ramp) {
+      const r = this._ramp;
+      r.elapsedMs += rawDtMs;
+      const p = r.durationMs > 0 ? clamp(r.elapsedMs / r.durationMs, 0, 1) : 1;
+      const nextScale = r.from + (r.to - r.from) * r.ease(p);
+      this._applyScaleImmediate(nextScale);
+      if (p >= 1) {
+        this._ramp = null;
+        this._applyScaleImmediate(r.to);
+        for (const res of r.resolvers) res();
+      }
+    }
+
+    // 3) Advance virtual game clock & scaled timers
+    const scaledDt = rawDtMs * this._scale;
+    this._scaledDeltaMS = scaledDt;
+    this._virtualNowMs += scaledDt;
+
+    if (this._timers.size > 0 && scaledDt >= 0) {
+      const ready: ScaledTimerEntry[] = [];
+      for (const entry of this._timers.values()) {
+        if (entry.cancelled) {
+          this._timers.delete(entry.id);
+          continue;
+        }
+        entry.remainingMs -= scaledDt;
+        if (entry.remainingMs <= 0) {
+          ready.push(entry);
+        }
+      }
+      for (const entry of ready) {
+        if (entry.cancelled) continue;
+        this._timers.delete(entry.id);
+        if (entry.ownerEffect) {
+          this._effectTimers.get(entry.ownerEffect)?.delete(entry);
+        }
+        try {
+          entry.fn();
+        } catch (err) {
+          console.error(`${MODULE_ID} | time-dilation scaled timer failed:`, err);
+        }
+      }
+    }
+
+    // 4) Keep all live canvas videos, Sequencer effects & active audio synchronized when active
+    if (Math.abs(this._scale - 1) > EPSILON) {
+      this._syncAllVideos(this._scale);
+      if (this._affectAudio) this._syncAllAudio(this._scale);
+      else if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+    } else {
+      if (this._trackedVideos.size > 0) this._restoreAllVideos();
+      if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+    }
+
+    // 5) Update optional 1-pass GPU tint overlay
+    this._updateTintOverlay(rawDtMs);
+
+    // 6) Auto-idle ticker when everything is back to 1.0 and no scaled timers remain
+    if (!this._needsTicker()) {
+      this._stopTicker();
+    }
+  }
+
+  _applyScaleImmediate(nextScale: number): void {
+    const clean = sanitizeScale(nextScale, 1);
+    const prev = this._scale;
+    if (clean !== prev) {
+      // Rebase the simulation clock so the elapsed segment is integrated with the OLD scale
+      const realNow = nowRealMs();
+      this._simAnchorValue += (realNow - this._simAnchorReal) * prev;
+      this._simAnchorReal = realNow;
+    }
+    this._scale = clean;
+
+    // Apply native PIXI.Ticker.speed to app ticker, CanvasAnimation ticker, and PIXI.Ticker.shared
+    const appTicker = (globalThis as any).canvas?.app?.ticker;
+    if (appTicker && typeof appTicker.speed === 'number') {
+      appTicker.speed = clean;
+    }
+    const animTicker = (globalThis as any).foundry?.canvas?.animation?.CanvasAnimation?.ticker;
+    if (animTicker && animTicker !== appTicker && typeof animTicker.speed === 'number') {
+      animTicker.speed = clean;
+    }
+    const sharedTicker = (globalThis as any).PIXI?.Ticker?.shared;
+    if (sharedTicker && sharedTicker !== appTicker && typeof sharedTicker.speed === 'number') {
+      sharedTicker.speed = clean;
+    }
+
+    // Immediately sync videos & audio on scale changes
+    if (Math.abs(clean - 1) > EPSILON) {
+      this._syncAllVideos(clean);
+      if (this._affectAudio) this._syncAllAudio(clean);
+      else if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+    } else {
+      if (this._trackedVideos.size > 0) this._restoreAllVideos();
+      if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+    }
+
+    if (Math.abs(clean - prev) > EPSILON && this._listeners.size > 0) {
+      for (const fn of [...this._listeners]) {
+        try { fn(clean, prev); } catch (err) {
+          console.error(`${MODULE_ID} | time.onChange listener failed:`, err);
+        }
+      }
+    }
+  }
+
+  /* ── Video & Sequencer Synchronization ── */
+
+  _isVideoElement(el: any): boolean {
+    if (!el || typeof el !== 'object') return false;
+    if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) return true;
+    return el.tagName === 'VIDEO' && typeof el.playbackRate === 'number';
+  }
+
+  _extractEffectVideo(effect: any): any {
+    if (!effect || typeof effect !== 'object') return null;
+    const sp = effect.sprite;
+    if (!sp) return null;
+    if (this._isVideoElement(sp.video)) return sp.video;
+    const src = sp.texture?.baseTexture?.resource?.source;
+    if (this._isVideoElement(src)) return src;
+    return null;
+  }
+
+  _applyVideoScale(video: any, scale: number, explicitBaseRate?: number): void {
+    if (!video || this._exemptObjects.has(video)) return;
+    let st = this._videoStates.get(video);
+    if (!st) {
+      const inferred = Number.isFinite(explicitBaseRate) && (explicitBaseRate as number) > 0
+        ? (explicitBaseRate as number)
+        : (Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1);
+      st = { baseRate: inferred, pausedByUs: false };
+      this._videoStates.set(video, st);
+      this._trackedVideos.add(video);
+    } else if (Number.isFinite(explicitBaseRate) && (explicitBaseRate as number) > 0) {
+      st.baseRate = explicitBaseRate as number;
+    }
+
+    const desired = st.baseRate * scale;
+    if (desired < MIN_VIDEO_PLAYBACK_RATE) {
+      if (!video.paused) {
+        try { video.pause?.(); } catch { /* ignore */ }
+        st.pausedByUs = true;
+      }
+    } else {
+      const clamped = clamp(desired, MIN_VIDEO_PLAYBACK_RATE, MAX_VIDEO_PLAYBACK_RATE);
+      if (Math.abs(video.playbackRate - clamped) > 0.005) {
+        try { video.playbackRate = clamped; } catch { /* ignore */ }
+      }
+      if (st.pausedByUs) {
+        st.pausedByUs = false;
+        try {
+          const p = video.play?.();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  _restoreSingleVideo(video: any): void {
+    const st = this._videoStates.get(video);
+    if (!st) return;
+    this._videoStates.delete(video);
+    this._trackedVideos.delete(video);
+    try {
+      const clamped = clamp(st.baseRate, MIN_VIDEO_PLAYBACK_RATE, MAX_VIDEO_PLAYBACK_RATE);
+      if (Math.abs(video.playbackRate - clamped) > 0.005) {
+        video.playbackRate = clamped;
+      }
+      if (st.pausedByUs) {
+        const p = video.play?.();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch { /* ignore destroyed video */ }
+  }
+
+  _restoreAllVideos(): void {
+    for (const video of [...this._trackedVideos]) {
+      this._restoreSingleVideo(video);
+    }
+    this._trackedVideos.clear();
+  }
+
+  _syncSequencerEffect(effect: any, scale = this._scale): void {
+    if (!effect || effect._ended || effect.destroyed || this._exemptObjects.has(effect)) return;
+    const baseRate = Number(effect.__ssTimeBaseRate ?? effect.data?.playbackRate) || 1;
+    effect.__ssTimeBaseRate = baseRate;
+
+    const video = this._extractEffectVideo(effect);
+    if (video) {
+      if (this._exemptObjects.has(effect)) {
+        this._exemptObjects.add(video);
+        return;
+      }
+      if (Math.abs(scale - 1) <= EPSILON) {
+        this._restoreSingleVideo(video);
+      } else {
+        this._applyVideoScale(video, scale, baseRate);
+      }
+    }
+  }
+
+  _syncAllVideos(scale: number): void {
+    // 1) All live Sequencer effects (JB2A, Eskie, Showstopper WebM, etc.)
+    const seqEffects = (globalThis as any).Sequencer?.EffectManager?.effects;
+    if (Array.isArray(seqEffects)) {
+      for (let i = 0; i < seqEffects.length; i++) {
+        this._syncSequencerEffect(seqEffects[i], scale);
+      }
+    }
+
+    // 2) PIXI BaseTextureCache video resources (covers scene background, tiles, tokens, FXMaster, etc.)
+    const btCache = (globalThis as any).PIXI?.utils?.BaseTextureCache;
+    if (btCache && typeof btCache === 'object') {
+      for (const key in btCache) {
+        const src = btCache[key]?.resource?.source;
+        if (this._isVideoElement(src)) {
+          this._applyVideoScale(src, scale);
+        }
+      }
+    }
+
+    // 3) Direct scan of live scene tiles & tokens in case a video texture isn't cached in BaseTextureCache
+    const tiles = (globalThis as any).canvas?.tiles?.placeables;
+    if (Array.isArray(tiles)) {
+      for (let i = 0; i < tiles.length; i++) {
+        const src = tiles[i]?.mesh?.texture?.baseTexture?.resource?.source;
+        if (this._isVideoElement(src)) this._applyVideoScale(src, scale);
+      }
+    }
+    const tokens = (globalThis as any).canvas?.tokens?.placeables;
+    if (Array.isArray(tokens)) {
+      for (let i = 0; i < tokens.length; i++) {
+        const src = tokens[i]?.mesh?.texture?.baseTexture?.resource?.source;
+        if (this._isVideoElement(src)) this._applyVideoScale(src, scale);
+      }
+    }
+  }
+
+  /* ── Real-Time Audio Synchronization (WebAudio BufferSource + Foundry Sound + HTMLAudio) ── */
+
+  _isAudioElement(el: any): boolean {
+    if (!el || typeof el !== 'object') return false;
+    const AudioCtor = (globalThis as any).HTMLAudioElement;
+    if (typeof AudioCtor === 'function' && el instanceof AudioCtor) return true;
+    return el.tagName === 'AUDIO' && typeof el.playbackRate === 'number';
+  }
+
+  _isAudioBufferSourceNode(node: any): boolean {
+    if (!node || typeof node !== 'object') return false;
+    const NodeCtor = (globalThis as any).AudioBufferSourceNode;
+    if (typeof NodeCtor === 'function' && node instanceof NodeCtor) return true;
+    return Boolean(node.playbackRate && typeof node.playbackRate.value === 'number' && typeof node.start === 'function');
+  }
+
+  trackAudioNode(node: any): void {
+    if (!this._isAudioBufferSourceNode(node) || this._exemptObjects.has(node)) return;
+    if (!this._audioNodeStates.has(node)) {
+      const baseRate = Number.isFinite(node.playbackRate?.value) && node.playbackRate.value > 0
+        ? node.playbackRate.value
+        : 1;
+      const st: TrackedAudioState = { baseRate, pausedByUs: false, cleanupBound: false };
+      this._audioNodeStates.set(node, st);
+      this._trackedAudioNodes.add(node);
+      if (typeof node.addEventListener === 'function') {
+        st.cleanupBound = true;
+        try {
+          node.addEventListener('ended', () => {
+            this._trackedAudioNodes.delete(node);
+            this._audioNodeStates.delete(node);
+          }, { once: true });
+        } catch { /* ignore mock nodes */ }
+      }
+    }
+    if (this._affectAudio && Math.abs(this._scale - 1) > EPSILON) {
+      this._applyAudioBufferNodeScale(node, this._scale);
+    }
+  }
+
+  _applyAudioBufferNodeScale(node: any, scale: number): void {
+    if (!this._isAudioBufferSourceNode(node) || this._exemptObjects.has(node)) return;
+    let st = this._audioNodeStates.get(node);
+    if (!st) {
+      const baseRate = Number.isFinite(node.playbackRate?.value) && node.playbackRate.value > 0
+        ? node.playbackRate.value
+        : 1;
+      st = { baseRate, pausedByUs: false, cleanupBound: false };
+      this._audioNodeStates.set(node, st);
+      this._trackedAudioNodes.add(node);
+      if (typeof node.addEventListener === 'function') {
+        st.cleanupBound = true;
+        try {
+          node.addEventListener('ended', () => {
+            this._trackedAudioNodes.delete(node);
+            this._audioNodeStates.delete(node);
+          }, { once: true });
+        } catch { /* ignore mock nodes */ }
+      }
+    }
+    // WebAudio AudioBufferSourceNode natively supports playbackRate === 0 (true audio freeze)
+    const desired = clamp(st.baseRate * scale, 0, MAX_AUDIO_PLAYBACK_RATE);
+    try {
+      const param = node.playbackRate;
+      const now = node.context?.currentTime;
+      if (Number.isFinite(now) && typeof param.cancelScheduledValues === 'function' && typeof param.setValueAtTime === 'function') {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(desired, now);
+      }
+      if (Math.abs(param.value - desired) > 0.002) {
+        param.value = desired;
+      }
+    } catch { /* ignore stopped or detached AudioBufferSourceNode */ }
+  }
+
+  _applyAudioElementScale(el: any, scale: number): void {
+    if (!this._isAudioElement(el) || this._exemptObjects.has(el)) return;
+    let st = this._audioElementStates.get(el);
+    if (!st) {
+      const baseRate = Number.isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1;
+      const origPreservesPitch = typeof el.preservesPitch === 'boolean' ? el.preservesPitch : true;
+      st = { baseRate, pausedByUs: false, origPreservesPitch, cleanupBound: false };
+      this._audioElementStates.set(el, st);
+      this._trackedAudioElements.add(el);
+      if (typeof el.addEventListener === 'function') {
+        st.cleanupBound = true;
+        try {
+          el.addEventListener('ended', () => {
+            this._restoreSingleAudioElement(el);
+          }, { once: true });
+        } catch { /* ignore mock elements */ }
+      }
+    }
+
+    // Disable pitch preservation during dilation so slow-mo / speed-up shifts pitch naturally like cinema tape
+    try {
+      if ('preservesPitch' in el) el.preservesPitch = false;
+      if ('mozPreservesPitch' in el) el.mozPreservesPitch = false;
+      if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = false;
+    } catch { /* ignore */ }
+
+    const desired = st.baseRate * scale;
+    if (desired < MIN_AUDIO_PLAYBACK_RATE) {
+      if (!el.paused) {
+        try { el.pause?.(); } catch { /* ignore */ }
+        st.pausedByUs = true;
+      }
+    } else {
+      const clamped = clamp(desired, MIN_AUDIO_PLAYBACK_RATE, MAX_AUDIO_PLAYBACK_RATE);
+      if (Math.abs(el.playbackRate - clamped) > 0.005) {
+        try { el.playbackRate = clamped; } catch { /* ignore */ }
+      }
+      if (st.pausedByUs) {
+        st.pausedByUs = false;
+        try {
+          const p = el.play?.();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  _restoreSingleAudioNode(node: any): void {
+    const st = this._audioNodeStates.get(node);
+    if (!st) return;
+    this._audioNodeStates.delete(node);
+    this._trackedAudioNodes.delete(node);
+    try {
+      const clamped = clamp(st.baseRate, 0.01, MAX_AUDIO_PLAYBACK_RATE);
+      const param = node.playbackRate;
+      const now = node.context?.currentTime;
+      if (Number.isFinite(now) && typeof param.cancelScheduledValues === 'function' && typeof param.setValueAtTime === 'function') {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(clamped, now);
+      }
+      param.value = clamped;
+    } catch { /* ignore ended node */ }
+  }
+
+  _restoreSingleAudioElement(el: any): void {
+    const st = this._audioElementStates.get(el);
+    if (!st) return;
+    this._audioElementStates.delete(el);
+    this._trackedAudioElements.delete(el);
+    try {
+      const clamped = clamp(st.baseRate, MIN_AUDIO_PLAYBACK_RATE, MAX_AUDIO_PLAYBACK_RATE);
+      if (Math.abs(el.playbackRate - clamped) > 0.005) {
+        el.playbackRate = clamped;
+      }
+      if (typeof st.origPreservesPitch === 'boolean') {
+        if ('preservesPitch' in el) el.preservesPitch = st.origPreservesPitch;
+        if ('mozPreservesPitch' in el) el.mozPreservesPitch = st.origPreservesPitch;
+        if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = st.origPreservesPitch;
+      }
+      if (st.pausedByUs && !el.ended) {
+        const p = el.play?.();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
+  _restoreAllAudio(): void {
+    for (const node of [...this._trackedAudioNodes]) {
+      this._restoreSingleAudioNode(node);
+    }
+    this._trackedAudioNodes.clear();
+    for (const el of [...this._trackedAudioElements]) {
+      this._restoreSingleAudioElement(el);
+    }
+    this._trackedAudioElements.clear();
+  }
+
+  _syncSoundInstance(sound: any, scale = this._scale): void {
+    if (!sound || typeof sound !== 'object' || this._exemptObjects.has(sound)) return;
+    if (sound.sourceNode && this._isAudioBufferSourceNode(sound.sourceNode)) {
+      if (Math.abs(scale - 1) <= EPSILON) this._restoreSingleAudioNode(sound.sourceNode);
+      else this._applyAudioBufferNodeScale(sound.sourceNode, scale);
+    }
+    if (sound.element && this._isAudioElement(sound.element)) {
+      if (Math.abs(scale - 1) <= EPSILON) this._restoreSingleAudioElement(sound.element);
+      else this._applyAudioElementScale(sound.element, scale);
+    }
+  }
+
+  _syncAllAudio(scale: number): void {
+    if (!this._affectAudio) return;
+    // 1) All active Foundry v14 Sound instances (AudioHelper.play, game.audio.play, Sequencer sounds, playlists, ambient)
+    const playing = (globalThis as any).game?.audio?.playing;
+    if (playing && typeof playing.values === 'function') {
+      for (const sound of playing.values()) {
+        this._syncSoundInstance(sound, scale);
+      }
+    }
+    // 2) All tracked WebAudio BufferSource nodes (covers direct WebAudio playback & Sound buffer nodes)
+    for (const node of [...this._trackedAudioNodes]) {
+      this._applyAudioBufferNodeScale(node, scale);
+    }
+    // 3) All tracked HTMLAudioElements
+    for (const el of [...this._trackedAudioElements]) {
+      if (el?.ended) {
+        this._restoreSingleAudioElement(el);
+      } else {
+        this._applyAudioElementScale(el, scale);
+      }
+    }
+  }
+
+  /* ── Optional 1-Pass GPU Tint Overlay (0 FBO, 2 Triangles, 0 Cost When Idle) ── */
+
+  _ensureTintSprite(): any {
+    if (this._tintSprite && !this._tintSprite.destroyed) return this._tintSprite;
+    const parent = (globalThis as any).canvas?.interface ?? (globalThis as any).canvas?.effects;
+    const PIXIObj = (globalThis as any).PIXI;
+    if (!parent || !PIXIObj?.Sprite || !PIXIObj?.Texture?.WHITE) return null;
+
+    const pad = 1800;
+    const dims = (globalThis as any).canvas?.dimensions ?? { width: 4000, height: 4000 };
+    const sp = new PIXIObj.Sprite(PIXIObj.Texture.WHITE);
+    sp.name = 'ss-time-dilation-tint';
+    sp.zIndex = 5;
+    sp.tint = this._tintTargetColor;
+    sp.blendMode = PIXIObj.BLEND_MODES?.MULTIPLY ?? 2;
+    sp.alpha = 0;
+    sp.visible = false;
+    sp.eventMode = 'none';
+    sp.position.set(-pad, -pad);
+    sp.width = (dims.width || 4000) + pad * 2;
+    sp.height = (dims.height || 4000) + pad * 2;
+    parent.addChild(sp);
+    this._tintSprite = sp;
+    return sp;
+  }
+
+  _updateTintOverlay(rawDtMs: number): void {
+    const dtSec = rawDtMs / 1000;
+    const rate = this._tintTargetAlpha > this._tintCurrentAlpha ? 7.5 : 9.5;
+    this._tintCurrentAlpha += (this._tintTargetAlpha - this._tintCurrentAlpha) * Math.min(1, dtSec * rate);
+    if (Math.abs(this._tintTargetAlpha - this._tintCurrentAlpha) < 0.002) {
+      this._tintCurrentAlpha = this._tintTargetAlpha;
+    }
+
+    if (this._tintCurrentAlpha <= 0.002) {
+      if (this._tintSprite && !this._tintSprite.destroyed) {
+        this._tintSprite.alpha = 0;
+        this._tintSprite.visible = false;
+      }
+      return;
+    }
+
+    const sp = this._ensureTintSprite();
+    if (!sp) return;
+    sp.tint = this._tintTargetColor;
+    sp.alpha = this._tintCurrentAlpha;
+    sp.visible = true;
+  }
+
+  _destroyTintSprite(): void {
+    if (!this._tintSprite) return;
+    try {
+      this._tintSprite.parent?.removeChild?.(this._tintSprite);
+      if (!this._tintSprite.destroyed) this._tintSprite.destroy();
+    } catch { /* ignore */ }
+    this._tintSprite = null;
+    this._tintCurrentAlpha = 0;
+    this._tintTargetAlpha = 0;
+  }
+
+  _syncControlsButton(): void {
+    const active = this.isActive;
+    if (active === this._lastControlActive) return;
+    this._lastControlActive = active;
+    try {
+      const ctrl = (globalThis as any).ui?.controls;
+      if (ctrl && typeof ctrl.render === 'function' && (globalThis as any).game?.user?.isGM) {
+        ctrl.render();
+      }
+    } catch { /* ignore */ }
+  }
+
+  /* ── Hard Teardown (Scene Change) ── */
+
+  teardown(): void {
+    if (this._ramp) {
+      const resolvers = this._ramp.resolvers;
+      this._ramp = null;
+      for (const r of resolvers) r();
+    }
+    this._layers.clear();
+    this._pulseGen.clear();
+    this._affectCamera = false;
+    this._affectAudio = true;
+    this._targetScale = 1.0;
+
+    // Cancel all pending scaled timers
+    for (const entry of this._timers.values()) {
+      entry.cancelled = true;
+    }
+    this._timers.clear();
+
+    this._restoreAllVideos();
+    this._restoreAllAudio();
+    this._destroyTintSprite();
+    this._applyScaleImmediate(1.0);
+    this._stopTicker();
+    this._syncControlsButton();
+  }
+}
+
+export const timeController = new TimeDilationController();
+
+/* ─── Sequencer Prototype Bridge ─── */
+
+function patchSequencerEffectPrototype(effectInstance: any): void {
+  if (!effectInstance || typeof effectInstance !== 'object') return;
+  let proto = Object.getPrototypeOf(effectInstance);
+  // Walk up to base CanvasEffect prototype (PersistentCanvasEffect inherits from CanvasEffect)
+  while (proto && proto !== Object.prototype) {
+    if (Object.prototype.hasOwnProperty.call(proto, '_setTimeout')) break;
+    proto = Object.getPrototypeOf(proto);
+  }
+  if (!proto || proto === Object.prototype || proto[PROTO_PATCHED]) return;
+  proto[PROTO_PATCHED] = true;
+
+  const origSetTimeout = proto._setTimeout;
+  const origDestroy = proto._destroyDependencies;
+  const origCalcDuration = proto._calculateDuration;
+  const origPlayMedia = proto.playMedia;
+  const origFadeOut = proto._fadeOut;
+  const origScaleOut = proto._scaleOut;
+  const origRotateOut = proto._rotateOut;
+
+  if (typeof origSetTimeout === 'function') {
+    proto._setTimeout = function patchedSetTimeout(fn: () => void, ms: number) {
+      if (this._ended || this.destroyed) return null;
+      if (timeController.isExempt(this)) {
+        return origSetTimeout.call(this, fn, ms);
+      }
+      const delay = Number(ms);
+      if (!Number.isFinite(delay) || delay <= 0) {
+        return origSetTimeout.call(this, fn, ms);
+      }
+      // Run effect timers on Showstopper's scaled simulation clock so slow-mo / speed-up
+      // dynamically stretches or accelerates effect lifetimes in real time without clipping.
+      return timeController.setTimeout(() => {
+        if (this._ended || this.destroyed) return;
+        fn();
+      }, delay, this);
+    };
+  }
+
+  if (typeof origDestroy === 'function') {
+    proto._destroyDependencies = function patchedDestroyDependencies(...args: any[]) {
+      timeController.clearTimersForEffect(this);
+      const video = timeController._extractEffectVideo(this);
+      if (video) timeController._restoreSingleVideo(video);
+      return origDestroy.apply(this, args);
+    };
+  }
+
+  if (typeof origCalcDuration === 'function') {
+    proto._calculateDuration = function patchedCalcDuration(...args: any[]) {
+      const res = origCalcDuration.apply(this, args);
+      this.__ssTimeBaseRate = Number(this.data?.playbackRate) || 1;
+      if (timeController.isActive) {
+        timeController._syncSequencerEffect(this);
+      }
+      return res;
+    };
+  }
+
+  if (typeof origPlayMedia === 'function') {
+    proto.playMedia = function patchedPlayMedia(...args: any[]) {
+      const res = origPlayMedia.apply(this, args);
+      if (timeController.isActive) {
+        timeController._syncSequencerEffect(this);
+        if (res && typeof res.then === 'function') {
+          res.then(() => {
+            if (!this._ended && !this.destroyed && timeController.isActive) {
+              timeController._syncSequencerEffect(this);
+            }
+          }).catch(() => {});
+        }
+      }
+      return res;
+    };
+  }
+
+  // SequencerAnimationEngine checks `delay` using unscaled `ticker.elapsedMS` while advancing
+  // animation `duration` with scaled `ticker.deltaMS`. Deferring out-animations via `_setTimeout`
+  // keeps `.fadeOut()`, `.scaleOut()`, and `.rotateOut()` perfectly aligned with scaled lifetimes
+  // for both normal effects (`immediate === false`) and PersistentCanvasEffect.endEffect(extraEndDuration).
+  const wrapOutAnim = (origFn: any, dataKey: string) => {
+    if (typeof origFn !== 'function') return origFn;
+    return function patchedOutAnim(immediate: any = false) {
+      if (timeController.isExempt(this)) {
+        return origFn.call(this, immediate);
+      }
+      const isNumImmediate = typeof immediate === 'number' && Number.isFinite(immediate);
+      if (immediate !== false && !isNumImmediate) {
+        return origFn.call(this, immediate);
+      }
+      const cfg = this.data?.[dataKey];
+      if (!cfg || !this.sprite) return 0;
+      const baseDur = isNumImmediate ? immediate : (Number(this._totalDuration) || 0);
+      const dur = Number(cfg.duration) || 0;
+      const cfgDelay = Number(cfg.delay) || 0;
+      const delay = Math.max(baseDur - dur + cfgDelay, 0);
+      if (delay <= 20) {
+        return origFn.call(this, immediate);
+      }
+      this._setTimeout(() => {
+        if (this._ended || this.destroyed || !this.sprite) return;
+        // Pass `dur - cfgDelay` (can be negative when cfgDelay > dur) so Sequencer computes
+        // `Math.max(immediate - dur + cfgDelay, 0) === 0` with zero unscaled residual delay.
+        origFn.call(this, dur - cfgDelay);
+      }, delay);
+      return dur + delay;
+    };
+  };
+
+  if (typeof origFadeOut === 'function') proto._fadeOut = wrapOutAnim(origFadeOut, 'fadeOut');
+  if (typeof origScaleOut === 'function') proto._scaleOut = wrapOutAnim(origScaleOut, 'scaleOut');
+  if (typeof origRotateOut === 'function') proto._rotateOut = wrapOutAnim(origRotateOut, 'rotateOut');
+}
+
+function patchSequencerWaitSection(): void {
+  const SeqCtor = (globalThis as any).Sequence;
+  if (typeof SeqCtor !== 'function') return;
+  try {
+    const probe = new SeqCtor().wait(1);
+    const sec = probe?.sections?.[0];
+    if (!sec || typeof sec !== 'object') return;
+    const proto = Object.getPrototypeOf(sec);
+    if (!proto || proto === Object.prototype || proto[WAIT_SECTION_PATCHED]) return;
+    const origRun = proto.run;
+    if (typeof origRun !== 'function') return;
+    proto[WAIT_SECTION_PATCHED] = true;
+    proto.run = async function patchedWaitRun(...args: any[]) {
+      const dur = Number(this._waitDuration);
+      if (!Number.isFinite(dur) || dur <= 0 || timeController.isExempt(this)) {
+        return origRun.apply(this, args);
+      }
+      await timeController.wait(dur);
+    };
+  } catch { /* never break Sequencer initialization */ }
+}
+
+export function installAudioBridge(): boolean {
+  let installed = false;
+  // 1) Patch Foundry v14 foundry.audio.Sound.prototype._play so every Sound starts at current timeScale immediately
+  const SoundCls = (globalThis as any).foundry?.audio?.Sound;
+  if (SoundCls?.prototype && !SoundCls.prototype[SOUND_PATCHED]) {
+    const origPlay = SoundCls.prototype._play;
+    if (typeof origPlay === 'function') {
+      SoundCls.prototype[SOUND_PATCHED] = true;
+      SoundCls.prototype._play = function patchedSoundPlay(...args: any[]) {
+        const res = origPlay.apply(this, args);
+        try {
+          if (this.sourceNode && timeController._isAudioBufferSourceNode(this.sourceNode)) {
+            timeController.trackAudioNode(this.sourceNode);
+          }
+          if (timeController.isActive && timeController.affectAudio) {
+            timeController._syncSoundInstance(this, timeController.scale);
+          }
+        } catch { /* never break Foundry audio playback */ }
+        return res;
+      };
+      installed = true;
+    }
+  }
+
+  // 2) Patch BaseAudioContext.prototype.createBufferSource so any WebAudio buffer sound scales in real time
+  const BaseCtx = (globalThis as any).BaseAudioContext ?? (globalThis as any).AudioContext;
+  if (BaseCtx?.prototype && !BaseCtx.prototype[AUDIO_CTX_PATCHED]) {
+    const origCreate = BaseCtx.prototype.createBufferSource;
+    if (typeof origCreate === 'function') {
+      BaseCtx.prototype[AUDIO_CTX_PATCHED] = true;
+      BaseCtx.prototype.createBufferSource = function patchedCreateBufferSource(...args: any[]) {
+        const node = origCreate.apply(this, args);
+        try {
+          if (node) timeController.trackAudioNode(node);
+        } catch { /* ignore */ }
+        return node;
+      };
+      installed = true;
+    }
+  }
+  return installed;
+}
+
+export function installSequencerBridge(): boolean {
+  const em = (globalThis as any).Sequencer?.EffectManager;
+  patchSequencerWaitSection();
+  if (!em) return false;
+
+  // Patch immediately if any effect is already live
+  if (Array.isArray(em.effects) && em.effects.length > 0) {
+    patchSequencerEffectPrototype(em.effects[0]);
+  }
+
+  if (typeof em._playEffect === 'function' && !em[EFFECT_MANAGER_PATCHED]) {
+    em[EFFECT_MANAGER_PATCHED] = true;
+    const origPlayEffect = em._playEffect;
+    em._playEffect = function patchedPlayEffect(...args: any[]) {
+      const result = origPlayEffect.apply(this, args);
+      // `_playEffect` synchronously creates the CanvasEffect and adds it to `em.effects`
+      // before awaiting `_loadFile()`, so we can patch its prototype before the first timer/media runs.
+      try {
+        const list = em.effects;
+        if (Array.isArray(list) && list.length > 0) {
+          const newest = list[list.length - 1];
+          patchSequencerEffectPrototype(newest);
+          if (timeController.isActive) {
+            timeController._syncSequencerEffect(newest);
+          }
+        }
+      } catch { /* never break Sequencer playback */ }
+      return result;
+    };
+  }
+  return true;
+}
+
+/* ─── Helpers Exported for Showstopper Subsystems ─── */
+
+export function getTimeScale(): number {
+  return timeController.scale;
+}
+
+/**
+ * Scaled simulation clock (ms). Use instead of `performance.now()` / `Date.now()` for any
+ * canvas animation that computes progress from a start timestamp.
+ */
+export function simNowMs(): number {
+  return timeController.simNow();
+}
+
+/**
+ * Unscaled frame delta in ms (for camera responsiveness and FPS-based adaptive quality monitors
+ * that should NOT be fooled by slow-motion or speed-up).
+ */
+export function getRawDeltaMS(fallback = 16.6667): number {
+  const tk = (globalThis as any).canvas?.app?.ticker;
+  const elapsed = Number(tk?.elapsedMS);
+  if (Number.isFinite(elapsed) && elapsed > 0) return clamp(elapsed, 0, MAX_RAW_DT_MS);
+  return fallback;
+}
+
+/**
+ * Scaled frame delta in ms (respects global time dilation and returns 0 during freeze).
+ */
+export function getScaledDeltaMS(fallback = 16.6667): number {
+  const tk = (globalThis as any).canvas?.app?.ticker;
+  if (tk && typeof tk.deltaMS === 'number' && Number.isFinite(tk.deltaMS)) {
+    return clamp(tk.deltaMS, 0, MAX_RAW_DT_MS * MAX_SCALE);
+  }
+  return fallback * timeController.scale;
+}
+
+/**
+ * Camera frame delta in seconds: stays responsive during slow-mo/freeze unless a time layer
+ * explicitly sets `affectCamera: true`.
+ */
+export function getCameraDeltaSec(maxFrameDt = 0.05): number {
+  if (timeController.affectCamera) {
+    return Math.min(getScaledDeltaMS(16.6667) / 1000, maxFrameDt);
+  }
+  return Math.min(getRawDeltaMS(16.6667) / 1000, maxFrameDt);
+}
+
+/* ─── Settings, Controls & Public API ─── */
+
+function readToggleScaleSetting(): number {
+  try {
+    const val = (globalThis as any).game?.settings?.get?.(MODULE_ID, SETTING_TOGGLE_SCALE);
+    return sanitizeScale(val, 0.25);
+  } catch {
+    return 0.25;
+  }
+}
+
+export const timeAPI = {
+  get scale() { return timeController.scale; },
+  get targetScale() { return timeController.targetScale; },
+  get isActive() { return timeController.isActive; },
+  get isSlowMo() { return timeController.isSlowMo; },
+  get isFrozen() { return timeController.isFrozen; },
+  get rawDeltaMS() { return timeController.rawDeltaMS; },
+  get scaledDeltaMS() { return timeController.scaledDeltaMS; },
+  PRESETS: TIME_PRESETS,
+  now: () => timeController.now(),
+  simNow: () => timeController.simNow(),
+  set: (scale: number, options?: any) => timeController.set(scale, options),
+  slowMo: (scale = TIME_PRESETS.BULLET_TIME, options?: any) => timeController.slowMo(scale, options),
+  freeze: (options?: any) => timeController.freeze(options),
+  snap: (peakScale = 2.25, options?: any) => timeController.snap(peakScale, options),
+  pulse: (options?: any) => timeController.pulse(options),
+  reset: (options?: any) => timeController.reset(options),
+  clear: (options?: any) => timeController.clear(options),
+  toggle: (scale?: number, options?: any) => timeController.toggle(scale, options),
+  wait: (ms: number) => timeController.wait(ms),
+  waitReal: (ms: number) => timeController.waitReal(ms),
+  setTimeout: (fn: () => void, ms: number) => timeController.setTimeout(fn, ms),
+  clearTimeout: (id: number) => timeController.clearTimeout(id),
+  onChange: (fn: (scale: number, prevScale: number) => void) => timeController.onChange(fn),
+  markExempt: (target: any, exempt = true) => timeController.markExempt(target, exempt),
+  isExempt: (target: any) => timeController.isExempt(target),
+  getLayers: () => timeController.getLayers(),
+  playWarpSfx: (kind: 'enter' | 'exit' = 'enter') => playTimeWarpSfx(kind),
+  installSequencerBridge,
+  installAudioBridge
+};
+
+registerAPI('time', timeAPI);
+registerRawHandler(SOCKET_NS, (payload) => timeController._handleRemoteMessage(payload));
+
+if (typeof Hooks !== 'undefined' && typeof Hooks.once === 'function') {
+  Hooks.once('init', () => {
+    try {
+      game.settings?.register?.(MODULE_ID, SETTING_TOGGLE_SCALE, {
+        name: 'showstopper.TimeDilation.ScaleSettingName',
+        hint: 'showstopper.TimeDilation.ScaleSettingHint',
+        scope: 'world',
+        config: true,
+        type: Number,
+        range: { min: 0, max: 2, step: 0.05 },
+        default: 0.25
+      });
+    } catch { /* ignore in headless tests */ }
+
+    try {
+      game.keybindings?.register?.(MODULE_ID, 'toggleTimeDilation', {
+        name: 'showstopper.TimeDilation.KeybindingName',
+        hint: 'showstopper.TimeDilation.KeybindingHint',
+        restricted: true,
+        editable: [],
+        onDown: () => {
+          if (!game.user?.isGM) return false;
+          timeController.toggle(undefined, { duration: 280, style: 'bulletTime', sfx: true });
+          return true;
+        }
+      });
+    } catch { /* ignore in headless tests */ }
+  });
+
+  Hooks.once('ready', () => {
+    installSequencerBridge();
+    installAudioBridge();
+  });
+
+  Hooks.on('sequencerEffectManagerReady', () => {
+    installSequencerBridge();
+  });
+
+  Hooks.on('canvasTearDown', () => {
+    timeController.teardown();
+  });
+}

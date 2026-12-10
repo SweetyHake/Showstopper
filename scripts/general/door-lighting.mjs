@@ -1,4 +1,5 @@
 import { registerAPI } from "../core/runtime.mjs";
+import { simNowMs } from "../core/time-dilation.mjs";
 /* ─── Configuration & State ─── */
 const MODULE_ID = "showstopper";
 const SK = "doorLighting";
@@ -12,6 +13,30 @@ const DEFAULTS = {
 const VERTICAL_OPEN_THRESHOLD = 0.15;
 const VERTICAL_CLOSE_THRESHOLD = 0.85;
 const BOUNDS_PAD = 16;
+export const PEEK_PASSABLE_THRESHOLD = 0.75;
+/**
+ * Effective progress threshold [0..1] at which a door is considered open / passable.
+ * Respects `animation.strength`: for doors that open wider than standard (strength > 1,
+ * e.g. 135 deg or 180 deg swing), reaches open state at the same physical doorway clearance.
+ */
+export function getDoorOpenThreshold(doc) {
+    const anim = doc?.animation;
+    const type = anim?.type || "swing";
+    if (isVerticalDoorType(type))
+        return PEEK_PASSABLE_THRESHOLD;
+    const strength = Number(anim?.strength);
+    if (Number.isFinite(strength) && strength > 1.0) {
+        return Math.max(0.15, PEEK_PASSABLE_THRESHOLD / strength);
+    }
+    return PEEK_PASSABLE_THRESHOLD;
+}
+let _peekBridge = null;
+export function registerPeekBridge(bridge) {
+    _peekBridge = bridge;
+}
+export function isDoorLightingEnabled() {
+    return _enabled;
+}
 let _enabled = DEFAULTS.enabled;
 let _blockOpenLeaves = DEFAULTS.blockOpenLeaves;
 let _patched = false;
@@ -39,7 +64,7 @@ function syncCache() {
     _blockOpenLeaves = readBlockOpenLeaves();
 }
 /* ─── Door & Geometry Helpers ─── */
-function isAnimatedDoor(doc) {
+export function isAnimatedDoor(doc) {
     if (!doc?.isDoor)
         return false;
     const anim = doc.animation;
@@ -47,7 +72,7 @@ function isAnimatedDoor(doc) {
         return false;
     return true;
 }
-function hasAnyRestriction(doc) {
+export function hasAnyRestriction(doc) {
     if (!doc)
         return false;
     const NONE = CONST.EDGE_SENSE_TYPES.NONE;
@@ -57,6 +82,22 @@ function hasAnyRestriction(doc) {
     const sound = doc.sound ?? NONE;
     const move = doc.move ?? NONE;
     return light !== NONE || darkness !== NONE || sight !== NONE || sound !== NONE || move !== NONE;
+}
+function resolvePeekProgress(doc) {
+    if (!doc?.id || doc.ds === CONST.WALL_DOOR_STATES?.LOCKED)
+        return null;
+    if (_peekBridge?.getProgress) {
+        const p = _peekBridge.getProgress(doc);
+        if (typeof p === "number" && Number.isFinite(p) && p > 0.005 && p < 0.995) {
+            return p;
+        }
+        return null;
+    }
+    const saved = doc.getFlag?.(MODULE_ID, "doorPeek");
+    if (typeof saved === "number" && Number.isFinite(saved) && saved > 0.005 && saved < 0.995) {
+        return saved;
+    }
+    return null;
 }
 function resolveAnimType(anim) {
     const raw = anim?.type;
@@ -116,7 +157,7 @@ function leafToSegment(x, y, rotation, leafWidth, midpoint, isRight) {
  * Pure analytical open-state segments matching DoorMesh#getClosedPosition + animateSwing / animateSlide.
  * Used on initial scene load (before DoorMesh textures finish loading) and for non-rendered levels.
  */
-function computeAnalyticalOpenSegments(doc) {
+function computeAnalyticalOpenSegments(doc, progress = 1.0) {
     if (!isAnimatedDoor(doc) || !hasAnyRestriction(doc))
         return [];
     const c = doc.c;
@@ -130,11 +171,14 @@ function computeAnalyticalOpenSegments(doc) {
         return [];
     const anim = doc.animation;
     const type = resolveAnimType(anim);
-    if (isVerticalDoorType(type))
-        return [];
-    const strength = Number.isFinite(Number(anim.strength)) ? Number(anim.strength) : 1.0;
-    if (strength <= 0)
-        return [];
+    if (isVerticalDoorType(type)) {
+        return progress < VERTICAL_OPEN_THRESHOLD ? [{ ax: x0, ay: y0, bx: x1, by: y1 }] : [];
+    }
+    const baseStrength = Number.isFinite(Number(anim.strength)) ? Number(anim.strength) : 1.0;
+    const strength = baseStrength * Math.max(0, Math.min(1, progress));
+    if (strength <= 0) {
+        return progress < 1 ? [{ ax: x0, ay: y0, bx: x1, by: y1 }] : [];
+    }
     const typeCfg = CONFIG.Wall?.animationTypes?.[type] ?? {};
     const midpoint = Boolean(typeCfg.midpoint);
     const isDouble = Boolean(anim.double);
@@ -184,14 +228,14 @@ function getVerticalProgress(wall, rec) {
         }
     }
     const dur = Math.max(1, rec.animDurationMs || 750);
-    return Math.max(0, Math.min(1, (performance.now() - rec.animStartMs) / dur));
+    return Math.max(0, Math.min(1, (simNowMs() - rec.animStartMs) / dur));
 }
 /**
  * Compute current door leaf segments from live DoorMesh._animatedPosition (exact sync with rendering,
  * easing, mid-flight reversals, and custom animation types). Falls back to analytical positions if meshes
  * are not yet drawn.
  */
-function computeLiveSegments(doc, wall, rec) {
+function computeLiveSegments(doc, wall, rec, peekProgress = null) {
     if (!isAnimatedDoor(doc) || !hasAnyRestriction(doc))
         return [];
     const c = doc.c;
@@ -206,6 +250,9 @@ function computeLiveSegments(doc, wall, rec) {
     const anim = doc.animation;
     const type = resolveAnimType(anim);
     if (isVerticalDoorType(type)) {
+        if (peekProgress !== null) {
+            return peekProgress < VERTICAL_OPEN_THRESHOLD ? [{ ax: x0, ay: y0, bx: x1, by: y1 }] : [];
+        }
         if (!rec.animating)
             return [];
         const progress = getVerticalProgress(wall, rec);
@@ -215,7 +262,7 @@ function computeLiveSegments(doc, wall, rec) {
         return shouldBlock ? [{ ax: x0, ay: y0, bx: x1, by: y1 }] : [];
     }
     const strength = Number.isFinite(Number(anim.strength)) ? Number(anim.strength) : 1.0;
-    if (strength <= 0 && !rec.animating)
+    if (strength <= 0 && !rec.animating && peekProgress === null)
         return [];
     const typeCfg = CONFIG.Wall?.animationTypes?.[type] ?? {};
     const midpoint = Boolean(typeCfg.midpoint);
@@ -247,7 +294,9 @@ function computeLiveSegments(doc, wall, rec) {
         }
         return segs;
     }
-    return doc.isOpen ? computeAnalyticalOpenSegments(doc) : [];
+    if (peekProgress !== null)
+        return computeAnalyticalOpenSegments(doc, peekProgress);
+    return doc.isOpen ? computeAnalyticalOpenSegments(doc, 1.0) : [];
 }
 function usesSeparateLightCurtain(doc) {
     if (_blockOpenLeaves)
@@ -261,7 +310,7 @@ function usesSeparateLightCurtain(doc) {
  * so light streams smoothly through the widening/closing crack at 60 FPS without protruding
  * into the corridor and cutting off adjacent wall sconces into a black shadow triangle.
  */
-function computeLightCurtainSegments(doc, wall, rec) {
+function computeLightCurtainSegments(doc, wall, rec, peekProgress = null) {
     if (!isAnimatedDoor(doc) || !hasAnyRestriction(doc))
         return [];
     const NONE = CONST.EDGE_SENSE_TYPES.NONE;
@@ -339,10 +388,11 @@ function computeLightCurtainSegments(doc, wall, rec) {
         }
         return out;
     }
-    if (!doc.isOpen)
+    if (peekProgress === null && !doc.isOpen)
         return [{ ax: x0, ay: y0, bx: x1, by: y1 }];
-    const strength = Number.isFinite(Number(anim.strength)) ? Number(anim.strength) : 1.0;
-    const openDelta = Math.abs((Math.PI * strength) / 2);
+    const baseStrength = Number.isFinite(Number(anim.strength)) ? Number(anim.strength) : 1.0;
+    const effProgress = peekProgress !== null ? Math.max(0, Math.min(1, peekProgress)) : 1.0;
+    const openDelta = Math.abs((Math.PI * baseStrength * effProgress) / 2);
     const frac = Math.max(0, Math.min(1, Math.cos(openDelta)));
     if (frac <= 0.015)
         return [];
@@ -445,7 +495,7 @@ function createDoorEdge(doc, edgeId, seg, mask) {
         threshold
     });
 }
-function createMoveOnlyEdge(baseEdge) {
+function createSuppressedBaseEdge(baseEdge, keepMove) {
     const EdgeCls = foundry.canvas?.geometry?.edges?.Edge;
     if (!EdgeCls || !baseEdge)
         return null;
@@ -459,7 +509,7 @@ function createMoveOnlyEdge(baseEdge) {
         darkness: NONE,
         sight: NONE,
         sound: NONE,
-        move: baseEdge.move ?? NONE,
+        move: keepMove ? (baseEdge.move ?? NONE) : NONE,
         threshold: baseEdge.threshold ?? null,
         priority: baseEdge.priority ?? 0
     });
@@ -489,7 +539,7 @@ function findBaseWallEdge(level, doc) {
     }
     return null;
 }
-function suppressBaseEdges(doc, rec, levels) {
+function suppressBaseEdges(doc, rec, levels, keepMove = true) {
     const NONE = CONST.EDGE_SENSE_TYPES.NONE;
     for (const level of levels) {
         if (!level?.parent?.initializedEdges || !level.edges)
@@ -501,16 +551,26 @@ function suppressBaseEdges(doc, rec, levels) {
             || (existing.darkness ?? NONE) !== NONE
             || (existing.sight ?? NONE) !== NONE
             || (existing.sound ?? NONE) !== NONE;
-        if (!blocksPerception)
+        const blocksMove = (existing.move ?? NONE) !== NONE;
+        const prev = rec.suppressedBase.get(level);
+        // If we already replaced this level's base edge and keepMove matches and Foundry didn't overwrite it, keep it
+        if (prev && prev.id === existing.id && !blocksPerception) {
+            if (prev.keepMove === keepMove)
+                continue;
+            // Re-emit stub from saved original edge when keepMove flips (e.g. crossing passable threshold)
+            const stub = createSuppressedBaseEdge(prev.origEdge, keepMove);
+            if (stub) {
+                level.edges.set(existing.id, stub);
+                prev.keepMove = keepMove;
+            }
             continue;
-        // Remember the true original edge (never overwrite with a move-only stub)
-        if (!rec.suppressedBase.has(level)) {
-            rec.suppressedBase.set(level, { id: existing.id, origEdge: existing });
         }
-        else if (rec.suppressedBase.get(level).id === existing.id) {
-            rec.suppressedBase.get(level).origEdge = existing;
-        }
-        const stub = createMoveOnlyEdge(existing);
+        if (!blocksPerception && (keepMove || !blocksMove))
+            continue;
+        // Remember the true original edge (never overwrite with a stripped stub)
+        const orig = blocksPerception ? existing : (prev?.origEdge ?? existing);
+        rec.suppressedBase.set(level, { id: existing.id, origEdge: orig, keepMove });
+        const stub = createSuppressedBaseEdge(orig, keepMove);
         if (stub)
             level.edges.set(existing.id, stub);
     }
@@ -533,9 +593,10 @@ function restoreBaseEdges(rec, shouldRestore) {
     rec.suppressedBase.clear();
 }
 function removeLeafEdges(rec) {
-    if ((!rec.edgeIds.length && !rec.lightEdgeIds.length) || !rec.levels.size) {
+    if ((!rec.edgeIds.length && !rec.lightEdgeIds.length && !rec.moveEdgeId) || !rec.levels.size) {
         rec.edgeIds = [];
         rec.lightEdgeIds = [];
+        rec.moveEdgeId = null;
         rec.segs = [];
         rec.levels.clear();
         return;
@@ -547,19 +608,22 @@ function removeLeafEdges(rec) {
             level.edges.delete(eid);
         for (const lid of rec.lightEdgeIds)
             level.edges.delete(lid);
+        if (rec.moveEdgeId)
+            level.edges.delete(rec.moveEdgeId);
     }
     rec.edgeIds = [];
     rec.lightEdgeIds = [];
+    rec.moveEdgeId = null;
     rec.segs = [];
     rec.levels.clear();
 }
-function computeDoorSignature(leafSegs, lightSegs, blockMove, separateLight) {
-    const mode = `${blockMove ? "M" : "-"}${separateLight ? "C" : "L"}:`;
+function computeDoorSignature(leafSegs, lightSegs, blockMove, separateLight, doorwayMoveBlock = false) {
+    const mode = `${blockMove ? "M" : "-"}${separateLight ? "C" : "L"}${doorwayMoveBlock ? "D" : "-"}:`;
     return separateLight
         ? `${mode}${segmentsSignature(leafSegs)}#${segmentsSignature(lightSegs)}`
         : `${mode}${segmentsSignature(leafSegs)}`;
 }
-function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight, lightSegs) {
+function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight, lightSegs, doorwayMoveBlock = false) {
     // Remove stale edges from levels this wall no longer belongs to
     const levelSet = new Set(levels);
     for (const oldLvl of rec.levels) {
@@ -568,6 +632,8 @@ function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight,
                 oldLvl.edges.delete(eid);
             for (const lid of rec.lightEdgeIds)
                 oldLvl.edges.delete(lid);
+            if (rec.moveEdgeId)
+                oldLvl.edges.delete(rec.moveEdgeId);
         }
     }
     const nextLeafIds = [];
@@ -580,7 +646,8 @@ function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight,
             nextLightIds.push(`${EDGE_PREFIX}${doc.id}.L.${i}`);
         }
     }
-    // Delete surplus leaf & light-curtain IDs
+    const nextMoveId = doorwayMoveBlock ? `${EDGE_PREFIX}${doc.id}.M` : null;
+    // Delete surplus leaf, light-curtain & doorway-move IDs
     for (const oldId of rec.edgeIds) {
         if (!nextLeafIds.includes(oldId)) {
             for (const lvl of levels)
@@ -592,6 +659,10 @@ function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight,
             for (const lvl of levels)
                 lvl?.edges?.delete(oldLid);
         }
+    }
+    if (rec.moveEdgeId && !nextMoveId) {
+        for (const lvl of levels)
+            lvl?.edges?.delete(rec.moveEdgeId);
     }
     const leafMask = {
         light: !separateLight,
@@ -605,9 +676,20 @@ function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight,
         sound: false,
         move: false
     };
+    const moveMask = {
+        light: false,
+        sight: false,
+        sound: false,
+        move: true
+    };
+    const c = doc?.c;
+    const doorwaySeg = (nextMoveId && Array.isArray(c) && c.length >= 4)
+        ? { ax: c[0], ay: c[1], bx: c[2], by: c[3] }
+        : null;
     const activeLevels = new Set();
     const insertedLeafIds = new Set();
     const insertedLightIds = new Set();
+    let insertedMove = false;
     for (const lvl of levels) {
         if (!lvl?.parent?.initializedEdges || !lvl.edges)
             continue;
@@ -636,14 +718,26 @@ function applyLeafSegments(doc, rec, levels, leafSegs, blockMove, separateLight,
                 }
             }
         }
+        if (nextMoveId && doorwaySeg) {
+            const edge = createDoorEdge(doc, nextMoveId, doorwaySeg, moveMask);
+            if (edge) {
+                lvl.edges.set(nextMoveId, edge);
+                insertedMove = true;
+                addedOnLevel = true;
+            }
+            else {
+                lvl.edges.delete(nextMoveId);
+            }
+        }
         if (addedOnLevel)
             activeLevels.add(lvl);
     }
     rec.edgeIds = insertedLeafIds.size ? nextLeafIds.filter(id => insertedLeafIds.has(id)) : [];
     rec.lightEdgeIds = insertedLightIds.size ? nextLightIds.filter(id => insertedLightIds.has(id)) : [];
+    rec.moveEdgeId = insertedMove ? nextMoveId : null;
     rec.segs = insertedLeafIds.size ? leafSegs : [];
     rec.levels = activeLevels;
-    rec.lastSig = computeDoorSignature(leafSegs, separateLight ? lightSegs : [], blockMove, separateLight);
+    rec.lastSig = computeDoorSignature(leafSegs, separateLight ? lightSegs : [], blockMove, separateLight, doorwayMoveBlock);
 }
 /* ─── Targeted Perception Refresh ─── */
 function circleIntersectsBounds(cx, cy, r, b) {
@@ -777,6 +871,7 @@ function getOrCreateRecord(doc, wall) {
             wall: wall ?? doc.object ?? null,
             edgeIds: [],
             lightEdgeIds: [],
+            moveEdgeId: null,
             segs: [],
             levels: new Set(),
             suppressedBase: new Map(),
@@ -787,6 +882,8 @@ function getOrCreateRecord(doc, wall) {
             pendingMeshes: new Set(),
             animStartMs: 0,
             animDurationMs: 750,
+            peekPassable: null,
+            lastSnowProgress: Boolean(doc.isOpen) ? 1 : 0,
             lastSig: ""
         };
         _records.set(doc.id, rec);
@@ -830,9 +927,15 @@ function beginDoorAnimation(doc, wall, mesh, targetOpen) {
         return;
     // Start a new animation generation if not animating or direction changed
     if (!rec.animating || rec.targetOpen !== targetOpen) {
+        if (!rec.animating) {
+            const peekStart = _peekBridge?.getProgress ? _peekBridge.getProgress(doc) : null;
+            rec.lastSnowProgress = peekStart !== null && peekStart !== undefined
+                ? Math.max(0, Math.min(1, peekStart))
+                : (targetOpen ? 0 : 1);
+        }
         rec.animGen++;
         rec.pendingMeshes.clear();
-        rec.animStartMs = performance.now();
+        rec.animStartMs = simNowMs();
         rec.animDurationMs = Number(doc.animation?.duration) || 750;
     }
     rec.animating = true;
@@ -868,6 +971,13 @@ function finalizeDoorAnimation(rec) {
     rec.pendingMeshes.clear();
     _animatingIds.delete(rec.id);
     const doc = rec.doc;
+    if (doc) {
+        const finalP = doc.isOpen ? 1 : 0;
+        if (Math.abs(finalP - rec.lastSnowProgress) >= 0.02) {
+            globalThis.showstopper?.bloodSdk?.notifyDoorProgress?.(doc, rec.lastSnowProgress, finalP, { live: true, settled: true });
+            rec.lastSnowProgress = finalP;
+        }
+    }
     const levels = getWallLevels(doc);
     const prevBounds = rec.bounds;
     if (!_enabled || !doc || !isAnimatedDoor(doc) || !hasAnyRestriction(doc)) {
@@ -969,6 +1079,12 @@ function onTickerFrame() {
         const nextBounds = computeSegmentsBounds(segs, doc);
         applyLeafSegments(doc, rec, levels, segs, false, sepLight, lightSegs);
         rec.bounds = nextBounds;
+        const animP = getVerticalProgress(rec.wall, rec);
+        const curSnowP = rec.targetOpen ? animP : (1 - animP);
+        if (Math.abs(curSnowP - rec.lastSnowProgress) >= 0.14) {
+            globalThis.showstopper?.bloodSdk?.notifyDoorProgress?.(doc, rec.lastSnowProgress, curSnowP, { live: true, settled: false });
+            rec.lastSnowProgress = curSnowP;
+        }
         batchBounds = unionBounds(batchBounds, unionBounds(prevBounds, nextBounds));
         for (const lvl of levels)
             affectedLevels.add(lvl);
@@ -989,6 +1105,72 @@ function onTickerFrame() {
         detachTicker();
 }
 /**
+ * Apply live edges for a partially opened ("peeked") animated door at `progress ∈ (0, 1)`.
+ * Suppresses the closed base edge (keeping or clearing doorway movement depending on the
+ * passable threshold) and refreshes affected lighting/vision synchronously in the same frame.
+ */
+export function syncDoorPeek(doc, wall, progress, { immediate = true, includeSounds = false } = {}) {
+    if (!_enabled || !doc?.id || wall?.isPreview || doc.object?.isPreview)
+        return;
+    if (!isAnimatedDoor(doc) || !hasAnyRestriction(doc))
+        return;
+    if (!(progress > 0.005 && progress < 0.995)) {
+        clearDoorPeek(doc, wall, { immediate, triggerPerception: true });
+        return;
+    }
+    const levels = getWallLevels(doc);
+    if (!levels.length)
+        return;
+    const rec = getOrCreateRecord(doc, wall);
+    rec.animating = false;
+    rec.pendingMeshes.clear();
+    _animatingIds.delete(rec.id);
+    const passable = progress >= getDoorOpenThreshold(doc);
+    const prevPassable = rec.peekPassable;
+    rec.peekPassable = passable;
+    // Suppress native closed edge (preserving move while narrow; releasing move once passable)
+    if (!doc.isOpen) {
+        suppressBaseEdges(doc, rec, levels, !passable);
+    }
+    else {
+        rec.suppressedBase.clear();
+    }
+    // If the door is formally OPEN (ds === 1) and being closed slowly below passable threshold,
+    // place a move-only barrier across the doorway so tokens cannot squeeze through a narrow crack.
+    const doorwayMoveBlock = !passable && Boolean(doc.isOpen)
+        && (doc.move ?? CONST.EDGE_SENSE_TYPES.NONE) !== CONST.EDGE_SENSE_TYPES.NONE;
+    const sepLight = usesSeparateLightCurtain(doc);
+    const segs = computeLiveSegments(doc, rec.wall, rec, progress);
+    const lightSegs = sepLight ? computeLightCurtainSegments(doc, rec.wall, rec, progress) : [];
+    const sig = computeDoorSignature(segs, lightSegs, passable, sepLight, doorwayMoveBlock);
+    const passableChanged = prevPassable !== null && prevPassable !== passable;
+    if (sig === rec.lastSig && !passableChanged && rec.levels.size === levels.length && levels.every(l => rec.levels.has(l))) {
+        return;
+    }
+    const prevBounds = rec.bounds;
+    const nextBounds = computeSegmentsBounds(segs, doc);
+    applyLeafSegments(doc, rec, levels, segs, passable, sepLight, lightSegs, doorwayMoveBlock);
+    rec.bounds = nextBounds;
+    if (passableChanged && (doc.move ?? CONST.EDGE_SENSE_TYPES.NONE) !== CONST.EDGE_SENSE_TYPES.NONE && levels.some(l => l?.isView)) {
+        canvas.tokens?.recalculatePlannedMovementPaths?.();
+    }
+    refreshAffectedPerception(levels, unionBounds(prevBounds, nextBounds), doc, {
+        includeSounds,
+        immediate
+    });
+}
+export function clearDoorPeek(doc, wall, { immediate = false, triggerPerception = true } = {}) {
+    if (!doc?.id)
+        return;
+    const rec = _records.get(doc.id);
+    if (rec)
+        rec.peekPassable = null;
+    syncDoorStatic(doc, wall ?? doc.object, { triggerPerception });
+    if (immediate && typeof canvas?.perception?.applyRenderFlags === "function") {
+        canvas.perception.applyRenderFlags();
+    }
+}
+/**
  * Synchronize a single wall document in static (non-animating) state.
  */
 function syncDoorStatic(doc, wall, { triggerPerception = false, deleted = false } = {}) {
@@ -1002,7 +1184,7 @@ function syncDoorStatic(doc, wall, { triggerPerception = false, deleted = false 
             existing.wall = wall;
         const levels = getWallLevels(doc);
         if (!existing.targetOpen) {
-            suppressBaseEdges(doc, existing, levels);
+            suppressBaseEdges(doc, existing, levels, true);
         }
         else {
             existing.suppressedBase.clear();
@@ -1011,8 +1193,49 @@ function syncDoorStatic(doc, wall, { triggerPerception = false, deleted = false 
         const segs = computeLiveSegments(doc, existing.wall, existing);
         const lightSegs = sepLight ? computeLightCurtainSegments(doc, existing.wall, existing) : [];
         const nextBounds = computeSegmentsBounds(segs, doc);
-        applyLeafSegments(doc, existing, levels, segs, false, sepLight, lightSegs);
+        applyLeafSegments(doc, existing, levels, segs, false, sepLight, lightSegs, false);
         existing.bounds = nextBounds;
+        return;
+    }
+    // Partially opened ("peeked") door at rest -> maintain live peek edges even when ds === CLOSED
+    const peekProgress = (!deleted && _enabled && isAnimatedDoor(doc) && hasAnyRestriction(doc))
+        ? resolvePeekProgress(doc)
+        : null;
+    if (peekProgress !== null) {
+        const levels = getWallLevels(doc);
+        if (!levels.length)
+            return;
+        const rec = getOrCreateRecord(doc, wall);
+        const passable = peekProgress >= getDoorOpenThreshold(doc);
+        rec.peekPassable = passable;
+        if (!doc.isOpen) {
+            suppressBaseEdges(doc, rec, levels, !passable);
+        }
+        else {
+            rec.suppressedBase.clear();
+        }
+        const doorwayMoveBlock = !passable && Boolean(doc.isOpen)
+            && (doc.move ?? CONST.EDGE_SENSE_TYPES.NONE) !== CONST.EDGE_SENSE_TYPES.NONE;
+        const sepLight = usesSeparateLightCurtain(doc);
+        const segs = computeLiveSegments(doc, rec.wall, rec, peekProgress);
+        const lightSegs = sepLight ? computeLightCurtainSegments(doc, rec.wall, rec, peekProgress) : [];
+        const sig = computeDoorSignature(segs, lightSegs, passable, sepLight, doorwayMoveBlock);
+        if (sig === rec.lastSig && rec.levels.size === levels.length && levels.every(l => rec.levels.has(l))) {
+            return;
+        }
+        const prevBounds = rec.bounds;
+        const nextBounds = computeSegmentsBounds(segs, doc);
+        applyLeafSegments(doc, rec, levels, segs, passable, sepLight, lightSegs, doorwayMoveBlock);
+        rec.bounds = nextBounds;
+        if (triggerPerception) {
+            if ((doc.move ?? CONST.EDGE_SENSE_TYPES.NONE) !== CONST.EDGE_SENSE_TYPES.NONE && levels.some(l => l?.isView)) {
+                canvas.tokens?.recalculatePlannedMovementPaths?.();
+            }
+            refreshAffectedPerception(levels, unionBounds(prevBounds, nextBounds), doc, {
+                includeSounds: true,
+                immediate: false
+            });
+        }
         return;
     }
     // Disabled, deleted, closed, or not an animated door -> clean up any leaf edges
@@ -1022,6 +1245,7 @@ function syncDoorStatic(doc, wall, { triggerPerception = false, deleted = false 
         const prevLevels = [...existing.levels];
         const prevBounds = existing.bounds;
         existing.animating = false;
+        existing.peekPassable = null;
         existing.pendingMeshes.clear();
         _animatingIds.delete(existing.id);
         removeLeafEdges(existing);
@@ -1042,11 +1266,12 @@ function syncDoorStatic(doc, wall, { triggerPerception = false, deleted = false 
     if (!levels.length)
         return;
     const rec = getOrCreateRecord(doc, wall);
+    rec.peekPassable = null;
     rec.suppressedBase.clear();
     const sepLight = usesSeparateLightCurtain(doc);
     const segs = computeLiveSegments(doc, rec.wall, rec);
     const lightSegs = sepLight ? computeLightCurtainSegments(doc, rec.wall, rec) : [];
-    const sig = computeDoorSignature(segs, lightSegs, true, sepLight);
+    const sig = computeDoorSignature(segs, lightSegs, true, sepLight, false);
     if (!segs.length && !lightSegs.length) {
         const prevBounds = rec.bounds;
         removeLeafEdges(rec);
@@ -1204,8 +1429,11 @@ function installPatches() {
             const res = wrapped.call(this, animation);
             const wall = this.object;
             const doc = wall?.document;
-            if (_enabled && doc?.id && !wall?.isPreview && isAnimatedDoor(doc) && doc.isOpen) {
-                syncDoorStatic(doc, wall, { triggerPerception: Boolean(canvas?.ready) });
+            if (_enabled && doc?.id && !wall?.isPreview && isAnimatedDoor(doc)) {
+                _peekBridge?.onMeshInit?.(doc, wall, this);
+                if (doc.isOpen || resolvePeekProgress(doc) !== null) {
+                    syncDoorStatic(doc, wall, { triggerPerception: Boolean(canvas?.ready) });
+                }
             }
             return res;
         };
@@ -1214,6 +1442,12 @@ function installPatches() {
             const doc = wall?.document;
             const targetOpen = Boolean(open ?? wall?.isOpen);
             let gen = -1;
+            if (doc?.id && !wall?.isPreview && isAnimatedDoor(doc)) {
+                if (_peekBridge?.shouldSuppressAnimate?.(doc, wall, this, targetOpen)) {
+                    return Promise.resolve(false);
+                }
+                _peekBridge?.onMeshAnimate?.(doc, wall, this, targetOpen);
+            }
             if (_enabled && doc?.id && !wall?.isPreview && isAnimatedDoor(doc) && hasAnyRestriction(doc)) {
                 beginDoorAnimation(doc, wall, this, targetOpen);
                 gen = _records.get(doc.id)?.animGen ?? -1;
@@ -1222,11 +1456,18 @@ function installPatches() {
             if (gen !== -1 && promise && typeof promise.finally === "function") {
                 promise.finally(() => onMeshAnimationSettled(this, gen));
             }
+            if (doc?.id && !wall?.isPreview && isAnimatedDoor(doc) && promise && typeof promise.then === "function") {
+                promise.then((completed) => {
+                    if (completed === false) {
+                        _peekBridge?.onAnimateSkipped?.(doc, wall, this, targetOpen);
+                    }
+                }).catch(() => { });
+            }
             return promise;
         };
         if (hasLibWrapper) {
             libWrapper.register(MODULE_ID, "foundry.canvas.containers.DoorMesh.prototype.initialize", wrapMeshInit, "WRAPPER");
-            libWrapper.register(MODULE_ID, "foundry.canvas.containers.DoorMesh.prototype.animate", wrapMeshAnimate, "WRAPPER");
+            libWrapper.register(MODULE_ID, "foundry.canvas.containers.DoorMesh.prototype.animate", wrapMeshAnimate, "MIXED");
         }
         else {
             if (DoorMeshCls.prototype.initialize && !DoorMeshCls.prototype.initialize.__showstopperDoorLighting) {
@@ -1324,6 +1565,7 @@ Hooks.once("init", () => {
         default: DEFAULTS.enabled,
         onChange: () => {
             syncCache();
+            _peekBridge?.onLightingToggle?.(_enabled);
             if (_enabled) {
                 syncSceneDoors(canvas?.scene, { triggerPerception: true });
             }

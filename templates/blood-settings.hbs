@@ -1,4 +1,5 @@
 <div class="effect-settings-form">
+    <div class="effect-settings-body">
     {{#each sections as |section|}}
     <fieldset class="settings-fieldset">
         <legend>
@@ -40,6 +41,7 @@
         {{/each}}
     </fieldset>
     {{/each}}
+    </div>
     <footer class="form-footer">
         <button type="button" class="form-btn btn-secondary" data-act="test" data-tooltip="{{testHint}}">
             <i class="fas fa-vial" aria-hidden="true"></i>

@@ -19,6 +19,7 @@ const WATCH = process.argv.includes('--watch');
 
 const FREE_JS_ENTRIES = [
     './scripts/main.mjs',
+    './scripts/core/time-dilation.mjs',
     './scripts/general/mesh-animator.mjs',
     './scripts/general/cinematic-bars.mjs',
     './scripts/general/drag-preview.mjs',
@@ -28,8 +29,8 @@ const FREE_JS_ENTRIES = [
     './scripts/animations/token-movement.mjs',
     './scripts/general/smooth-camera.mjs',
     './scripts/general/smooth-scroll.mjs',
-    './scripts/general/soft-fog.mjs',
     './scripts/general/door-lighting.mjs',
+    './scripts/general/door-peek.mjs',
     './scripts/general/immersive-vision.mjs',
     './scripts/vignette/vignette.js',
     './scripts/general/damage-numbers.mjs',

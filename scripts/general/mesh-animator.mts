@@ -1,6 +1,7 @@
 import { registerAPI } from "../core/runtime.mjs";
 import { registerRawHandler, emitRaw } from "../core/socket-manager.mjs";
 import { CanvasEffect, canvasEffects } from "../core/effect-manager.mjs";
+import { getScaledDeltaMS } from "../core/time-dilation.mjs";
 import { is3DCanvasActive, applyToken3DOffset, resetToken3DOffset, flashToken3D } from "../integrations/levels-3d.mjs";
 
 /* ─── Easing & Offset State ─── */
@@ -10,14 +11,31 @@ const MESH_EASING = {
   easeIn: (t) => t * t,
   easeOut: (t) => t * (2 - t),
   easeInOut: (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t),
+  easeInQuad: (t) => t * t,
+  easeOutQuad: (t) => t * (2 - t),
+  easeInOutQuad: (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t),
   easeOutCubic: (t) => { t--; return t * t * t + 1; },
   easeInCubic: (t) => t * t * t,
+  easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
   easeOutQuart: (t) => { t--; return 1 - t * t * t * t; },
   easeInQuart: (t) => t * t * t * t,
+  easeInOutQuart: (t) => (t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2),
+  easeOutQuint: (t) => 1 - Math.pow(1 - t, 5),
+  easeInSine: (t) => 1 - Math.cos((t * Math.PI) / 2),
+  easeOutSine: (t) => Math.sin((t * Math.PI) / 2),
+  easeInOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
   easeOutExpo: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t)),
   easeInBack: (t) => { const s = 1.70158; return t * t * ((s + 1) * t - s); },
   easeOutBack: (t) => { const s = 1.70158; t--; return t * t * ((s + 1) * t + s) + 1; }
 };
+
+function unwrapShortestAngle(deg) {
+  if (!Number.isFinite(deg)) return 0;
+  let a = deg % 360;
+  if (a > 180) a -= 360;
+  else if (a <= -180) a += 360;
+  return a;
+}
 
 let _seq = 0;
 
@@ -34,6 +52,7 @@ const lastWritten = new Map(); // tokenId → { x, y, baseScaleX, baseScaleY }
 // Animations on the same token run strictly sequentially so tickers never overlap
 // on a single mesh and shared offset state.
 const tokenQueues = new Map(); // tokenId → Promise
+const tokenCancelGen = new Map(); // tokenId → number (bumped on immediate duration<=0 reset)
 
 function getOffset(tokenId) {
   if (!activeOffsets.has(tokenId)) {
@@ -179,7 +198,7 @@ function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity =
   const prev = mesh.filters;
   mesh.filters = prev?.length ? [...prev, filter] : [filter];
 
-  const startTime = performance.now();
+  let elapsedMs = 0;
   const effect = new CanvasEffect(`mesh-flash-${tokenId}-${++_seq}`, { tokenId });
   let cleaned = false;
 
@@ -198,7 +217,8 @@ function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity =
       effect.complete();
       return;
     }
-    const t = Math.min(1, (performance.now() - startTime) / dur);
+    elapsedMs += getScaledDeltaMS(16.6667);
+    const t = Math.min(1, elapsedMs / dur);
     if (t >= 1) {
       effect.complete();
       return;
@@ -221,8 +241,12 @@ function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity =
  * the previous one finishes (or is cancelled).
  */
 function enqueueTokenTask(tokenId, fn) {
+  const gen = tokenCancelGen.get(tokenId) ?? 0;
   const prev = tokenQueues.get(tokenId) ?? Promise.resolve();
-  const task = prev.catch(() => {}).then(fn);
+  const task = prev.catch(() => {}).then(() => {
+    if ((tokenCancelGen.get(tokenId) ?? 0) !== gen) return;
+    return fn();
+  });
   tokenQueues.set(tokenId, task);
   // Swallow rejections on the fire-and-forget chain (raw socket handlers are not
   // awaited): a synchronous throw inside a task won't trigger an unhandled rejection,
@@ -237,12 +261,17 @@ function enqueueMeshAnimation(data) {
   return enqueueTokenTask(data.tokenId, () => animateMeshLocal(data));
 }
 
-// Resets also go through the token queue: stopForToken inside resetMeshPosition resolves
-// the active animation's done() — without queueing, the next queued task would start in
-// a microtask CONCURRENTLY with the reset tween, causing two tickers to write to the same
-// mesh and shared offset maps (activeOffsets/lastWritten) simultaneously.
+// Smooth resets (`duration > 0`) go through the token queue so they run after the
+// preceding animation completes. Immediate resets (`duration <= 0`, e.g. emergency
+// cancellation on `_halt()`/`_dispose()`) cancel active + pending queued tasks
+// immediately and restore the mesh synchronously so zero tickers or offsets leak.
 function enqueueMeshReset(data) {
-  return enqueueTokenTask(data.tokenId, () => resetMeshPosition(data.tokenId, data.duration ?? 0));
+  const dur = Number(data.duration) || 0;
+  if (dur <= 0) {
+    tokenCancelGen.set(data.tokenId, (tokenCancelGen.get(data.tokenId) ?? 0) + 1);
+    return resetMeshPosition(data.tokenId, 0, data.options ?? {});
+  }
+  return enqueueTokenTask(data.tokenId, () => resetMeshPosition(data.tokenId, dur, data.options ?? {}));
 }
 
 function animateMeshLocal(data) {
@@ -256,42 +285,52 @@ function animateMeshLocal(data) {
   }
 
   const { mesh } = token;
-  const { props, options } = data;
+  const props = data.props ?? {};
+  const options = data.options ?? {};
   const tokenId = data.tokenId;
-  const durationMs = options.duration || 500;
+  const durationMs = Math.max(1, Number(options.duration) || 500);
   const ease = MESH_EASING[options.easing] || MESH_EASING.linear;
   const offset = getOffset(tokenId);
   token._ssMeshAnimOffset = offset;
   const written = getWritten(token, tokenId, mesh, offset);
 
-  // Normalize supported deltas: x, y, scale (uniform), scaleX, scaleY, angle
-  const normProps: Record<string, number> = {};
-  if (props?.x) normProps.x = Number(props.x) || 0;
-  if (props?.y) normProps.y = Number(props.y) || 0;
-  const uniScale = Number(props?.scale) || 0;
-  const sxDelta = (Number(props?.scaleX) || 0) + uniScale;
-  const syDelta = (Number(props?.scaleY) || 0) + uniScale;
-  if (sxDelta) normProps.scaleX = sxDelta;
-  if (syDelta) normProps.scaleY = syDelta;
-  if (props?.angle) normProps.angle = Number(props.angle) || 0;
+  // Normalize supported cumulative deltas: x, y, scale (uniform), scaleX, scaleY, angle
+  const dx = Number(props.x) || 0;
+  const dy = Number(props.y) || 0;
+  const uniScale = Number(props.scale) || 0;
+  const dSX = (Number(props.scaleX) || 0) + uniScale;
+  const dSY = (Number(props.scaleY) || 0) + uniScale;
+  const dAng = Number(props.angle) || 0;
 
-  const hasPosProps = Boolean(normProps.x || normProps.y);
-  const hasDeformProps = Boolean(normProps.scaleX || normProps.scaleY || normProps.angle);
+  // Optional transient mid-flight choreography channels (all zero at t=0 and t=1,
+  // except spinDeg whose non-360 remainder folds cleanly into angle while full turns
+  // normalize out at completion without visual snap).
+  const arcX = Number(options.arcX) || 0;
+  const arcY = Number(options.arcY) || 0;
+  const jumpHeight = Number(options.jumpHeight) || 0;
+  const jumpScale = Number(options.jumpScale) || 0;
+  const peakScaleX = Number(options.peakScaleX) || 0;
+  const peakScaleY = Number(options.peakScaleY) || 0;
+  const peakAngle = Number(options.peakAngle) || 0;
+  const spinDeg = Number(options.spinDeg) || 0;
+
+  const hasPosProps = Boolean(dx || dy || arcX || arcY || jumpHeight);
+  const hasDeformProps = Boolean(dSX || dSY || dAng || jumpScale || peakScaleX || peakScaleY || peakAngle || spinDeg);
 
   // done() resolves on both natural completion (complete()) and cancellation
   // (stop(): stopForToken / canvasTearDown) — awaiting callers never hang.
   const effect = new CanvasEffect(`mesh-anim-${tokenId}-${++_seq}`, { tokenId });
 
-  const startTime = performance.now();
-  const startCenter = token.center ?? { x: mesh.position.x - offset.x, y: mesh.position.y - offset.y };
-  const baseCenterX = startCenter.x;
-  const baseCenterY = startCenter.y;
-  const propKeys = Object.keys(normProps);
-  if (propKeys.length === 0) {
+  if (!hasPosProps && !hasDeformProps) {
     effect.complete();
     return effect.done();
   }
-  const applied = Object.fromEntries(propKeys.map((k) => [k, 0]));
+
+  let elapsedMs = 0;
+  const startCenter = token.center ?? { x: mesh.position.x - offset.x, y: mesh.position.y - offset.y };
+  const baseCenterX = startCenter.x;
+  const baseCenterY = startCenter.y;
+  const applied = { x: 0, y: 0, scaleX: 0, scaleY: 0, angle: 0 };
 
   const tick = () => {
     if (effect.stopped) return;
@@ -335,18 +374,39 @@ function animateMeshLocal(data) {
       mesh.position.y = curCenter.y + offset.y;
     }
 
-    const elapsed = performance.now() - startTime;
-    const tNorm = Math.min(elapsed / durationMs, 1);
-    const eased = ease(tNorm);
+    elapsedMs += getScaledDeltaMS(16.6667);
+    const tNorm = Math.min(elapsedMs / durationMs, 1);
+    const eased = tNorm >= 1 ? 1 : ease(tNorm);
+    const sinT = tNorm >= 1 ? 0 : Math.sin(Math.PI * tNorm);
+    const sinE = tNorm >= 1 ? 0 : Math.sin(Math.PI * Math.max(0, Math.min(1, eased)));
 
-    for (const k of propKeys) {
-      const targetDelta = (normProps[k] ?? 0) * eased;
-      const diff = targetDelta - applied[k];
-      if (k === "x" || k === "y") {
-        mesh.position[k] += diff;
-      }
-      offset[k] += diff;
-      applied[k] = targetDelta;
+    const targetX = dx * eased + arcX * sinE;
+    const targetY = dy * eased + arcY * sinE - jumpHeight * sinT;
+    const targetSX = dSX * eased + (peakScaleX + jumpScale) * sinT;
+    const targetSY = dSY * eased + (peakScaleY + jumpScale) * sinT;
+    const targetAng = dAng * eased + peakAngle * sinT + spinDeg * eased;
+
+    if (hasPosProps) {
+      const diffX = targetX - applied.x;
+      const diffY = targetY - applied.y;
+      mesh.position.x += diffX;
+      mesh.position.y += diffY;
+      offset.x += diffX;
+      offset.y += diffY;
+      applied.x = targetX;
+      applied.y = targetY;
+    }
+
+    if (hasDeformProps) {
+      const diffSX = targetSX - applied.scaleX;
+      const diffSY = targetSY - applied.scaleY;
+      const diffAng = targetAng - applied.angle;
+      offset.scaleX += diffSX;
+      offset.scaleY += diffSY;
+      offset.angle += diffAng;
+      applied.scaleX = targetSX;
+      applied.scaleY = targetSY;
+      applied.angle = targetAng;
     }
 
     if (hasDeformProps || offset.scaleX !== 0 || offset.scaleY !== 0 || offset.angle !== 0) {
@@ -363,6 +423,11 @@ function animateMeshLocal(data) {
     }
 
     if (tNorm >= 1) {
+      // Strip full 360-degree spin revolutions cleanly on completion (visually identical mod 360)
+      if (spinDeg !== 0) {
+        const fullTurns = Math.trunc(spinDeg / 360) * 360;
+        if (fullTurns !== 0) offset.angle -= fullTurns;
+      }
       // Snap tiny floating-point residuals near zero
       if (Math.abs(offset.scaleX) < 1e-5) offset.scaleX = 0;
       if (Math.abs(offset.scaleY) < 1e-5) offset.scaleY = 0;
@@ -383,8 +448,10 @@ function animateMeshLocal(data) {
  * Smoothly return a token's mesh position and deformation to zero over `duration` ms.
  * `duration = 0` resets immediately. Returns a completion promise — the token queue
  * awaits it so subsequent tasks never start on top of a running reset tween.
+ * Supports optional return choreography arcs (`easing`, `arcX`, `arcY`, `jumpHeight`,
+ * `jumpScale`, `peakScaleX`, `peakScaleY`, `peakAngle`, `spinDeg`).
  */
-function resetMeshPosition(tokenId, duration = 0) {
+function resetMeshPosition(tokenId, duration = 0, options: any = {}) {
   const token = canvas.tokens.get(tokenId);
   if (!token?.mesh) {
     activeOffsets.delete(tokenId);
@@ -438,12 +505,22 @@ function resetMeshPosition(tokenId, duration = 0) {
   const startY = offset.y;
   const startSX = offset.scaleX;
   const startSY = offset.scaleY;
-  const startAng = offset.angle;
+  const spinDeg = Number(options?.spinDeg) || 0;
+  // Unwrap start angle to shortest turn toward 0 unless an explicit spin is requested
+  const startAng = spinDeg === 0 ? unwrapShortestAngle(offset.angle) : offset.angle;
+  const arcX = Number(options?.arcX) || 0;
+  const arcY = Number(options?.arcY) || 0;
+  const jumpHeight = Number(options?.jumpHeight) || 0;
+  const jumpScale = Number(options?.jumpScale) || 0;
+  const peakScaleX = Number(options?.peakScaleX) || 0;
+  const peakScaleY = Number(options?.peakScaleY) || 0;
+  const peakAngle = Number(options?.peakAngle) || 0;
+
   const startCenter = token.center ?? { x: mesh.position.x - offset.x, y: mesh.position.y - offset.y };
   const baseCenterX = startCenter.x;
   const baseCenterY = startCenter.y;
-  const startTime = performance.now();
-  const ease = MESH_EASING.easeOutCubic;
+  let elapsedMs = 0;
+  const ease = MESH_EASING[options?.easing] || MESH_EASING.easeOutCubic;
 
   const effect = new CanvasEffect(`mesh-reset-${tokenId}-${++_seq}`, { tokenId });
 
@@ -482,12 +559,15 @@ function resetMeshPosition(tokenId, duration = 0) {
       mesh.position.y = curCenter.y + offset.y;
     }
 
-    const tNorm = Math.min((performance.now() - startTime) / duration, 1);
-    const eased = ease(tNorm);
+    elapsedMs += getScaledDeltaMS(16.6667);
+    const tNorm = Math.min(elapsedMs / duration, 1);
+    const eased = tNorm >= 1 ? 1 : ease(tNorm);
     const rem = 1 - eased;
+    const sinT = tNorm >= 1 ? 0 : Math.sin(Math.PI * tNorm);
+    const sinE = tNorm >= 1 ? 0 : Math.sin(Math.PI * Math.max(0, Math.min(1, eased)));
 
-    const targetX = startX * rem;
-    const targetY = startY * rem;
+    const targetX = startX * rem + arcX * sinE;
+    const targetY = startY * rem + arcY * sinE - jumpHeight * sinT;
     const diffX = targetX - offset.x;
     const diffY = targetY - offset.y;
 
@@ -495,9 +575,9 @@ function resetMeshPosition(tokenId, duration = 0) {
     mesh.position.y += diffY;
     offset.x = targetX;
     offset.y = targetY;
-    offset.scaleX = startSX * rem;
-    offset.scaleY = startSY * rem;
-    offset.angle = startAng * rem;
+    offset.scaleX = startSX * rem + (peakScaleX + jumpScale) * sinT;
+    offset.scaleY = startSY * rem + (peakScaleY + jumpScale) * sinT;
+    offset.angle = startAng * rem + peakAngle * sinT + spinDeg * eased;
     applyDeformToMesh(token, mesh, written, offset);
     if (is3DCanvasActive()) applyToken3DOffset(tokenId, offset);
     written.x = mesh.position.x;
@@ -532,6 +612,7 @@ Hooks.on('canvasTearDown', () => {
   activeOffsets.clear();
   lastWritten.clear();
   tokenQueues.clear();
+  tokenCancelGen.clear();
 });
 
 // Animations are broadcast to other clients over the raw socket channel (which does not
@@ -570,8 +651,14 @@ Hooks.once("init", () => {
     async reset(token, duration = 0, options: any = {}) {
       const tokenId = token?.id ?? token?.document?.id;
       if (!tokenId) return;
-      if (!options.local) emitRaw("meshReset", { tokenId, duration });
-      return enqueueMeshReset({ tokenId, duration });
+      if (!options.local) emitRaw("meshReset", { tokenId, duration, options });
+      return enqueueMeshReset({ tokenId, duration, options });
+    },
+
+    getOffset(token) {
+      const tokenId = token?.id ?? token?.document?.id;
+      const off = tokenId ? activeOffsets.get(tokenId) : null;
+      return off ? { x: off.x, y: off.y, scaleX: off.scaleX, scaleY: off.scaleY, angle: off.angle } : null;
     }
   });
 });

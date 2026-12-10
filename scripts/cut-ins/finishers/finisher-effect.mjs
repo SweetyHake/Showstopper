@@ -6,6 +6,9 @@
  *   static id          unique id ('fire-finisher', ...)
  *   static icon        FontAwesome icon class for the menu card
  *   static damageType  optional dnd5e damage type binding ('fire', ...)
+ *   static sequential  true when the finisher is a reactive death animation
+ *                      designed to chain cleanly after an external spell VFX
+ *                      (e.g. Automated Animations / Sequencer projectile impact)
  *   static synth       procedural sound flavor key (finisher-audio.mjs)
  *   static sequencer   Sequencer/JB2A garnish: [{ file, delay, scale, ... }]
  *   static splatter    Splatter decal config: { size, color } | null
@@ -14,7 +17,11 @@
  *                      a live "ring-only" marker (subject art hidden via
  *                      `ring.subject.texture`, see `applyRingOnly`);
  *                      'frozen' — token is NOT deleted: stays as a frozen statue
- *                      with an icy tint (`texture.tint`, see `applyFrozenTint`)
+ *                      with an icy tint (`texture.tint`, see `applyFrozenTint`);
+ *                      'corpse' — token stays visible on the scene physically
+ *                      moved, rotated, and perforated with persistent through-body
+ *                      holes (`flags.showstopper.corpseDamage`) unless the user
+ *                      explicitly enables `hideToken` or `removeToken`
  *   static play(ctx)   engine choreography (`ctx` = FinisherRunner)
  *
  * Execution flow: `execute()` → resolve targets → socket broadcast → `runLocal()`
@@ -35,13 +42,11 @@ import { playFinisherSound } from './finisher-audio.mjs';
 import { playSequencerEffects, splatterSplash, showstopperBlood } from './finisher-integrations.mjs';
 import { isRingToken } from '../../general/token-ring.mjs';
 import { getSocket } from '../../core/socket-manager.mjs';
-import { SHADER_EFFECTS } from './token-shaders.mjs';
 import { MODULE_ID } from '../../config.mjs';
 /** Transparent subject art: keeps the dynamic ring while hiding the portrait. */
 const RING_ONLY_ART = 'modules/showstopper/assets/ring-blank.png';
 /** Icy tint for a persistent frozen statue (cold): matches the final tile tint
- *  of the choreography so the handoff from clone to real token is seamless.
- *  Also read by `token-shaders.mjs` as the frozen shader marker. */
+ *  of the choreography so the handoff from clone to real token is seamless. */
 export const FROZEN_TINT = '#bfe6ff';
 /**
  * Normalizes `texture.tint` to a lowercase CSS hex string. In Foundry v14
@@ -70,21 +75,43 @@ const finisherEffectGlobals = { deleteHookReady: false };
 const RING_ONLY_FLAG = 'flags.showstopper.ringOnlyArt';
 /** Flag storing the original `texture.tint` prior to freezing. */
 const FROZEN_FLAG = 'flags.showstopper.frozenTint';
-/** Universal flags for the active shader effect and saved original tint. */
-const SHADER_EFFECT_FLAG = 'flags.showstopper.shaderEffect';
-const SHADER_TINT_FLAG = 'flags.showstopper.shaderTint';
+/** True for aftermaths whose default is to leave the dead token visible on the canvas. */
+function isVisibleCorpseAftermath(aftermath) {
+    return aftermath === 'frozen' || aftermath === 'corpse';
+}
 /**
- * Per-token finisher queue (per client): a second trigger on the same token
- * waits for the first one to finish. Without serialization, overlapping runs
- * would spin up a second runner on an already-hidden token and corrupt hide/restore
- * state (see `_hiddenTokens` registry in `finisher-engine.mjs`).
+ * Global finisher execution queue (per client): at most ONE finisher animation
+ * runs on the canvas at any moment. Overlapping triggers on different tokens
+ * (e.g. AoE multi-kills) execute strictly one after another instead of fighting
+ * over camera/sound/flashes, while duplicate triggers for a token that is
+ * already running or queued are deduplicated (awaiting the in-flight run).
  */
-const _tokenQueues = new Map();
+let _globalFinisherQueue = Promise.resolve();
+const _activeTokenPromises = new Map();
+const _seenRunIds = new Map();
+const _recentAutoTokens = new Map();
+const RUN_ID_TTL_MS = 15000;
+const AUTO_TOKEN_DEDUP_MS = 8000;
+function _pruneTimestampMap(map, ttlMs, now) {
+    if (map.size <= 32)
+        return;
+    for (const [k, ts] of map.entries()) {
+        if (now - ts > ttlMs)
+            map.delete(k);
+    }
+}
+function _resetFinisherQueues() {
+    _globalFinisherQueue = Promise.resolve();
+    _activeTokenPromises.clear();
+    _seenRunIds.clear();
+    _recentAutoTokens.clear();
+}
 export class FinisherEffect extends BaseEffect {
     static category = 'finishers';
     static enabled = true;
     static damageType = null;
     static weaponTypes = null;
+    static sequential = false;
     static synth = 'generic';
     static sequencer = [];
     static splatter = null;
@@ -124,6 +151,22 @@ export class FinisherEffect extends BaseEffect {
                 default: true
             },
             {
+                name: 'cinematic',
+                type: 'checkbox',
+                label: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.cinematic`),
+                hint: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.cinematicHint`),
+                group: 'unique',
+                default: true
+            },
+            {
+                name: 'hideToken',
+                type: 'checkbox',
+                label: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.hideToken`),
+                hint: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.hideTokenHint`),
+                group: 'unique',
+                default: !isVisibleCorpseAftermath(this.aftermath)
+            },
+            {
                 name: 'removeToken',
                 type: 'checkbox',
                 label: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.removeToken`),
@@ -159,15 +202,28 @@ export class FinisherEffect extends BaseEffect {
      * ring-only markers and exit early.
      * `preview: true` — menu preview leaves the document untouched (`options.preview`).
      */
-    static async applyRingOnly(token, { preview = false } = {}) {
+    static async applyRingOnly(token, { preview = false, hideAfter = undefined, removeAfter = undefined } = {}) {
         try {
-            // Menu preview must never permanently hide a live token's art
+            // Menu preview must never permanently hide or alter a live token
             if (preview)
                 return;
             if (!game.user.isGM)
                 return;
             const doc = token?.document;
             if (!doc || token.destroyed)
+                return;
+            const settings = this.getSettings?.() ?? {};
+            const willRemove = removeAfter ?? (settings.removeToken === true);
+            if (willRemove)
+                return;
+            const willHide = hideAfter ?? (settings.hideToken ?? !isVisibleCorpseAftermath(this.aftermath));
+            if (willHide) {
+                if (!doc.hidden)
+                    await doc.update({ hidden: true });
+                return;
+            }
+            // `corpse` aftermath keeps the real token subject art visible (never swaps to ring-blank.png)
+            if (this.aftermath === 'corpse')
                 return;
             if (!isRingToken(doc))
                 return;
@@ -181,7 +237,7 @@ export class FinisherEffect extends BaseEffect {
             await doc.update(updates);
         }
         catch (e) {
-            console.warn(`${MODULE_ID} | ring-only marker failed`, e);
+            console.warn(`${MODULE_ID} | ring-only/hide aftermath failed`, e);
         }
     }
     /**
@@ -212,122 +268,36 @@ export class FinisherEffect extends BaseEffect {
             // inconsistent state by an older bug (flag cleared while icy tint remained)
             // would otherwise record `#bfe6ff` as original and never thaw back to white
             const cur = textureTintCss(doc.texture?.tint);
-            const saved = doc.flags?.showstopper?.shaderTint ?? (cur === FROZEN_TINT ? '#ffffff' : cur);
-            const hasRing = Boolean(token?.hasDynamicRing || isRingToken(doc));
-            const updates = { [FROZEN_FLAG]: saved };
-            if (!hasRing)
-                updates['texture.tint'] = FROZEN_TINT;
-            else if (cur === FROZEN_TINT && saved !== FROZEN_TINT)
-                updates['texture.tint'] = saved;
-            await doc.update(updates);
+            const saved = cur === FROZEN_TINT ? '#ffffff' : cur;
+            await doc.update({
+                [FROZEN_FLAG]: saved,
+                'texture.tint': FROZEN_TINT
+            });
         }
         catch (e) {
             console.warn(`${MODULE_ID} | frozen tint failed`, e);
         }
     }
-    /**
-     * Applies a persistent GLSL shader from the library (`SHADER_EFFECTS`:
-     * `'frozen' | 'petrified' | 'burning' | 'corrupted' | 'gilded' | 'bloodrage' | 'glitch'`).
-     * Saves the original `texture.tint` in a flag and applies the effect's base tint
-     * so the handoff between the choreography clone and live token is seamless.
-     */
-    static async applyShaderEffect(token, effectId, { preview = false } = {}) {
-        try {
-            if (preview)
-                return;
-            if (!game.user.isGM)
-                return;
-            const doc = token?.document;
-            if (!doc || token.destroyed)
-                return;
-            const spec = SHADER_EFFECTS[effectId];
-            if (!spec)
-                return;
-            if (effectId === 'frozen')
-                return this.applyFrozenTint(token, { preview });
-            if (doc.flags?.showstopper?.shaderEffect === effectId)
-                return;
-            const allShaderTints = new Set(Object.values(SHADER_EFFECTS).map(s => s.tint.toLowerCase()));
-            const cur = textureTintCss(doc.texture?.tint);
-            const prevSaved = doc.flags?.showstopper?.shaderTint ?? doc.flags?.showstopper?.frozenTint;
-            const origTint = prevSaved ?? (allShaderTints.has(cur) ? '#ffffff' : cur);
-            const hasRing = Boolean(token?.hasDynamicRing || isRingToken(doc));
-            const updates = {
-                [SHADER_EFFECT_FLAG]: effectId,
-                [SHADER_TINT_FLAG]: origTint
-            };
-            if (!hasRing)
-                updates['texture.tint'] = spec.tint;
-            else if (allShaderTints.has(cur) && origTint !== cur)
-                updates['texture.tint'] = origTint;
-            await doc.update(updates);
-        }
-        catch (e) {
-            console.warn(`${MODULE_ID} | shader effect '${effectId}' failed`, e);
-        }
+    /** True while any finisher (or a specific token's finisher) is running or queued on this client. */
+    static isRunning(tokenId = null) {
+        if (tokenId)
+            return _activeTokenPromises.has(tokenId);
+        return _activeTokenPromises.size > 0;
     }
-    /**
-     * Clears any persistent shader (`shaderEffect` and `frozenTint`) from a token
-     * and restores its original `texture.tint`.
-     */
-    static async clearShaderEffect(token) {
-        try {
-            if (!game.user.isGM)
-                return;
-            const doc = token?.document;
-            if (!doc || token.destroyed)
-                return;
-            const fl = doc.flags?.showstopper ?? {};
-            if (fl.shaderEffect === undefined && fl.frozenTint === undefined && fl.shaderTint === undefined)
-                return;
-            const orig = fl.shaderTint ?? fl.frozenTint ?? '#ffffff';
-            const allShaderTints = new Set(Object.values(SHADER_EFFECTS).map(s => s.tint.toLowerCase()));
-            const safeOrig = (typeof orig === 'string' && !allShaderTints.has(orig.toLowerCase())) ? orig : '#ffffff';
-            await doc.update({
-                'texture.tint': safeOrig,
-                'flags.showstopper.-=shaderEffect': null,
-                'flags.showstopper.-=shaderTint': null,
-                'flags.showstopper.-=frozenTint': null
-            });
-        }
-        catch (e) {
-            console.warn(`${MODULE_ID} | clearShaderEffect failed`, e);
-        }
-    }
-    /**
-     * Toggles a shader effect on a token: if `effectId` is already active, clears it
-     * and restores the original tint; otherwise activates `effectId`.
-     */
-    static async toggleShaderEffect(token, effectId = 'frozen') {
-        const doc = token?.document;
-        if (!doc)
-            return false;
-        const fl = doc.flags?.showstopper ?? {};
-        const curEffect = fl.shaderEffect ?? (fl.frozenTint !== undefined ? 'frozen' : null);
-        if (curEffect === effectId) {
-            await this.clearShaderEffect(token);
-            return false;
-        }
-        if (effectId === 'frozen') {
-            if (fl.shaderEffect !== undefined)
-                await this.clearShaderEffect(token);
-            await this.applyFrozenTint(token);
-        }
-        else {
-            await this.applyShaderEffect(token, effectId);
-        }
-        return true;
-    }
-    /**
-     * Triggers the finisher: resolves targets and broadcasts to all clients.
+    /** Triggers the finisher: resolves targets and broadcasts to all clients.
      * @param {{tokenIds?: string[], options?: object}} config
      */
     static async execute(config = {}) {
-        const targets = this.resolveTargets(config);
-        if (!targets.length) {
+        const resolvedTargets = this.resolveTargets(config);
+        if (!resolvedTargets.length) {
             ui.notifications.warn(game.i18n.localize(`${MODULE_ID}.cut-ins.ui.selectToken`));
             return;
         }
+        // Skip targets that already have a finisher running or queued so rapid double-clicks
+        // or overlapping hooks never broadcast redundant animations on the same token.
+        const targets = resolvedTargets.filter(t => !_activeTokenPromises.has(t.id));
+        if (!targets.length)
+            return;
         const settings = this.getSettings();
         // Attacker = first controlled token outside `targets`: provides directional
         // vectors (side slashes, knockback, beams). Resolved once before broadcast so
@@ -337,6 +307,8 @@ export class FinisherEffect extends BaseEffect {
         const options = {
             intensity: settings.intensity ?? 1,
             camera: settings.camera ?? true,
+            cinematic: settings.cinematic ?? true,
+            hideAfter: settings.hideToken ?? !isVisibleCorpseAftermath(this.aftermath),
             removeAfter: settings.removeToken ?? false,
             attackerId: attacker?.id ?? null,
             ...config.options
@@ -352,14 +324,17 @@ export class FinisherEffect extends BaseEffect {
             if (!confirmed)
                 return;
         }
+        const seed = (Math.random() * 0x100000000) >>> 0;
+        const runId = `${Date.now().toString(36)}-${seed.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         getSocket().executeForEveryone(`showFinisher:${this.id}`, {
             id: this.id,
+            runId,
             tokenIds: targets.map(t => t.id),
             options,
             // Deterministic choreography RNG seed: minted ONCE on the initiating client
             // and broadcast to everyone so each player's local runner produces identical
             // scatter/jitter trajectories (see `FinisherRunner._rng`)
-            seed: (Math.random() * 0x100000000) >>> 0
+            seed
         });
     }
     /** Preview: runs locally without socket broadcast or token deletion. */
@@ -371,14 +346,16 @@ export class FinisherEffect extends BaseEffect {
         }
         // Preview plays the same "Token 1 executes Token 2" interaction as live combat:
         // attacker = first controlled token outside `targets`
+        const settings = this.getSettings();
         const attacker = [...(canvas.tokens?.controlled ?? [])]
             .find(t => !targets.some(tg => tg.id === t.id)) ?? null;
         return this.runLocal({
             id: this.id,
             tokenIds: [targets[0].id],
             options: {
-                intensity: 1,
-                camera: true,
+                intensity: settings.intensity ?? 1,
+                camera: settings.camera ?? true,
+                cinematic: settings.cinematic ?? true,
                 removeAfter: false,
                 attackerId: attacker?.id ?? null,
                 ...config.options,
@@ -386,59 +363,145 @@ export class FinisherEffect extends BaseEffect {
             }
         });
     }
-    /** Socket handler entry point: runs sequentially per token. */
+    /** Socket handler entry point: runs strictly one finisher at a time, deduplicating active tokens. */
     static async runLocal(data = {}) {
+        const now = Date.now();
+        if (typeof data.runId === 'string' && data.runId) {
+            const prevSeen = _seenRunIds.get(data.runId) ?? 0;
+            if (now - prevSeen < RUN_ID_TTL_MS)
+                return;
+            _seenRunIds.set(data.runId, now);
+            _pruneTimestampMap(_seenRunIds, RUN_ID_TTL_MS, now);
+        }
+        const seenIds = new Set();
         const tokens = (data.tokenIds ?? [])
             .map(id => canvas.tokens.get(id))
-            .filter(Boolean);
+            .filter(t => {
+            if (!t || t.destroyed || seenIds.has(t.id))
+                return false;
+            seenIds.add(t.id);
+            return true;
+        });
         if (!tokens.length)
             return;
         const settings = this.getSettings();
         const options = {
             intensity: settings.intensity ?? 1,
             camera: settings.camera ?? true,
+            cinematic: settings.cinematic ?? true,
+            hideAfter: settings.hideToken ?? !isVisibleCorpseAftermath(this.aftermath),
             removeAfter: false,
             ...data.options
         };
         for (const token of tokens) {
-            // Per-token serialization: while a runner is animating a token, any subsequent
-            // trigger on that same token queues behind it (socket messages arrive FIFO, so
-            // every client executes the exact same chain).
-            const prev = _tokenQueues.get(token.id) ?? Promise.resolve();
-            const job = prev.catch(() => { }).then(() => this._runFinisher(token, options, data.seed));
-            _tokenQueues.set(token.id, job);
+            // If a finisher is already running or queued for this exact token, do NOT launch
+            // a second one on it — just await the in-flight run and move on.
+            const existing = _activeTokenPromises.get(token.id);
+            if (existing) {
+                await existing.catch(() => { });
+                continue;
+            }
+            if (options.auto === true && !options.preview) {
+                const prevAuto = _recentAutoTokens.get(token.id) ?? 0;
+                if (Date.now() - prevAuto < AUTO_TOKEN_DEDUP_MS)
+                    continue;
+                _recentAutoTokens.set(token.id, Date.now());
+                _pruneTimestampMap(_recentAutoTokens, AUTO_TOKEN_DEDUP_MS * 2, Date.now());
+            }
+            // Global serialization: wait for any currently playing finisher (even on another
+            // token) before starting this one so two finishers can never overlap on screen.
+            const prevGlobal = _globalFinisherQueue;
+            const job = prevGlobal.catch(() => { }).then(async () => {
+                if (token.destroyed)
+                    return;
+                if (options.auto === true && !options.preview && token.document?.hidden)
+                    return;
+                await this._runFinisher(token, options, data.seed);
+            });
+            _globalFinisherQueue = job;
+            _activeTokenPromises.set(token.id, job);
             try {
                 await job;
             }
             finally {
-                if (_tokenQueues.get(token.id) === job)
-                    _tokenQueues.delete(token.id);
+                if (_activeTokenPromises.get(token.id) === job)
+                    _activeTokenPromises.delete(token.id);
             }
         }
     }
     /** Executes a single finisher on a single token; exclusivity guaranteed by `runLocal` queue. */
     static async _runFinisher(token, options, seed) {
+        const useCinematic = options.cinematic !== false;
+        const wantBars = Boolean(this.playback.bars || useCinematic);
+        const wantCamera = options.camera !== false && this.playback.camera !== false;
+        let hideUiSetting = true;
+        try {
+            const stored = game.settings?.get?.(MODULE_ID, 'finisherHideUi');
+            if (typeof stored === 'boolean')
+                hideUiSetting = stored;
+        }
+        catch { /* setting may be unregistered in headless unit tests */ }
+        const wantHideUi = typeof options.hideUi === 'boolean'
+            ? options.hideUi
+            : (useCinematic && hideUiSetting);
+        const skipLeadIn = Boolean(options.fromSequentialHit
+            || options.leadInMs === 0
+            || (!useCinematic && !wantCamera && !wantHideUi));
         const runner = new FinisherRunner({
             effectId: this.id,
             token,
             seed,
             options: {
                 ...options,
+                deferHide: !skipLeadIn,
                 // When auto-removing, keep the token hidden across all clients so it doesn't
                 // flash visible for a single frame right before deletion; if `delete()` fails,
                 // the GM restores visibility and broadcasts recovery over the socket.
                 // `aftermath` finishers (`ringOnly`/`frozen`) NEVER delete the token (early
                 // return below) — setting `keepHidden` on them would leave the victim permanently
                 // invisible because restore is suppressed and delete-failure rescue never runs
-                keepHidden: options.removeAfter === true && !options.preview && !this.aftermath
+                keepHidden: options.removeAfter === true && !options.preview && this.aftermath !== 'frozen'
             }
         });
-        // The constructor has already attached the ticker, hidden the token, and armed
-        // `_enforceHidden`, whereas the watchdog is armed only INSIDE `run()`. Any
-        // synchronous throw in between (e.g. third-party `getSettingsSchema`/playback)
+        // The constructor has already attached the ticker (and armed `_enforceHidden` unless deferred),
+        // whereas the watchdog is armed only INSIDE `run()`. Any synchronous throw in between
         // would leak an immortal ticker and permanently hidden token — guard with try/finally.
         let ran = false;
         try {
+            const cinemaAspect = 2.39;
+            const cbHelper = globalThis.showstopper?.cinematicBars?.computeAspectBarHeight;
+            let barHeight;
+            if (typeof cbHelper === 'function') {
+                barHeight = cbHelper(cinemaAspect);
+            }
+            else {
+                const vw = Number(globalThis.window?.innerWidth);
+                const vh = Number(globalThis.window?.innerHeight);
+                const curAspect = (Number.isFinite(vw) && Number.isFinite(vh) && vw > 0 && vh > 0) ? (vw / vh) : (16 / 9);
+                const rawPct = curAspect >= cinemaAspect ? 0 : (1 - curAspect / cinemaAspect) * 50;
+                barHeight = rawPct < 0.5 ? 0 : Number(Math.max(0, Math.min(24, rawPct)).toFixed(2));
+            }
+            if (wantBars || useCinematic || wantHideUi) {
+                runner.startCinematicAtmosphere({
+                    duration: (Number(this.playback.duration) || 3000) + (skipLeadIn ? 0 : 1200),
+                    barHeight,
+                    bars: wantBars,
+                    vignette: useCinematic,
+                    hideUi: wantHideUi,
+                    elevated: true,
+                    aspect: cinemaAspect
+                });
+            }
+            if (!skipLeadIn) {
+                await runner.playLeadIn({
+                    camera: wantCamera,
+                    durationMs: typeof options.leadInMs === 'number' ? options.leadInMs : null
+                });
+                if (runner._stopped || token.destroyed)
+                    return;
+            }
+            // Engage victim visuals right as action starts (no invisible gap during camera flight)
+            runner.engageVictim();
             // Audio: custom sound file in settings takes precedence over synthesis.
             // `synthDelay` offsets flavor start on choreographies with `dashStrike` whose
             // t=0-aligned beats would otherwise play ahead of the visuals by the lunge
@@ -471,6 +534,9 @@ export class FinisherEffect extends BaseEffect {
                     try {
                         if (token.destroyed)
                             return;
+                        if (token.document?.getFlag?.(MODULE_ID, 'bloodDisabled') === true
+                            || token.document?.flags?.[MODULE_ID]?.bloodDisabled === true)
+                            return;
                         if (!showstopperBlood(token, { size, dir })) {
                             splatterSplash(token, this.splatter);
                         }
@@ -478,30 +544,55 @@ export class FinisherEffect extends BaseEffect {
                     catch { /* blood decals are optional */ }
                 });
             }
-            if (this.playback.bars) {
-                try {
-                    const bars = globalThis.showstopper?.cinematicBars;
-                    if (typeof bars?.showLocal === 'function')
-                        bars.showLocal(this.playback.duration, 12);
-                    else
-                        bars?.show?.(this.playback.duration, 12);
-                }
-                catch { /* noop */ }
-            }
             await runner.run(ctx => this.play(ctx));
             ran = true;
+            if (!options.preview && game.user?.isGM) {
+                try {
+                    const attackerTok = options.attackerId ? canvas.tokens?.get?.(options.attackerId) : null;
+                    if (attackerTok) {
+                        globalThis.showstopper?.Stats?.recordFinisher?.(attackerTok, token, this.id);
+                    }
+                }
+                catch { /* stat tracking is optional */ }
+            }
         }
         finally {
             if (!ran && !runner._disposed)
                 runner._halt();
         }
-        // `aftermath` corpses remain on the scene as live markers — do NOT delete the token.
-        // `ringOnly`: choreography already hid subject art up front (`applyRingOnly` while
-        // hidden by the engine); `frozen`: token already carries `FROZEN_TINT` (`applyFrozenTint`).
-        // Normal visibility restoration in `_dispose` reveals the real token already in its
-        // marker state. (`this` IS the class here: `this.constructor` would be `Function`)
-        if (this.aftermath)
+        // `frozen` corpses remain visible on the scene as icy statues unless explicitly hidden/removed.
+        if (this.aftermath === 'frozen') {
+            if (options.hideAfter === true && !options.preview && !options.removeAfter && game.user.isGM && !token.destroyed && !token.document?.hidden) {
+                try {
+                    await token.document.update({ hidden: true });
+                }
+                catch { /* optional */ }
+            }
             return;
+        }
+        // `corpse` finishers leave the real token moved, rotated, and perforated on the scene unless
+        // the user explicitly opts into `hideToken: true` or `removeToken: true`.
+        if (this.aftermath === 'corpse') {
+            if (options.hideAfter === true && !options.preview && !options.removeAfter && game.user.isGM && !token.destroyed && !token.document?.hidden) {
+                try {
+                    await token.document.update({ hidden: true });
+                }
+                catch { /* optional */ }
+            }
+            if (!options.removeAfter)
+                return;
+        }
+        // Default aftermath for non-frozen finishers: hide the token from players (`hidden: true`)
+        // so it disappears cleanly from player view while remaining accessible to the GM.
+        if (options.hideAfter !== false && !options.removeAfter && !options.preview && game.user.isGM && !token.destroyed) {
+            if (!token.document?.hidden) {
+                try {
+                    await token.document.update({ hidden: true });
+                }
+                catch { /* optional */ }
+            }
+            return;
+        }
         // Safeguard for sessions without an active GM client: `keepHidden` above is set on
         // ALL clients, while token deletion is performed by the GM only (block below). If the
         // GM disconnected after broadcast, nobody clears the hidden entry and the victim stays
@@ -547,13 +638,26 @@ export class FinisherEffect extends BaseEffect {
         const cap = ctx.capture();
         const { center, grid } = ctx;
         // "Token 1 executes Token 2" interaction: short wind-up pause when no attacker
-        if (ctx.attackerCenter)
+        if (ctx.attackerCenter) {
+            ctx.focusShift({ fromScale: 1.32, toScale: 1.48, focusMs: 120, holdFromMs: 40, panMs: 220, holdMs: 1450, returnMs: 650 });
             await ctx.dashStrike();
-        else
+        }
+        else {
+            ctx.zoomCamera({ scale: 1.48, ms: 260, holdMs: 1450, returnMs: 650 });
             await ctx.wait(200);
+        }
         ctx.flash({ radius: grid * 3, duration: 500, color: 0xffffff });
         ctx.shockwave({ r1: grid * 4, duration: 800, color: 0xffffff, width: 5 });
         ctx.shake({ duration: 450, strength: 12 });
+        ctx.cameraPunch({
+            zoom: 0.15,
+            tiltDeg: 1.8 * (ctx.dirFromAttacker.x >= 0 ? 1 : -1),
+            kick: 18,
+            dir: ctx.dirFromAttacker,
+            attackMs: 45,
+            holdMs: 90,
+            releaseMs: 360
+        });
         if (cap) {
             const coneA = Math.atan2(ctx.dirFromAttacker.y, ctx.dirFromAttacker.x);
             cap.eachTile(t => {
@@ -626,6 +730,9 @@ export class FinisherEffect extends BaseEffect {
                     catch { /* noop */ }
                 }
             });
+            Hooks.on('canvasTearDown', () => {
+                _resetFinisherQueues();
+            });
         }
     }
     /** Force-restores visibility on all visual parts of the given tokens (see engine `_hideTokenVisuals`). */
@@ -674,6 +781,52 @@ export class FinisherEffect extends BaseEffect {
   z-index: 9998;
   pointer-events: none;
   opacity: 0;
+}
+.ss-finisher-vignette {
+  position: fixed;
+  inset: 0;
+  z-index: 9993;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 46%, rgba(0, 0, 0, 0.38) 78%, rgba(0, 0, 0, 0.88) 100%);
+}
+body.ss-finisher-hide-ui #interface,
+body.ss-finisher-hide-ui #pause,
+body.ss-finisher-hide-ui #tooltip,
+body.ss-finisher-hide-ui #notifications,
+body.ss-finisher-hide-ui .application,
+body.ss-finisher-hide-ui #discord-voice-portraits,
+body.ss-finisher-hide-ui .ss-inv-notif-container,
+body.ss-finisher-hide-ui #ui-top,
+body.ss-finisher-hide-ui #ui-left,
+body.ss-finisher-hide-ui #ui-right,
+body.ss-finisher-hide-ui #ui-bottom,
+body.ss-finisher-hide-ui #sidebar,
+body.ss-finisher-hide-ui #hotbar,
+body.ss-finisher-hide-ui #navigation,
+body.ss-finisher-hide-ui #controls,
+body.ss-finisher-hide-ui #players {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: opacity 340ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+body.ss-finisher-reveal-ui #interface,
+body.ss-finisher-reveal-ui #pause,
+body.ss-finisher-reveal-ui #tooltip,
+body.ss-finisher-reveal-ui #notifications,
+body.ss-finisher-reveal-ui .application,
+body.ss-finisher-reveal-ui #discord-voice-portraits,
+body.ss-finisher-reveal-ui .ss-inv-notif-container,
+body.ss-finisher-reveal-ui #ui-top,
+body.ss-finisher-reveal-ui #ui-left,
+body.ss-finisher-reveal-ui #ui-right,
+body.ss-finisher-reveal-ui #ui-bottom,
+body.ss-finisher-reveal-ui #sidebar,
+body.ss-finisher-reveal-ui #hotbar,
+body.ss-finisher-reveal-ui #navigation,
+body.ss-finisher-reveal-ui #controls,
+body.ss-finisher-reveal-ui #players {
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
 `;
     }

@@ -3171,6 +3171,246 @@ if (hasPlus) {
         `walk-anim: живая походка (liftY=${fWalkStep1.offsetY.toFixed(1)}px, sway=${fWalkStep1.tiltAngle.toFixed(1)}° / ${fWalkStep2.tiltAngle.toFixed(1)}°), меш подпрыгивает на шаге (y=${Math.round(walkMidY)} < 250) и возвращается в (y=${walkEndY}, angle=${walkEndAngle}°)`
       );
 
+      // Verify crawl animation (`crawl` movementAction or `prone` condition):
+      //  - low center of gravity pressed downward (`offsetY > 0`, `scaleX > 1 > scaleY`), alternating shoulder roll (`stepParity`),
+      //    dense widened ground shadow (`shadowScale > 1.05`, `shadowAlpha > 0.25`), slower duration than walking;
+      //  - monotonic forward travel (no backward slide), seamless WASD boundary handoff, and lazy-delta safe `isTokenProne`.
+      const fCrawlStep1 = JA.computeCrawlFrame(0.5, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, stepParity: 1 });
+      const fCrawlStep2 = JA.computeCrawlFrame(0.5, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, stepParity: -1 });
+      const crawlByAction = JA.isCrawlAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'crawl' });
+      const crawlWalkExcl = !JA.isWalkAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'crawl' });
+      const crawlBlinkExcl = !JA.isCrawlAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'blink', teleport: true });
+      const proneTok = {
+        document: { x: 100, y: 200, elevation: 0, movementAction: 'walk', _source: { elevation: 0, movementAction: 'walk' } },
+        actor: { statuses: new Set(['prone']), system: { attributes: { movement: { walk: 30, units: 'ft' } } } }
+      };
+      let lazyActorTouched = false;
+      const lazyProneTok = {
+        document: {
+          isLazyDelta: true,
+          movementAction: 'walk',
+          _source: { elevation: 0, movementAction: 'walk', delta: { effects: [{ _id: 'dnd5eprone0000', disabled: false, statuses: ['prone'] }] } },
+          get actor() { lazyActorTouched = true; return null; }
+        },
+        get actor() { lazyActorTouched = true; return null; }
+      };
+      const crawlByProne = JA.isTokenProne(proneTok) && JA.isCrawlAnimationSegment(proneTok, { x: 100, y: 200, elevation: 0 }, { x: 200, y: 200 }, { action: 'walk' });
+      const lazyProneOk = JA.isTokenProne(lazyProneTok) && !lazyActorTouched;
+      const crawlDur1 = JA.computeCrawlDurationMs(100, 100, undefined, { token: proneTok });
+      const walkRefDur1 = JA.computeWalkDurationMs(100, 100, undefined, { token: { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 30, units: 'ft' } } } } } });
+      // Monotonic forward travel check over 1 cell
+      let crawlMonotonic = true;
+      let prevCrawlX = -Infinity;
+      for (let i = 0; i <= 40; i++) {
+        const u = i / 40;
+        const fr = JA.computeCrawlFrame(u, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100 });
+        const curX = 100 * u + fr.paceOffsetX;
+        if (curX < prevCrawlX - 1e-4) { crawlMonotonic = false; break; }
+        prevCrawlX = curX;
+      }
+      // Seamless WASD cell-boundary continuity (`u = 1` of cell 1 vs `u = 0` of cell 2)
+      const cBoundaryEnd = JA.computeCrawlFrame(1, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSpeed: 0, endSpeed: 1, stepParity: 1, stepPhaseOffset: 0, continuousPhase: true });
+      const cBoundaryNext = JA.computeCrawlFrame(0, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSpeed: 1, endSpeed: 1, stepParity: 1, stepPhaseOffset: cBoundaryEnd.stepPhase, continuousPhase: true, startLean: cBoundaryEnd.forwardLean });
+      const crawlSeamless =
+        Math.abs(cBoundaryEnd.offsetX - cBoundaryNext.offsetX) < 1e-4 &&
+        Math.abs(cBoundaryEnd.offsetY - cBoundaryNext.offsetY) < 1e-4 &&
+        Math.abs(cBoundaryEnd.scaleX - cBoundaryNext.scaleX) < 1e-4 &&
+        Math.abs(cBoundaryEnd.scaleY - cBoundaryNext.scaleY) < 1e-4 &&
+        Math.abs(cBoundaryEnd.tiltAngle - cBoundaryNext.tiltAngle) < 1e-4;
+      // Full `_prepareAnimation` -> `onAnimate` -> `postAnimate` cycle on `fakeTok`
+      fakeTok.document.x = 100;
+      fakeTok.document.y = 200;
+      fakeTok.document.elevation = 0;
+      fakeTok.document.movementAction = 'crawl';
+      fakeTok.document._source = { elevation: 0, movementAction: 'crawl' };
+      const crawlCtx = { duration: 520, time: 0, preAnimate: [], onAnimate: [], postAnimate: [] };
+      const crawlBaseScaleX = fakeTok.mesh.scale.x;
+      const crawlBaseScaleY = fakeTok.mesh.scale.y;
+      fakeTok._prepareAnimation({ x: 100, y: 200, width: 1, height: 1, elevation: 0 }, { x: 200, y: 200 }, crawlCtx, { action: 'crawl' });
+      crawlCtx.time = 260;
+      fakeTok.document.x = 150;
+      for (const fn of crawlCtx.onAnimate) fn(crawlCtx);
+      const crawlMidY = fakeTok.mesh.position.y;
+      const crawlMidScaleX = fakeTok.mesh.scale.x;
+      const crawlMidScaleY = fakeTok.mesh.scale.y;
+      const crawlMidAngle = fakeTok.mesh.angle;
+      crawlCtx.time = 520;
+      fakeTok.document.x = 200;
+      for (const fn of crawlCtx.postAnimate) fn(crawlCtx);
+      const crawlEndY = fakeTok.mesh.position.y;
+      const crawlEndAngle = fakeTok.mesh.angle;
+      fakeTok.document.movementAction = 'walk';
+      fakeTok.document._source = { elevation: 0, movementAction: 'walk' };
+      check(
+        crawlByAction && crawlWalkExcl && crawlBlinkExcl && crawlByProne && lazyProneOk &&
+        crawlDur1 > walkRefDur1 * 1.4 && crawlMonotonic && crawlSeamless &&
+        fCrawlStep1.offsetY > 3 && fCrawlStep1.scaleX > 1.03 && fCrawlStep1.scaleY < 0.96 &&
+        fCrawlStep1.shadowScale > 1.08 && fCrawlStep1.shadowAlpha > 0.25 &&
+        fCrawlStep1.tiltAngle > 6 && fCrawlStep2.tiltAngle < -3 &&
+        crawlMidY > 250 + 3 && crawlMidScaleX > crawlBaseScaleX * 1.03 && crawlMidScaleY < crawlBaseScaleY * 0.96 && Math.abs(crawlMidAngle) > 4 &&
+        crawlEndY === 250 && crawlEndAngle === 0,
+        `crawl-anim: приземистое ползание (pressY=+${fCrawlStep1.offsetY.toFixed(1)}px, scale=${fCrawlStep1.scaleX.toFixed(3)}x${fCrawlStep1.scaleY.toFixed(3)}, roll=${fCrawlStep1.tiltAngle.toFixed(1)}°/${fCrawlStep2.tiltAngle.toFixed(1)}°, dur=${crawlDur1}мс > walk ${walkRefDur1}мс, prone=${crawlByProne}, lazy=${lazyProneOk}, mono=${crawlMonotonic}, seamless=${crawlSeamless})`
+      );
+
+      // Verify swim animation (`swim` movementAction or `swimming` status):
+      //  - fluid stroke-and-glide cadence with alternating S-curve undulation (`stepParity`), streamlined forward tilt,
+      //    monotonic forward travel, bit-exact handoff to `computeIdleSwimFrame` (`startSwim`/`endSwim`), and WASD continuity;
+      //  - innate swimmer (`swim: 30`) moves faster than a non-swimmer (`walk: 30`, halved to 15 ft).
+      const fSwimStep1 = JA.computeSwimFrame(0.5, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSwim: 1, endSwim: 1, stepParity: 1 });
+      const fSwimStep2 = JA.computeSwimFrame(0.5, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSwim: 1, endSwim: 1, stepParity: -1 });
+      const fSwimIdle0 = JA.computeIdleSwimFrame(1, 0, { gridSize: 100, tokenSize: 100 });
+      const fSwimIdleWave = JA.computeIdleSwimFrame(1, 1.0, { gridSize: 100, tokenSize: 100 });
+      const fSwimEnd = JA.computeSwimFrame(1, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSwim: 1, endSwim: 1 });
+      const swimIdleSeam =
+        Math.abs(fSwimEnd.offsetX - fSwimIdle0.offsetX) < 1e-4 &&
+        Math.abs(fSwimEnd.offsetY - fSwimIdle0.offsetY) < 1e-4 &&
+        Math.abs(fSwimEnd.tiltAngle - fSwimIdle0.tiltAngle) < 1e-4 &&
+        Math.abs(fSwimEnd.shadowAlpha - fSwimIdle0.shadowAlpha) < 1e-4 &&
+        Math.abs(fSwimEnd.shadowScale - fSwimIdle0.shadowScale) < 1e-4;
+      const swimByAction = JA.isSwimAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'swim' });
+      const swimWalkExcl = !JA.isWalkAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'swim' });
+      const swimCrawlExcl = !JA.isCrawlAnimationSegment(proneTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'swim' });
+      const swimBlinkExcl = !JA.isSwimAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'blink', teleport: true });
+      const innateSwimmerTok = { document: { movementAction: 'swim' }, actor: { system: { attributes: { movement: { walk: 30, swim: 30, units: 'ft' } } } } };
+      const landSwimmerTok = { document: { movementAction: 'swim' }, actor: { system: { attributes: { movement: { walk: 30, units: 'ft' } } } } };
+      const swimDurInnate = JA.computeSwimDurationMs(100, 100, undefined, { token: innateSwimmerTok });
+      const swimDurLand = JA.computeSwimDurationMs(100, 100, undefined, { token: landSwimmerTok });
+      let swimMonotonic = true;
+      let prevSwimX = -Infinity;
+      for (let i = 0; i <= 40; i++) {
+        const u = i / 40;
+        const fr = JA.computeSwimFrame(u, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSwim: 1, endSwim: 1 });
+        const curX = 100 * u + fr.paceOffsetX;
+        if (curX < prevSwimX - 1e-4) { swimMonotonic = false; break; }
+        prevSwimX = curX;
+      }
+      const sBoundaryEnd = JA.computeSwimFrame(1, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSwim: 1, endSwim: 1, startSpeed: 0, endSpeed: 1, stepParity: 1, stepPhaseOffset: 0, continuousPhase: true });
+      const sBoundaryNext = JA.computeSwimFrame(0, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSwim: 1, endSwim: 1, startSpeed: 1, endSpeed: 1, stepParity: 1, stepPhaseOffset: sBoundaryEnd.stepPhase, continuousPhase: true, startLean: sBoundaryEnd.forwardLean });
+      const swimSeamless =
+        Math.abs(sBoundaryEnd.offsetX - sBoundaryNext.offsetX) < 1e-4 &&
+        Math.abs(sBoundaryEnd.offsetY - sBoundaryNext.offsetY) < 1e-4 &&
+        Math.abs(sBoundaryEnd.scaleX - sBoundaryNext.scaleX) < 1e-4 &&
+        Math.abs(sBoundaryEnd.scaleY - sBoundaryNext.scaleY) < 1e-4 &&
+        Math.abs(sBoundaryEnd.tiltAngle - sBoundaryNext.tiltAngle) < 1e-4;
+      fakeTok.document.x = 100;
+      fakeTok.document.y = 200;
+      fakeTok.document.elevation = 0;
+      fakeTok.document.movementAction = 'swim';
+      fakeTok.document._source = { elevation: 0, movementAction: 'swim' };
+      const swimModeOn = JA.isTokenInSwimMode(fakeTok);
+      const swimCtx = { duration: 420, time: 0, preAnimate: [], onAnimate: [], postAnimate: [] };
+      fakeTok._prepareAnimation({ x: 100, y: 200, width: 1, height: 1, elevation: 0 }, { x: 200, y: 200 }, swimCtx, { action: 'swim' });
+      swimCtx.time = 210;
+      fakeTok.document.x = 150;
+      for (const fn of swimCtx.onAnimate) fn(swimCtx);
+      const swimMidAngle = fakeTok.mesh.angle;
+      const swimMidY = fakeTok.mesh.position.y;
+      swimCtx.time = 420;
+      fakeTok.document.x = 200;
+      for (const fn of swimCtx.postAnimate) fn(swimCtx);
+      JA.clearJumpStateForToken(fakeTok);
+      fakeTok.document.movementAction = 'walk';
+      fakeTok.document._source = { elevation: 0, movementAction: 'walk' };
+      check(
+        swimByAction && swimWalkExcl && swimCrawlExcl && swimBlinkExcl && swimModeOn &&
+        swimDurInnate < swimDurLand && swimMonotonic && swimSeamless && swimIdleSeam &&
+        fSwimStep1.no3DLift === true && fSwimIdle0.no3DLift === true &&
+        fSwimStep1.tiltAngle > 7 && fSwimStep2.tiltAngle < 1 &&
+        Math.abs(fSwimStep1.offsetY - fSwimStep2.offsetY) > 3 &&
+        Math.abs(fSwimIdleWave.offsetY) > 1 && Math.abs(fSwimIdleWave.tiltAngle) > 0.5 &&
+        fSwimIdleWave.steadyLiftY === 0 && fSwimIdleWave.steadyScale === 1 &&
+        Math.abs(swimMidAngle) > 4 && Math.abs(swimMidY - 250) > 1,
+        `swim-anim: плавные гребки (roll=${fSwimStep1.tiltAngle.toFixed(1)}°/${fSwimStep2.tiltAngle.toFixed(1)}°, idleBob=${fSwimIdleWave.offsetY.toFixed(1)}px/${fSwimIdleWave.tiltAngle.toFixed(1)}°, dur=${swimDurInnate}мс < ${swimDurLand}мс, mono=${swimMonotonic}, seamless=${swimSeamless}, idleSeam=${swimIdleSeam})`
+      );
+
+      // Verify climb animation (`climb`): vertical reach stretch, alternating hand pulls, monotonic travel, seamless WASD boundaries
+      const fClimbReach = JA.computeClimbFrame(0.25, { dx: 0, dy: -100, gridSize: 100, tokenSize: 100, stepParity: 1 });
+      const fClimbStep1 = JA.computeClimbFrame(0.5, { dx: 0, dy: -100, gridSize: 100, tokenSize: 100, stepParity: 1 });
+      const fClimbStep2 = JA.computeClimbFrame(0.5, { dx: 0, dy: -100, gridSize: 100, tokenSize: 100, stepParity: -1 });
+      const climbByAction = JA.isClimbAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 100, y: 100 }, { action: 'climb' });
+      const climbWalkExcl = !JA.isWalkAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 100, y: 100 }, { action: 'climb' });
+      const climbInnateTok = { document: { movementAction: 'climb' }, actor: { system: { attributes: { movement: { walk: 30, climb: 30, units: 'ft' } } } } };
+      const climbLandTok = { document: { movementAction: 'climb' }, actor: { system: { attributes: { movement: { walk: 30, units: 'ft' } } } } };
+      const climbDurInnate = JA.computeClimbDurationMs(100, 100, undefined, { token: climbInnateTok });
+      const climbDurLand = JA.computeClimbDurationMs(100, 100, undefined, { token: climbLandTok });
+      let climbMonotonic = true;
+      let prevClimbY = Infinity;
+      for (let i = 0; i <= 40; i++) {
+        const u = i / 40;
+        const fr = JA.computeClimbFrame(u, { dx: 0, dy: -100, gridSize: 100, tokenSize: 100 });
+        const curY = -100 * u + fr.paceOffsetY;
+        if (curY > prevClimbY + 1e-4) { climbMonotonic = false; break; }
+        prevClimbY = curY;
+      }
+      const clBoundEnd = JA.computeClimbFrame(1, { dx: 0, dy: -100, gridSize: 100, tokenSize: 100, startSpeed: 0, endSpeed: 1, stepParity: 1, stepPhaseOffset: 0, continuousPhase: true });
+      const clBoundNext = JA.computeClimbFrame(0, { dx: 0, dy: -100, gridSize: 100, tokenSize: 100, startSpeed: 1, endSpeed: 1, stepParity: 1, stepPhaseOffset: clBoundEnd.stepPhase, continuousPhase: true, startLean: clBoundEnd.forwardLean });
+      const climbSeamless =
+        Math.abs(clBoundEnd.offsetX - clBoundNext.offsetX) < 1e-4 &&
+        Math.abs(clBoundEnd.offsetY - clBoundNext.offsetY) < 1e-4 &&
+        Math.abs(clBoundEnd.scaleX - clBoundNext.scaleX) < 1e-4 &&
+        Math.abs(clBoundEnd.scaleY - clBoundNext.scaleY) < 1e-4 &&
+        Math.abs(clBoundEnd.tiltAngle - clBoundNext.tiltAngle) < 1e-4;
+      check(
+        climbByAction && climbWalkExcl && climbDurInnate < climbDurLand && climbMonotonic && climbSeamless &&
+        fClimbReach.scaleY > 1.05 && fClimbReach.scaleX < 0.96 &&
+        fClimbStep1.tiltAngle > 5 && fClimbStep2.tiltAngle < -3 &&
+        fClimbStep1.no3DLift === true,
+        `climb-anim: карабканье (reach=${fClimbReach.scaleX.toFixed(3)}x${fClimbReach.scaleY.toFixed(3)}, roll=${fClimbStep1.tiltAngle.toFixed(1)}°/${fClimbStep2.tiltAngle.toFixed(1)}°, dur=${climbDurInnate}мс < ${climbDurLand}мс, mono=${climbMonotonic}, seamless=${climbSeamless})`
+      );
+
+      // Verify burrow animation (`burrow`): full-size opaque "bulldozer" burrowing (monotonic excavation surges, alternating shoulder heave, earth shadow, no jitter), seamless WASD
+      const fBurrowMid = JA.computeBurrowFrame(0.5, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, stepParity: 1 });
+      const fBurrowAlt = JA.computeBurrowFrame(0.5, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, stepParity: -1 });
+      const fBurrowEnd = JA.computeBurrowFrame(1.0, { dx: 200, dy: 0, gridSize: 100, tokenSize: 100 });
+      const burrowByAction = JA.isBurrowAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'burrow' });
+      const burrowWalkExcl = !JA.isWalkAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'burrow' });
+      const burrowInnateTok = { document: { movementAction: 'burrow' }, actor: { system: { attributes: { movement: { walk: 30, burrow: 30, units: 'ft' } } } } };
+      const burrowLandTok = { document: { movementAction: 'burrow' }, actor: { system: { attributes: { movement: { walk: 30, units: 'ft' } } } } };
+      const burrowDurInnate = JA.computeBurrowDurationMs(100, 100, undefined, { token: burrowInnateTok });
+      const burrowDurLand = JA.computeBurrowDurationMs(100, 100, undefined, { token: burrowLandTok });
+      let burrowMonotonic = true;
+      let prevBurrowX = -Infinity;
+      for (let i = 0; i <= 40; i++) {
+        const u = i / 40;
+        const fr = JA.computeBurrowFrame(u, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100 });
+        const curX = 100 * u + fr.paceOffsetX;
+        if (curX < prevBurrowX - 1e-4) { burrowMonotonic = false; break; }
+        prevBurrowX = curX;
+      }
+      const bBoundEnd = JA.computeBurrowFrame(1, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSpeed: 0, endSpeed: 1, stepParity: 1, stepPhaseOffset: 0, continuousPhase: true });
+      const bBoundNext = JA.computeBurrowFrame(0, { dx: 100, dy: 0, gridSize: 100, tokenSize: 100, startSpeed: 1, endSpeed: 1, stepParity: 1, stepPhaseOffset: bBoundEnd.stepPhase, continuousPhase: true, startLean: bBoundEnd.forwardLean });
+      const burrowSeamless =
+        Math.abs(bBoundEnd.offsetX - bBoundNext.offsetX) < 1e-4 &&
+        Math.abs(bBoundEnd.offsetY - bBoundNext.offsetY) < 1e-4 &&
+        Math.abs(bBoundEnd.scaleX - bBoundNext.scaleX) < 1e-4 &&
+        Math.abs(bBoundEnd.scaleY - bBoundNext.scaleY) < 1e-4 &&
+        Math.abs(bBoundEnd.tiltAngle - bBoundNext.tiltAngle) < 1e-4;
+      fakeTok.document.x = 100;
+      fakeTok.document.y = 200;
+      fakeTok.document.elevation = 0;
+      fakeTok.document.movementAction = 'burrow';
+      fakeTok.document._source = { elevation: 0, movementAction: 'burrow' };
+      const burrowCtx = { duration: 560, time: 0, preAnimate: [], onAnimate: [], postAnimate: [] };
+      fakeTok._prepareAnimation({ x: 100, y: 200, width: 1, height: 1, elevation: 0 }, { x: 300, y: 200 }, burrowCtx, { action: 'burrow' });
+      burrowCtx.time = 280;
+      fakeTok.document.x = 200;
+      for (const fn of burrowCtx.onAnimate) fn(burrowCtx);
+      const burrowMeshAlphaMid = fakeTok.mesh.alpha;
+      burrowCtx.time = 560;
+      fakeTok.document.x = 300;
+      for (const fn of burrowCtx.postAnimate) fn(burrowCtx);
+      const burrowMeshAlphaEnd = fakeTok.mesh.alpha;
+      fakeTok.document.movementAction = 'walk';
+      fakeTok.document._source = { elevation: 0, movementAction: 'walk' };
+      check(
+        burrowByAction && burrowWalkExcl && burrowDurInnate < burrowDurLand && burrowMonotonic && burrowSeamless &&
+        fBurrowMid.scaleX > 1.02 && fBurrowMid.scaleY > 0.90 && fBurrowMid.scaleY < 0.98 &&
+        fBurrowMid.offsetY > 3 && fBurrowMid.shadowAlpha > 0.35 &&
+        fBurrowMid.tiltAngle > 8 && fBurrowAlt.tiltAngle < -1 &&
+        fBurrowEnd.offsetY === 0 && burrowMeshAlphaMid === 1 && burrowMeshAlphaEnd === 1,
+        `burrow-anim: бульдозерное рытьё в полный размер (alpha=${burrowMeshAlphaMid}, scale=${fBurrowMid.scaleX.toFixed(3)}x${fBurrowMid.scaleY.toFixed(3)}, roll=${fBurrowMid.tiltAngle.toFixed(1)}°/${fBurrowAlt.tiltAngle.toFixed(1)}°, dur=${burrowDurInnate}мс < ${burrowDurLand}мс, mono=${burrowMonotonic}, seamless=${burrowSeamless})`
+      );
+
       // Verify character-sheet-relative movement speed scaling (`actor.system.attributes.movement`):
       //  - a 50 ft / 60 ft creature traverses distance faster than the 30 ft baseline, while a 15 ft creature is slower.
       const slowTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 15, units: 'ft' } } } } };
@@ -3226,6 +3466,47 @@ if (hasPlus) {
         dirVec.dx === 1 && dirVec.dy === -1,
         `token-speed-sheet: скорость стабильна на любой дистанции (1кл=${wDur1}мс, 6кл=${wDur6}мс, 12кл=${wDur12}мс, vMid10=${vMidWalk10.toFixed(3)}px/мс ≈ vAvg=${vAvgWalk.toFixed(3)}px/мс), перетаскивание === WASD и масштабируется от листа (60ft=${durFast}мс < 30ft=${durNorm}мс < 15ft=${durSlow}мс)`
       );
+
+      // Verify speed bounds (10 ft min .. 60 ft max) and non-tactical world-map grid units (`1 mil`, `1 mi`, `1.5 m`):
+      const crawlMinTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 5, units: 'ft' } } } } };
+      const tenFtTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 10, units: 'ft' } } } } };
+      const hyperTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 120, units: 'ft' } } } } };
+      const noUnitTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 30 } } } } };
+      const metricTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 9, units: 'м' } } } } };
+      const prevSceneGrid = globalThis.canvas.scene.grid;
+      try {
+        globalThis.canvas.scene.grid = { distance: 5, units: 'ft' };
+        const dur5ft = JA.computeWalkDurationMs(300, 100, undefined, { token: crawlMinTok });
+        const dur10ft = JA.computeWalkDurationMs(300, 100, undefined, { token: tenFtTok });
+        const dur120ft = JA.computeWalkDurationMs(300, 100, undefined, { token: hyperTok });
+
+        globalThis.canvas.scene.grid = { distance: 1, units: 'mil' };
+        const milDurNorm = JA.computeWalkDurationMs(100, 100, undefined, { token: normTok });
+        const milDurFast = JA.computeWalkDurationMs(100, 100, undefined, { token: fastTok });
+        const milDurSlow = JA.computeWalkDurationMs(100, 100, undefined, { token: tenFtTok });
+        const milDurNoUnit = JA.computeWalkDurationMs(100, 100, undefined, { token: noUnitTok });
+        const milDurMetric = JA.computeWalkDurationMs(100, 100, undefined, { token: metricTok });
+        const milSpeedFast = JA.computeTokenAnimationSpeed(fastTok, { action: 'walk' });
+
+        globalThis.canvas.scene.grid = { distance: 50, units: 'ft' };
+        const largeFtDurFast = JA.computeWalkDurationMs(100, 100, undefined, { token: fastTok });
+
+        globalThis.canvas.scene.grid = { distance: 1.5, units: 'м' };
+        const mDurMetric = JA.computeWalkDurationMs(100, 100, undefined, { token: metricTok });
+        const mDurFeet = JA.computeWalkDurationMs(100, 100, undefined, { token: normTok });
+
+        check(
+          dur5ft === dur10ft && dur120ft === durFast &&
+          milDurNorm === wDur1 && milDurFast === wDur1 && milDurSlow === wDur1 &&
+          milDurNoUnit === wDur1 && milDurMetric === wDur1 && largeFtDurFast === wDur1 &&
+          Math.abs(milSpeedFast - (1000 / 310)) < 1e-6 &&
+          mDurMetric === wDur1 && mDurFeet === wDur1,
+          `token-speed-bounds-and-mil: пороги [10..60 ft] работают на тактической карте (5ft=${dur5ft}мс===10ft=${dur10ft}мс, 120ft=${dur120ft}мс===60ft=${durFast}мс), а на 1 mil и 50 ft масштабирование отключено (60ft=${milDurFast}мс===10ft=${milDurSlow}мс===${wDur1}мс)`
+        );
+      } finally {
+        if (prevSceneGrid === undefined) delete globalThis.canvas.scene.grid;
+        else globalThis.canvas.scene.grid = prevSceneGrid;
+      }
 
       // Vertical takeoff in place on elevation increase (0 -> 5 ft, dx=0, dy=0)
       // and no spurious landing/takeoff during redraws (`token.visible = false` in `PlaceableObject#draw`)
@@ -3530,6 +3811,205 @@ if (hasPlus) {
         for (const fn of [...fallTickFns]) fn();
       }
       const plungeCompletedCleanly = !fallTok._ssFallPlunge && !fallTok._ssJumpState && fallTok._ssLastElevation === 0 && fallTickFns.length === 0;
+
+      // 5f-roll. Parkour landing roll when holding W (`KeyW` / `core.moveUp`) while descending into a landing:
+      //  - C⁰-continuous seam at `FALL_IMPACT_T` (`0.56`), compact tuck (`scaleX/Y < 0.92`), full 360° roll (`tiltAngle`),
+      //    and clean settle (`1.0x, 0px, 360° ≡ 0°`) at `u = 1`;
+      //  - Holding `KeyW` in `game.keyboard.downKeys` on a controlled token activates `landingRoll: true` in `syncTokenFlyHover`
+      //    (both at plunge start and via mid-air latch before `FALL_IMPACT_T`).
+      const rollImpactT = JA.computeFallImpactT(30, 5, { landingRoll: true });
+      const rollPre = JA.computeFallPlungeFrame(rollImpactT - 0.0001, { fromElevation: 30, toElevation: 0, landingRoll: true, rollDir: 1 });
+      const rollPost = JA.computeFallPlungeFrame(rollImpactT + 0.0001, { fromElevation: 30, toElevation: 0, landingRoll: true, rollDir: 1 });
+      const rollLand = JA.computeFallPlungeFrame(rollImpactT + (1 - rollImpactT) * 0.12, { fromElevation: 30, toElevation: 0, landingRoll: true, rollDir: 1 });
+      const rollMid = JA.computeFallPlungeFrame(rollImpactT + (1 - rollImpactT) * 0.61, { fromElevation: 30, toElevation: 0, landingRoll: true, rollDir: 1 });
+      const rollEnd = JA.computeFallPlungeFrame(1.0, { fromElevation: 30, toElevation: 0, landingRoll: true, rollDir: 1 });
+      const rollNegEnd = JA.computeFallPlungeFrame(1.0, { fromElevation: 30, toElevation: 0, landingRoll: true, rollDir: -1 });
+      const rollSeamOk = Math.abs(rollPre.tiltAngle - rollPost.tiltAngle) < 0.5 &&
+        Math.abs(rollPre.scaleX - rollPost.scaleX) < 0.01 &&
+        Math.abs(rollPre.scaleY - rollPost.scaleY) < 0.01 &&
+        Math.abs(rollLand.tiltAngle) < 3 && rollLand.scaleY < 0.90 &&
+        Math.abs(rollMid.scaleX - rollMid.scaleY) < 1e-6;
+      const rollDurPlain = JA.computeFallDurationMs(30, 5);
+      const rollDurWithW = JA.computeFallDurationMs(30, 5, undefined, { landingRoll: true });
+
+      const prevKb = game.keyboard;
+      try {
+        game.keyboard = { downKeys: new Set(['KeyW']), moveKeys: new Set(['up']) };
+        fallTok.controlled = true;
+        fallTok.document.elevation = 20;
+        fallTok.document._source = { elevation: 20, movementAction: 'walk', texture: { scaleX: 1 } };
+        fallTok.actor.statuses.add('falling');
+        JA.syncTokenFlyHover(fallTok, { elevation: 20 }, {});
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { elevation: 0, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { elevation: 0 }, {});
+        const rollStartedFromHeldW = Boolean(fallTok._ssFallPlunge?.landingRoll === true && fallTok._ssFallPlunge?.rollDir === 1);
+        fallTok._ssFallPlunge = null;
+        JA.clearJumpStateForToken(fallTok);
+
+        // Left (`A`) and Right (`D`) directions also trigger landing roll with matching spin sign (-1 / +1)
+        game.keyboard = { downKeys: new Set(['KeyA']), moveKeys: new Set(['left']) };
+        fallTok.document.elevation = 20;
+        fallTok.document._source = { elevation: 20, movementAction: 'walk', texture: { scaleX: 1 } };
+        fallTok.actor.statuses.add('falling');
+        JA.syncTokenFlyHover(fallTok, { elevation: 20 }, {});
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { elevation: 0, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { elevation: 0 }, {});
+        const rollStartedFromHeldA = Boolean(fallTok._ssFallPlunge?.landingRoll === true && fallTok._ssFallPlunge?.rollDir === -1);
+        fallTok._ssFallPlunge = null;
+        JA.clearJumpStateForToken(fallTok);
+
+        game.keyboard = { downKeys: new Set(['KeyD']), moveKeys: new Set(['right']) };
+        fallTok.document.elevation = 20;
+        fallTok.document._source = { elevation: 20, movementAction: 'walk', texture: { scaleX: -1 } };
+        fallTok.actor.statuses.add('falling');
+        JA.syncTokenFlyHover(fallTok, { elevation: 20 }, {});
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { elevation: 0, movementAction: 'walk', texture: { scaleX: -1 } };
+        JA.syncTokenFlyHover(fallTok, { elevation: 0 }, {});
+        const rollStartedFromHeldD = Boolean(fallTok._ssFallPlunge?.landingRoll === true && fallTok._ssFallPlunge?.rollDir === 1);
+        fallTok._ssFallPlunge = null;
+        JA.clearJumpStateForToken(fallTok);
+
+        // Mid-air W latch: start without W, press W during free-fall (`u < FALL_IMPACT_T`) -> latches seamlessly
+        game.keyboard = { downKeys: new Set(), moveKeys: new Set() };
+        fallTok.document.elevation = 20;
+        fallTok.document.texture = { scaleX: -1 };
+        fallTok.document._source = { elevation: 20, movementAction: 'walk', texture: { scaleX: -1 } };
+        fallTok.actor.statuses.add('falling');
+        JA.syncTokenFlyHover(fallTok, { elevation: 20 }, {});
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { elevation: 0, movementAction: 'walk', texture: { scaleX: -1 } };
+        JA.syncTokenFlyHover(fallTok, { elevation: 0 }, {});
+        const initiallyNoRoll = fallTok._ssFallPlunge?.landingRoll === false;
+        game.keyboard = { downKeys: new Set(['KeyW']), moveKeys: new Set(['up']) };
+        for (const fn of [...fallTickFns]) fn();
+        const latchedMidAir = Boolean(fallTok._ssFallPlunge?.landingRoll === true && fallTok._ssFallPlunge?.rollDir === -1);
+        fallTok._ssFallPlunge = null;
+        JA.clearJumpStateForToken(fallTok);
+        fallTok.document.texture = { scaleX: 1 };
+        fallTok.controlled = false;
+
+        check(
+          rollSeamOk &&
+          rollMid.tiltAngle > 150 && rollMid.tiltAngle < 270 &&
+          rollMid.scaleX < 0.96 && rollMid.scaleY < 0.96 &&
+          rollMid.steadyScale === 1 &&
+          Math.abs(rollEnd.tiltAngle - 360) < 1e-4 &&
+          Math.abs(rollNegEnd.tiltAngle + 360) < 1e-4 &&
+          Math.abs(rollEnd.scaleX - 1) < 1e-4 &&
+          Math.abs(rollEnd.scaleY - 1) < 1e-4 &&
+          Math.abs(rollEnd.offsetX) < 1e-4 &&
+          Math.abs(rollEnd.offsetY) < 1e-4 &&
+          rollDurWithW > rollDurPlain &&
+          rollStartedFromHeldW &&
+          rollStartedFromHeldA &&
+          rollStartedFromHeldD &&
+          initiallyNoRoll &&
+          latchedMidAir,
+          `fall-landing-roll: seam=${rollSeamOk}, midTilt=${rollMid.tiltAngle.toFixed(1)}, endTilt=${rollEnd.tiltAngle.toFixed(1)}/${rollNegEnd.tiltAngle.toFixed(1)}, dur=${rollDurPlain}->${rollDurWithW}, heldWAD=${rollStartedFromHeldW}/${rollStartedFromHeldA}/${rollStartedFromHeldD}, midLatch=${initiallyNoRoll}->${latchedMidAir}`
+        );
+      } finally {
+        game.keyboard = prevKb;
+      }
+
+      // 5f-nodup. Regression: no double-trigger on chained W+Q landing roll, W+E horizontal+upward jump, or in-place E air-jump
+      const prevKbNoDup = game.keyboard;
+      try {
+        // (1) Chained W+Q: updateToken starts plunge #1, then delayed attachJumpAnimationToContext + extra W step + deleteAE must NOT start plunge #2
+        game.keyboard = { downKeys: new Set(['KeyW']), moveKeys: new Set(['up']) };
+        fallTok.controlled = true;
+        fallTok.x = 200;
+        fallTok.y = 200;
+        fallTok.document.x = 200;
+        fallTok.document.y = 200;
+        fallTok.document.elevation = 5;
+        fallTok.document._source = { x: 200, y: 200, elevation: 5, movementAction: 'walk', texture: { scaleX: 1 } };
+        fallTok.actor.statuses.add('falling');
+        JA.syncTokenFlyHover(fallTok, { elevation: 5 }, {});
+        fallTok.document.y = 100;
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { x: 200, y: 100, elevation: 0, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { y: 100, elevation: 0 }, {});
+        const wqFirstPlunge = fallTok._ssFallPlunge;
+        const wqStartedRoll = Boolean(wqFirstPlunge?.landingRoll === true);
+        // Simulate delayed chained segment calling attachJumpAnimationToContext while plunge #1 is already running
+        const wqChainCtx = { duration: 790, time: 0, onAnimate: [], postAnimate: [] };
+        JA.attachJumpAnimationToContext(fallTok, { x: 200, y: 200, elevation: 5 }, { y: 100, elevation: 0 }, wqChainCtx, { action: 'walk' });
+        const wqSamePlunge = fallTok._ssFallPlunge === wqFirstPlunge && fallTok._ssPrevAnimElevation === undefined;
+        // Simulate extra horizontal W step update while plunge #1 is mid-roll
+        fallTok.document.y = 0;
+        fallTok.document._source = { x: 200, y: 0, elevation: 0, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { y: 0 }, {});
+        const wqKeptLandedElev = fallTok._ssLandedPlungeElev === 0;
+        // Finish plunge #1 and then remove `falling` status
+        for (let i = 0; i < 280; i++) {
+          for (const fn of [...fallTickFns]) fn();
+        }
+        const wqFinishedNoLoop = !fallTok._ssFallPlunge && !fallTok._ssJumpState;
+        fallTok.actor.statuses.delete('falling');
+        JA.syncTokenFlyHover(fallTok);
+        const wqNoSecondPlunge = !fallTok._ssFallPlunge;
+
+        // (2) Chained W+E: horizontal+upward updateToken must NOT trigger in-place `_ssAirJump` before `attachJumpAnimationToContext`
+        fallTok.x = 200;
+        fallTok.y = 200;
+        fallTok.document.x = 200;
+        fallTok.document.y = 200;
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { x: 200, y: 200, elevation: 0, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.clearJumpStateForToken(fallTok);
+        JA.syncTokenFlyHover(fallTok, { elevation: 0 }, {});
+        fallTok.document.y = 100;
+        fallTok.document.elevation = 5;
+        fallTok.document._source = { x: 200, y: 100, elevation: 5, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { y: 100, elevation: 5 }, {});
+        const weNoPrematureAirJump = !fallTok._ssAirJump;
+        const weCtx = { duration: 355, time: 0, onAnimate: [], postAnimate: [] };
+        const weAttached = JA.attachJumpAnimationToContext(fallTok, { x: 200, y: 200, elevation: 0 }, { y: 100, elevation: 5 }, weCtx, { action: 'walk' });
+        for (const fn of weCtx.postAnimate) fn();
+        JA.syncTokenFlyHover(fallTok);
+        const weNoPostAirJump = !fallTok._ssAirJump;
+
+        // (3) In-place E (0 -> 5): background sync / duplicate same-target update must NOT reset `_ssAirJump`,
+        //     while a true second E step (5 -> 10) still extends the jump cleanly.
+        game.keyboard = { downKeys: new Set(), moveKeys: new Set() };
+        fallTok.x = 200;
+        fallTok.y = 200;
+        fallTok.document.x = 200;
+        fallTok.document.y = 200;
+        fallTok.document.elevation = 0;
+        fallTok.document._source = { x: 200, y: 200, elevation: 0, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.clearJumpStateForToken(fallTok);
+        JA.syncTokenFlyHover(fallTok, { elevation: 0 }, {});
+        fallTok.document.elevation = 5;
+        fallTok.document._source = { x: 200, y: 200, elevation: 5, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { elevation: 5 }, {});
+        const eFirstAirJump = fallTok._ssAirJump;
+        for (let i = 0; i < 6; i++) {
+          for (const fn of [...fallTickFns]) fn();
+        }
+        const elapsedBeforeDup = Number(fallTok._ssAirJump?.elapsed) || 0;
+        JA.syncTokenFlyHover(fallTok);
+        JA.syncTokenFlyHover(fallTok, { elevation: 5 }, {});
+        const eNoResetOnDup = fallTok._ssAirJump === eFirstAirJump && (Number(fallTok._ssAirJump?.elapsed) || 0) >= elapsedBeforeDup && elapsedBeforeDup > 0;
+        fallTok.document.elevation = 10;
+        fallTok.document._source = { x: 200, y: 200, elevation: 10, movementAction: 'walk', texture: { scaleX: 1 } };
+        JA.syncTokenFlyHover(fallTok, { elevation: 10 }, {});
+        const eSecondStepExtended = Boolean(fallTok._ssAirJump && fallTok._ssAirJump.toElevation === 10);
+        JA.clearJumpStateForToken(fallTok);
+        fallTok.controlled = false;
+
+        check(
+          wqStartedRoll && wqSamePlunge && wqKeptLandedElev && wqFinishedNoLoop && wqNoSecondPlunge &&
+          weNoPrematureAirJump && weAttached && weNoPostAirJump &&
+          eNoResetOnDup && eSecondStepExtended,
+          `fall-and-airjump-no-double-trigger: wq=${wqStartedRoll}/${wqSamePlunge}/${wqKeptLandedElev}/${wqFinishedNoLoop}/${wqNoSecondPlunge}, we=${weNoPrematureAirJump}/${weAttached}/${weNoPostAirJump}, e=${eNoResetOnDup}/${eSecondStepExtended}`
+        );
+      } finally {
+        game.keyboard = prevKbNoDup;
+      }
 
       // Regression: lowering a falling token's elevation to 0 ft while `falling` status removal
       // is still deferred until plunge end must NOT bounce back into the falling loop or trigger
@@ -4157,6 +4637,16 @@ if (hasPlus) {
           perspGroundedZoomIn.cameraOcclusionAlpha === 1 &&
           !roofGuard._ssJumpShadow?.visible;
 
+        // Ground-level token (`0 ft`) viewed from an upper level (`40 ft`) must NOT shrink below `1.0x`
+        // because shrink is anchored to the lowest scene level (`-20 ft`), while `-30 ft` (below min level) DOES shrink.
+        const perspGroundFromThird = JA.computeElevationPerspective(0, 40, {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, baseElevation: 40, surfaceElevation: 0, isGroundedOnSurface: true
+        });
+        const perspBelowMinLevel = JA.computeElevationPerspective(-30, 40, {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, baseElevation: 40, surfaceElevation: -30, isGroundedOnSurface: true
+        });
+        const shrinkAnchoredToMinLevel = perspGroundFromThird.worldScale === 1 && perspBelowMinLevel.worldScale < 0.96;
+
         const roofDragon = makeLvlTok('roof-dragon', 200, 100, 70, 'third', 60);
         JA.syncTokenFlyHover(roofDragon);
         const dragonShadowOnRoof40 = roofDragon._ssJumpShadow?.elevation === 40;
@@ -4195,7 +4685,7 @@ if (hasPlus) {
 
         check(
           canopyAndFallbackOk && batGroundedAtMinus20 && batFliesToMinus10 && batHoveringAtMinus10 &&
-          dungeonAirJumpOk && obsDefaultThird && roofGroundedNeutral && dragonShadowOnRoof40 &&
+          dungeonAirJumpOk && obsDefaultThird && roofGroundedNeutral && shrinkAnchoredToMinLevel && dragonShadowOnRoof40 &&
           noAirJumpInChangeLevel && noAirJumpOnCrossLevel,
           `multi-level-v14: крыши/кроны отсечены (canopy=${surfUnderCanopy?.elevation}, plank=${surfOnPlank?.elevation}, drop=${surfBalconyDrop?.elevation}), подземелье -20..-10 (fly=${batHoveringAtMinus10}, jump=${dungeonAirJumpOk}), 3-й этаж +40 (obs=${obsDefaultThird ? 40 : -1}, occAlpha=${perspGroundedZoomIn.cameraOcclusionAlpha}, shadowElev=${dragonShadowOnRoof40 ? 40 : -1}) и защита лестниц changeLevel=${noAirJumpInChangeLevel}`
         );
@@ -4317,8 +4807,8 @@ if (hasPlus) {
         `fly-dynamic-item: предмет следует за высотой полёта (y=${Math.round(wpAir.y)} vs 250), масштабом (scaleX=${airScaleX.toFixed(3)}) и креном (rot=${airRotDeg.toFixed(1)}°), а в парении свет стационарен и шлейф не спамится`
       );
 
-      // 5h. Flexible Token Movement Settings (`walk`, `jump`, `fly`, `fall`, `vertical`, `verticalBlur`, `verticalCameraZoom`)
-      const tmKeys = ['walk', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom'];
+      // 5h. Flexible Token Movement Settings (`walk`, `crawl`, `swim`, `climb`, `burrow`, `jump`, `fly`, `fall`, `vertical`, `verticalBlur`, `verticalCameraZoom`)
+      const tmKeys = ['walk', 'crawl', 'swim', 'climb', 'burrow', 'jump', 'fly', 'fall', 'vertical', 'verticalBlur', 'verticalCameraZoom'];
       const setTm = (k, v) => settingsStore.set(`tokenMovement.${k}`, v);
       for (const k of tmKeys) setTm(k, true);
       const prevStageScale = { x: canvas.stage.scale.x, y: canvas.stage.scale.y };
@@ -4440,6 +4930,34 @@ if (hasPlus) {
           !JA.syncTokenFlyHover(fallTok, { elevation: 20 }, {});
         setTm('fall', true);
 
+        // 4b) crawl=false disables crawling without falling back to bouncy walking
+        setTm('crawl', false);
+        const crawlOffOk = !JA.isCrawlAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'crawl' }) &&
+          !JA.isWalkAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'crawl' });
+        setTm('crawl', true);
+
+        // 4c) swim=false disables swimming & idle swim without falling back to walking or crawling
+        const prevActG = gTok.document.movementAction;
+        gTok.document.movementAction = 'swim';
+        setTm('swim', false);
+        const swimOffOk = !JA.isTokenInSwimMode(gTok) &&
+          !JA.isSwimAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'swim' }) &&
+          !JA.isWalkAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'swim' }) &&
+          !JA.isCrawlAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'swim' });
+        setTm('swim', true);
+        gTok.document.movementAction = prevActG;
+
+        // 4d) climb=false and burrow=false disable their respective segments without falling back to walking
+        setTm('climb', false);
+        const climbOffOk = !JA.isClimbAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 100, y: 200, elevation: 0 }, { action: 'climb' }) &&
+          !JA.isWalkAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 100, y: 200, elevation: 0 }, { action: 'climb' });
+        setTm('climb', true);
+
+        setTm('burrow', false);
+        const burrowOffOk = !JA.isBurrowAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'burrow' }) &&
+          !JA.isWalkAnimationSegment(gTok, { x: 100, y: 100, elevation: 0 }, { x: 200, y: 100, elevation: 0 }, { action: 'burrow' });
+        setTm('burrow', true);
+
         // 5) Vertical display toggles: vertical, verticalBlur, verticalCameraZoom
         const bgMock = { destroyed: false, visible: true, elevation: 0, filters: [], _ssDofBlurPx: 0 };
         canvas.primary.background = bgMock;
@@ -4491,10 +5009,10 @@ if (hasPlus) {
         JA.clearJumpStateForToken(fallTok, { destroyShadow: true });
 
         check(
-          walkOffOk && jumpOffOk && flyOffOk && fallOffOk &&
+          walkOffOk && crawlOffOk && swimOffOk && climbOffOk && burrowOffOk && jumpOffOk && flyOffOk && fallOffOk &&
           zoomOnDefault && blurOnDefault && perspOnDefault && gBlurOnDefault &&
           blurClearedOnly && zoomClearedOnly && reEnabledOk && masterVertOffOk,
-          `token-movement-settings: walkOff=${walkOffOk}, jumpOff=${jumpOffOk}, flyOff=${flyOffOk}, fallOff=${fallOffOk}, def=(${zoomOnDefault},${blurOnDefault},${perspOnDefault},${gBlurOnDefault}), vertBlurOff=${blurClearedOnly}, camZoomOff=${zoomClearedOnly}, reEnable=${reEnabledOk}, vertMasterOff=${masterVertOffOk}`
+          `token-movement-settings: walkOff=${walkOffOk}, crawlOff=${crawlOffOk}, swimOff=${swimOffOk}, climbOff=${climbOffOk}, burrowOff=${burrowOffOk}, jumpOff=${jumpOffOk}, flyOff=${flyOffOk}, fallOff=${fallOffOk}, def=(${zoomOnDefault},${blurOnDefault},${perspOnDefault},${gBlurOnDefault}), vertBlurOff=${blurClearedOnly}, camZoomOff=${zoomClearedOnly}, reEnable=${reEnabledOk}, vertMasterOff=${masterVertOffOk}`
         );
       } finally {
         globalThis.PIXI.BlurFilter = prevPixiBlur;
@@ -4652,6 +5170,213 @@ if (hasPlus) {
         canvas.tokens.placeables = prevPlaceables;
         canvas.tokens.controlled = prevControlled;
         JA.clearAllJumpAnimations();
+      }
+      }
+
+      // 5j. SmoothCamera active-token tracking (`smooth-camera.mjs`)
+      {
+      const capturedScHooks = new Map();
+      const prevHooksOn = globalThis.Hooks.on;
+      globalThis.Hooks.on = (name, fn) => {
+        if (!capturedScHooks.has(name)) capturedScHooks.set(name, []);
+        capturedScHooks.get(name).push(fn);
+        return prevHooksOn?.(name, fn);
+      };
+      const fireScHook = (name, ...args) => {
+        for (const fn of (capturedScHooks.get(name) || [])) fn(...args);
+      };
+      const SC = await import('../general/smooth-camera.mjs');
+      globalThis.Hooks.on = prevHooksOn;
+      const ctrl = SC.smoothCameraController;
+      const prevStageScale = { x: canvas.stage.scale.x, y: canvas.stage.scale.y };
+      const prevStagePivot = { x: canvas.stage.pivot.x, y: canvas.stage.pivot.y };
+      const prevPan = canvas.pan;
+      const prevAnimPan = canvas.animatePan;
+      const prevTicker = canvas.app?.ticker;
+      const prevControlled = canvas.tokens.controlled;
+      try {
+        const tickEntries = [];
+        if (!canvas.app) canvas.app = {};
+        canvas.app.ticker = {
+          deltaMS: 16.67,
+          add(fn, _ctx, priority = 0) {
+            if (!tickEntries.some((e) => e.fn === fn)) tickEntries.push({ fn, priority });
+          },
+          remove(fn) {
+            const idx = tickEntries.findIndex((e) => e.fn === fn);
+            if (idx >= 0) tickEntries.splice(idx, 1);
+          }
+        };
+        canvas.pan = ({ x, y, scale }) => {
+          if (Number.isFinite(x)) canvas.stage.pivot.x = x;
+          if (Number.isFinite(y)) canvas.stage.pivot.y = y;
+          if (Number.isFinite(scale)) {
+            canvas.stage.scale.x = scale;
+            canvas.stage.scale.y = scale;
+          }
+        };
+        let timedOrigCalls = 0;
+        canvas.animatePan = async (t) => {
+          timedOrigCalls++;
+          if (Number.isFinite(t?.x)) canvas.stage.pivot.x = t.x;
+          if (Number.isFinite(t?.y)) canvas.stage.pivot.y = t.y;
+          return true;
+        };
+        settingsStore.set('smoothCamera.enabled', true);
+        settingsStore.set('smoothCamera.followToken', true);
+        settingsStore.set('smoothCamera.followSpeed', 8);
+        settingsStore.set('smoothCamera.panSpeed', 6);
+        settingsStore.set('smoothCamera.zoomSpeed', 5);
+
+        ctrl.resetForCanvasInit();
+        ctrl.attach();
+
+        const hero = new FakeTokenClass();
+        hero.document.id = 'sc-hero';
+        hero.document.x = 200;
+        hero.document.y = 300;
+        hero.document.width = 1;
+        hero.document.height = 1;
+        hero.document.object = hero;
+        hero.x = 200;
+        hero.y = 300;
+        hero.w = 100;
+        hero.h = 100;
+        hero.visible = true;
+        hero.controlled = true;
+        canvas.tokens.controlled = [hero];
+        canvas.stage.pivot.x = 150;
+        canvas.stage.pivot.y = 350;
+        canvas.stage.scale.x = 1;
+        canvas.stage.scale.y = 1;
+
+        // 1) Token starts moving to x=600 (center 650, 350) with step bounce offsetY=-14 (which camera MUST ignore) & paceOffsetX=+20
+        hero._ssActiveMoveAnim = true;
+        hero._ssJumpState = { paceOffsetX: 20, paceOffsetY: 0, offsetY: -14 };
+        hero.document.x = 600;
+        fireScHook('updateToken', hero.document, { x: 600 }, {});
+        const priorityOk = tickEntries.length === 1 && tickEntries[0].priority === ((globalThis.PIXI?.UPDATE_PRIORITY?.LOW ?? -25) + 0.5);
+        const followingStarted = ctrl.isFollowing;
+
+        // Advance token halfway (center.x = 450, + paceOffsetX 20 = 470; delta = +320px from pivot 150):
+        // verify 2nd-order inertia eases softly from rest (`frame1Step < 6px` instead of a 40px 1st-order jolt) and accelerates (`frame2Step > frame1Step`)
+        hero.x = 400;
+        for (const e of [...tickEntries]) e.fn();
+        const afterFrame1X = canvas.stage.pivot.x;
+        const frame1Step = afterFrame1X - 150;
+        for (const e of [...tickEntries]) e.fn();
+        const afterFrame2X = canvas.stage.pivot.x;
+        const frame2Step = afterFrame2X - afterFrame1X;
+        for (let i = 0; i < 8; i++) {
+          for (const e of [...tickEntries]) e.fn();
+        }
+        const midPivotX = canvas.stage.pivot.x;
+        const midPivotY = canvas.stage.pivot.y;
+        const softInertiaStart = frame1Step > 0.1 && frame1Step < 6 && frame2Step > frame1Step * 1.4;
+        const noStepBounceLeak = Math.abs(midPivotY - 350) < 0.05 && midPivotX > 220 && midPivotX < 470;
+
+        // 2) Concurrent wheel zoom + redundant core Foundry edge-pan near the followed token must NOT cancel zoom or follow
+        ctrl._goalScale = 1.4;
+        const edgePanProm = canvas.animatePan({ x: 650, y: 350 });
+        const survivedCoreEdgePan = ctrl.isFollowing && ctrl.activeScaleGoal === 1.4;
+
+        // 3) Token arrives at x=600 and stops -> camera glides smoothly to exact rest (650, 350) with zero overshoot and detaches ticker
+        hero.x = 600;
+        hero._ssJumpState = null;
+        hero._ssActiveMoveAnim = false;
+        let maxObservedX = canvas.stage.pivot.x;
+        for (let i = 0; i < 120; i++) {
+          for (const e of [...tickEntries]) e.fn();
+          if (canvas.stage.pivot.x > maxObservedX) maxObservedX = canvas.stage.pivot.x;
+        }
+        await edgePanProm;
+        const settledAtHero = Math.abs(canvas.stage.pivot.x - 650) < 0.6 && Math.abs(canvas.stage.pivot.y - 350) < 0.6 && maxObservedX <= 650.5;
+        const idleDetached = tickEntries.length === 0 && !ctrl.isFollowing;
+
+        // 3b) Bare right-click without moving mouse (opening TokenHUD) must NOT trigger manual immunity
+        canvas._onDragRightStart({ global: { x: 500, y: 400 } });
+        canvas._onDragRightDrop({});
+        const bareRmbNoImmunity = !ctrl.isManuallyImmune;
+
+        // 3c) Left-button token drag-and-drop (`_onDragLeftMove` edge-pan + `_onDragLeftDrop` before `finally` clears `_preview`/`_draggedToken`/`ruler`):
+        //     edge-pan must glide smoothly without granting manual immunity, and dropping the dragged token must start inertial follow!
+        const prevControls = canvas.controls;
+        canvas.tokens._draggedToken = hero;
+        hero._preview = { isPreview: true };
+        canvas.controls = { ruler: { active: true } };
+        canvas.pan({ x: 700, y: 350 }); // Foundry native edge-pan during LMB token drag
+        const edgePanNoImmunity = !ctrl.isManuallyImmune && Boolean(ctrl._goalPos) && ctrl._goalPos.x === 700;
+        // `updateToken` fires inside `_onDragLeftDrop` BEFORE `finally` clears `_preview`, `_draggedToken`, and `ruler.active`
+        hero._ssActiveMoveAnim = true;
+        hero.document.x = 850;
+        fireScHook('updateToken', hero.document, { x: 850 }, { _movement: {} }, 'u1');
+        const lmbDropStartedFollow = ctrl.isFollowing;
+        // Now Foundry's `finally` block cleans up drag preview state
+        canvas.tokens._draggedToken = null;
+        hero._preview = null;
+        canvas.controls = prevControls;
+        hero.x = 850;
+        hero._ssActiveMoveAnim = false;
+        for (let i = 0; i < 120; i++) {
+          for (const e of [...tickEntries]) e.fn();
+        }
+        const lmbDropSettled = Math.abs(canvas.stage.pivot.x - 900) < 0.6;
+
+        // 4) Right-click manual drag immediately cancels token follow, projects kinetic flick inertia on release, AND grants multi-second immunity
+        hero._ssActiveMoveAnim = true;
+        hero.document.x = 950;
+        fireScHook('updateToken', hero.document, { x: 950 }, {});
+        const followBeforeDrag = ctrl.isFollowing;
+        const pivotBeforeRmb = canvas.stage.pivot.x;
+        canvas._onDragRightStart({ global: { x: 500, y: 400 } });
+        canvas._onDragRightMove({ global: { x: 420, y: 400 } }); // drag left by 80px -> worldGoal shifts +80px
+        const goalBeforeRelease = ctrl._goalPos?.x ?? pivotBeforeRmb;
+        const yieldedToDrag = followBeforeDrag && !ctrl.isFollowing;
+        canvas._onDragRightDrop({});
+        const goalAfterFlick = ctrl._goalPos?.x ?? goalBeforeRelease;
+        const rmbFlickInertiaOk = goalAfterFlick > goalBeforeRelease + 5;
+        const immuneAfterDrag = ctrl.isManuallyImmune;
+        fireScHook('updateToken', hero.document, { x: 980 }, {});
+        const blockedDuringImmunity = !ctrl.isFollowing;
+        ctrl.clearManualImmunity();
+        ctrl.cancelAll();
+
+        // 5) Timed attack choreography (`__sstTimed: true`) overrides token follow cleanly
+        hero._ssActiveMoveAnim = true;
+        fireScHook('updateToken', hero.document, { x: 1000 }, {});
+        await canvas.animatePan({ x: 1200, y: 800, __sstTimed: true });
+        const yieldedToCinema = !ctrl.isFollowing && timedOrigCalls === 1 && canvas.stage.pivot.x === 1200;
+        ctrl.clearManualImmunity();
+
+        // 6) `followToken = false` setting disables token follow on updateToken
+        settingsStore.set('smoothCamera.followToken', false);
+        fireScHook('updateToken', hero.document, { x: 1100 }, {});
+        const disabledFollowOk = !ctrl.isFollowing;
+        hero._ssActiveMoveAnim = false;
+
+        check(
+          priorityOk && followingStarted && softInertiaStart && noStepBounceLeak && survivedCoreEdgePan &&
+          settledAtHero && idleDetached && bareRmbNoImmunity &&
+          edgePanNoImmunity && lmbDropStartedFollow && lmbDropSettled &&
+          yieldedToDrag && rmbFlickInertiaOk && immuneAfterDrag && blockedDuringImmunity &&
+          yieldedToCinema && disabledFollowOk,
+          `smooth-camera-follow: prio=${priorityOk}, inertia=(f1:${frame1Step.toFixed(2)}px->f2:${frame2Step.toFixed(2)}px,ok=${softInertiaStart}), lmbDrag=(edge:${edgePanNoImmunity},follow:${lmbDropStartedFollow},settle:${lmbDropSettled}), rmbFlick=${rmbFlickInertiaOk}, dragImmunity=(${immuneAfterDrag}/${blockedDuringImmunity}), cinemaYield=${yieldedToCinema}, offSetting=${disabledFollowOk}`
+        );
+      } finally {
+        ctrl.detach();
+        settingsStore.delete('smoothCamera.enabled');
+        settingsStore.delete('smoothCamera.followToken');
+        settingsStore.delete('smoothCamera.followSpeed');
+        settingsStore.delete('smoothCamera.panSpeed');
+        settingsStore.delete('smoothCamera.zoomSpeed');
+        canvas.stage.scale.x = prevStageScale.x;
+        canvas.stage.scale.y = prevStageScale.y;
+        canvas.stage.pivot.x = prevStagePivot.x;
+        canvas.stage.pivot.y = prevStagePivot.y;
+        canvas.pan = prevPan;
+        canvas.animatePan = prevAnimPan;
+        if (canvas.app) canvas.app.ticker = prevTicker;
+        canvas.tokens.controlled = prevControlled;
       }
       }
     }
@@ -5338,6 +6063,126 @@ if (hasPlus) {
         byId(stInFx.i)?.a < 0.85 &&
         byId(stOutFx.i)?.a === 0.85,
         `rain-wash-fxmaster-region: локальный регион дождя смывает только внутри (${byId(stInFx.i)?.a}) и не трогает снаружи (${byId(stOutFx.i)?.a})`
+      );
+
+      // 6) Core Foundry `suppressWeather` and FXMaster `suppressSceneParticles` regions shelter floor & token blood
+      rainScene.weather = 'rain';
+      const suppressRegion = {
+        id: 'reg-suppress-weather',
+        behaviors: [{ disabled: false, type: 'suppressWeather' }],
+        polygonTree: { testPoint: (p) => p.x >= 0 && p.x <= 200 && p.y >= 700 && p.y <= 900 }
+      };
+      const fxSuppressRegion = {
+        id: 'reg-fx-suppress',
+        behaviors: [{ disabled: false, type: 'fxmaster.suppressSceneParticles' }],
+        polygonTree: { testPoint: (p) => p.x >= 250 && p.x <= 450 && p.y >= 700 && p.y <= 900 }
+      };
+      const disabledSuppressRegion = {
+        id: 'reg-suppress-off',
+        behaviors: [{ disabled: true, type: 'suppressWeather' }],
+        polygonTree: { testPoint: (p) => p.x >= 500 && p.x <= 700 && p.y >= 700 && p.y <= 900 }
+      };
+      rainScene.regions = [suppressRegion, fxSuppressRegion, disabledSuppressRegion];
+      engine.resetScene();
+      const stSup = store.createStain({ t: STAIN.SPLAT, x: 100, y: 800, s: 80, a: 0.85 });
+      const stFxSup = store.createStain({ t: STAIN.SPLAT, x: 350, y: 800, s: 80, a: 0.85 });
+      const stSupOff = store.createStain({ t: STAIN.SPLAT, x: 600, y: 800, s: 80, a: 0.85 });
+      const stOutsideSup = store.createStain({ t: STAIN.SPLAT, x: 850, y: 800, s: 80, a: 0.85 });
+      store.add([stSup, stFxSup, stSupOff, stOutsideSup], { broadcast: false, persist: false });
+      const tokSup = makeTok('rw-sup', 100, 800, 0);
+      await setTokenBlood(tokSup, 0.8);
+      canvas.tokens.placeables = [tokSup];
+      await engine.step({ dtWorldSec: 3600 });
+      check(
+        byId(stSup.i)?.a === 0.85 &&
+        getTokenBlood(tokSup) === 0.8 &&
+        byId(stFxSup.i)?.a === 0.85 &&
+        !byId(stSupOff.i) &&
+        !byId(stOutsideSup.i),
+        `rain-wash-suppress-weather: suppressWeather(${byId(stSup.i)?.a}, tok=${getTokenBlood(tokSup)}) и fxmaster.suppressSceneParticles(${byId(stFxSup.i)?.a}) защищают от дождя, disabled(${byId(stSupOff.i)?.a ?? 'removed'}) и улица(${byId(stOutsideSup.i)?.a ?? 'removed'}) смыты`
+      );
+
+      // 7) FXMaster v14 scene effects: levels, darkness activation, density scaling, lightning storm, non-rain exclusions
+      rainScene.weather = '';
+      rainScene.regions = [];
+      rainScene.levels = new Map([['lvlGround', { id: 'lvlGround' }], ['lvlRoof', { id: 'lvlRoof' }]]);
+      rainScene.environment = { darknessLevel: 0.2 };
+      // 7a) Level-scoped FXMaster rain (only on lvlRoof) + darkness window mismatch
+      rainScene.flags = {
+        fxmaster: {
+          effects: {
+            core_rain: {
+              type: 'rain',
+              options: {
+                density: 0.4,
+                levels: ['lvlRoof'],
+                darknessActivationEnabled: true,
+                darknessActivationRange: { min: 0.6, max: 1.0 }
+              }
+            }
+          }
+        }
+      };
+      engine.resetScene();
+      const fxDayInt = engine.rainIntensityAt(100, 100, 0, { levelId: 'lvlRoof' }); // darkness 0.2 outside [0.6..1.0] -> 0
+      rainScene.environment.darknessLevel = 0.8;
+      const fxNightGround = engine.rainIntensityAt(100, 100, 0, { levelId: 'lvlGround' }); // wrong level -> 0
+      const fxNightRoof = engine.rainIntensityAt(100, 100, 0, { levelId: 'lvlRoof' });     // matches level & darkness -> ~1.01
+
+      // 7b) Density scaling (drizzle vs downpour) and lightning filter storm upgrade
+      rainScene.flags = {
+        fxmaster: {
+          effects: { apiPreset_drizzle_p0: { type: 'rain', options: { density: 0.04 } } }
+        }
+      };
+      const fxDrizzle = engine.rainIntensityAt(100, 100, 0, { levelId: 'lvlGround' });
+      rainScene.flags = {
+        fxmaster: {
+          effects: { core_rain: { type: 'rain', options: { density: 0.35 } } },
+          filters: { core_lightning: { type: 'lightning', options: {} } }
+        }
+      };
+      const fxLightningStorm = engine.rainIntensityAt(100, 100, 0, { levelId: 'lvlGround' });
+
+      // 7c) Non-rain FXMaster effects (sandstorm, duststorm, meteor-shower, blood-rain) must NOT wash blood
+      rainScene.flags = {
+        fxmaster: {
+          effects: {
+            core_sandstorm: { type: 'sandstorm', options: { density: 0.8 } },
+            apiPreset_meteor_shower_p0: { type: 'meteor-shower', options: { density: 0.6 } },
+            'apiPreset_blood-rain_p0': { type: 'rain', options: { density: 0.5, tint: { apply: true, value: '#ff0000' } } }
+          },
+          filters: {
+            core_duststorm: { type: 'duststorm', options: {} }
+          }
+        }
+      };
+      const fxNonRain = engine.rainIntensityAt(100, 100, 0, { levelId: 'lvlGround' });
+
+      // 7d) FXMaster region rain + lightning filter behavior -> storm multiplier inside region only
+      rainScene.flags = { fxmaster: { effects: {} } };
+      rainScene.regions = [{
+        id: 'reg-fx-storm',
+        behaviors: [
+          { disabled: false, type: 'fxmaster.particleEffectsRegion', system: { rain_enabled: true, rain_density: 0.4 } },
+          { disabled: false, type: 'fxmaster.filterEffectsRegion', system: { lightning_enabled: true } }
+        ],
+        polygonTree: { testPoint: (p) => p.x >= 0 && p.x <= 200 && p.y >= 0 && p.y <= 200 }
+      }];
+      engine.resetScene();
+      const fxRegStormIn = engine.rainIntensityAt(50, 50, 0, { levelId: 'lvlGround' });
+      const fxRegStormOut = engine.rainIntensityAt(500, 500, 0, { levelId: 'lvlGround' });
+
+      check(
+        fxDayInt === 0 &&
+        fxNightGround === 0 &&
+        fxNightRoof >= 0.95 && fxNightRoof <= 1.1 &&
+        fxDrizzle > 0 && fxDrizzle < 0.65 &&
+        fxLightningStorm === 1.65 &&
+        fxNonRain === 0 &&
+        fxRegStormIn === 1.65 &&
+        fxRegStormOut === 0,
+        `rain-wash-fxmaster-v14: day=${fxDayInt}, ground=${fxNightGround}, roof=${fxNightRoof}, drizzle=${fxDrizzle}, lightning=${fxLightningStorm}, nonRain=${fxNonRain}, regStorm=${fxRegStormIn}/${fxRegStormOut}`
       );
 
       engine.dispose();
@@ -7037,6 +7882,345 @@ if (hasPlus) {
         if (prevViolence === undefined) settingsStore.delete('bloodViolence');
         else settingsStore.set('bloodViolence', prevViolence);
       }
+    }
+
+    // Brush eraser washes blood off tokens (+ clears soles + CTRL+Z undo, respects snow-only eraseMatOnly)
+    {
+      const { BloodBrush: TokEraseBrush } = await import(`${root}/scripts/blood/brush.mjs`);
+      const { getTokenBlood, getTokenBloodColor, setTokenBlood } = await import(`${root}/scripts/blood/bloodied.mjs`);
+      const { wireBloodUndo, undoLastBloodOp, resetBloodUndo } = await import(`${root}/scripts/blood/undo.mjs`);
+      const prevTokens = canvas.tokens.placeables;
+      const prevSize = settingsStore.get('bloodBrushSize');
+      const prevMat = settingsStore.get('bloodBrushMaterial');
+      const prevEraseMat = settingsStore.get('bloodBrushEraseMat');
+      const teStore = new BloodStore(game.scenes.get('scene1'));
+      const teRend = new BloodRenderer({ scale: 0.5 });
+      teStore.setRenderer(teRend);
+      wireBloodUndo(() => ({ store: teStore, renderer: teRend }));
+      resetBloodUndo();
+      try {
+        const mkTok = (id, x, y) => {
+          const flags = {};
+          const doc = {
+            id, x, y, width: 1, height: 1, elevation: 0, actorLink: false, hidden: false,
+            flags,
+            getFlag(mod, key) { return flags[mod]?.[key]; },
+            async setFlag(mod, key, val) { (flags[mod] ??= {})[key] = val; },
+            async unsetFlag(mod, key) { if (flags[mod]) delete flags[mod][key]; }
+          };
+          return { id, x, y, w: 100, h: 100, center: { x: x + 50, y: y + 50 }, document: doc };
+        };
+        const tokHit = mkTok('eraseTokHit', 200, 200);
+        const tokFar = mkTok('eraseTokFar', 900, 900);
+        await setTokenBlood(tokHit, 0.75, { color: '#33aa44d8' });
+        await setTokenBlood(tokFar, 0.60, { color: '#a81016d9' });
+        canvas.tokens.placeables = [tokHit, tokFar];
+
+        const washedSoles = [];
+        const tb = new TokEraseBrush(() => teStore, () => teRend, {
+          onTokenWashed: (id) => washedSoles.push(id)
+        });
+        tb.active = true;
+        tb.mode = 'erase';
+        settingsStore.set('bloodBrushSize', 120);
+
+        // Snow-only erase mode must NOT wash blood off tokens
+        settingsStore.set('bloodBrushMaterial', 2);
+        settingsStore.set('bloodBrushEraseMat', true);
+        tb._erase(250, 250, { force: true });
+        await new Promise(r => setTimeout(r, 15));
+        const keptOnSnowOnly = getTokenBlood(tokHit);
+
+        // Standard erase washes tokHit + clears soles, leaves tokFar untouched
+        settingsStore.set('bloodBrushMaterial', 0);
+        settingsStore.set('bloodBrushEraseMat', false);
+        tb._erase(250, 250, { force: true });
+        tb._flushEraseRemovals();
+        await new Promise(r => setTimeout(r, 15));
+        const hitAfterErase = getTokenBlood(tokHit);
+        const farAfterErase = getTokenBlood(tokFar);
+
+        // CTRL+Z restores both level and custom blood color on the token
+        undoLastBloodOp();
+        await new Promise(r => setTimeout(r, 15));
+        const hitAfterUndo = getTokenBlood(tokHit);
+        const colAfterUndo = getTokenBloodColor(tokHit);
+
+        check(
+          keptOnSnowOnly === 0.75 &&
+          hitAfterErase === 0 &&
+          farAfterErase === 0.60 &&
+          washedSoles.includes('eraseTokHit') &&
+          !washedSoles.includes('eraseTokFar') &&
+          hitAfterUndo === 0.75 &&
+          colAfterUndo === '#33aa44d8',
+          `brush-erase-token-blood: snowOnly=${keptOnSnowOnly}, erased=${hitAfterErase}, far=${farAfterErase}, soles=${JSON.stringify(washedSoles)}, undo=${hitAfterUndo}/${colAfterUndo}`
+        );
+      } finally {
+        resetBloodUndo();
+        teRend.destroy();
+        canvas.tokens.placeables = prevTokens;
+        if (prevSize === undefined) settingsStore.delete('bloodBrushSize');
+        else settingsStore.set('bloodBrushSize', prevSize);
+        if (prevMat === undefined) settingsStore.delete('bloodBrushMaterial');
+        else settingsStore.set('bloodBrushMaterial', prevMat);
+        if (prevEraseMat === undefined) settingsStore.delete('bloodBrushEraseMat');
+        else settingsStore.set('bloodBrushEraseMat', prevEraseMat);
+      }
+    }
+
+    // 14) Animated texture transition (e.g. SUtils Appearance Manager) preserves bloodied coat on targetMesh
+    {
+      const { installTransitionBloodPatch, setTokenBlood } = await import(`${root}/scripts/blood/bloodied.mjs`);
+      const prevRenderer = canvas.app.renderer;
+      const prevHooks = globalThis.Hooks;
+      const hookMap = new Map();
+      let nextHookId = 1;
+      globalThis.Hooks = {
+        on(name, fn) {
+          const id = nextHookId++;
+          if (!hookMap.has(name)) hookMap.set(name, new Map());
+          hookMap.get(name).set(id, fn);
+          return id;
+        },
+        once(name, fn) { return this.on(name, fn); },
+        off(name, id) { hookMap.get(name)?.delete(id); },
+        call(name, ...args) { for (const fn of [...(hookMap.get(name)?.values() ?? [])]) fn(...args); }
+      };
+      const renderedTargets = [];
+      canvas.app.renderer = {
+        ...(prevRenderer ?? {}),
+        resolution: 2,
+        render(obj, opts) {
+          const coat = obj?.children?.find?.(c => c.name === 'ssWoundCoat') ?? null;
+          renderedTargets.push({
+            rt: opts?.renderTexture,
+            clear: opts?.clear,
+            coatVisible: coat?.visible ?? false,
+            coatSev: coat?.currentSeverity ?? 0,
+            coatScaleX: coat?.scale?.x ?? 0,
+            coatFilterRes: coat?.coatFilter?.resolution ?? 0,
+            coat
+          });
+        }
+      };
+
+      const makeMesh = (tex) => {
+        const m = new FakeObservable();
+        m.texture = tex;
+        m.anchor = { x: 0, y: 0 };
+        m.scale = { x: 1, y: 1 };
+        m.paddingX = 0;
+        m.paddingY = 0;
+        m.filters = [];
+        m.destroyed = false;
+        m.destroy = () => { m.destroyed = true; m.children = []; };
+        return m;
+      };
+
+      class FakeTransitionToken {
+        constructor(doc, mesh) {
+          this.document = doc;
+          this.mesh = mesh;
+          this.destroyed = false;
+          this.hasDynamicRing = Boolean(doc.ring?.enabled);
+          this.ring = this.hasDynamicRing ? { textureScaleAdjustment: 1 } : null;
+        }
+        _prepareAnimation(from, changes, context) {
+          const filter = { uniforms: { targetTexture: null, progress: 0 }, enabled: false };
+          this.mesh.filters.unshift(filter);
+          const targetTex = new FakeTexture();
+          targetTex.valid = true;
+          targetTex.width = 512;
+          targetTex.height = 512;
+          targetTex.orig = { width: 512, height: 512 };
+          const rt = { valid: true, width: 512, height: 512, resolution: 1 };
+          let targetMesh = null;
+          context.preAnimate.push(async () => {
+            // Core `this.document.clone()` produces a preview clone with `id: null`
+            const cloneDoc = { ...this.document, id: null };
+            const cloneTok = new FakeTransitionToken(cloneDoc, null);
+            Hooks.call('createTokenMesh', cloneTok, {});
+            targetMesh = makeMesh(targetTex);
+            cloneTok.mesh = targetMesh;
+            filter.uniforms.targetTexture = rt;
+            filter.enabled = true;
+          });
+          context.postAnimate.push(async () => {
+            await Promise.resolve();
+            targetMesh?.destroy();
+          });
+          return [{ attribute: 'progress', parent: filter.uniforms, to: 1 }];
+        }
+      }
+
+      try {
+        installTransitionBloodPatch(FakeTransitionToken);
+        const flags = {};
+        const doc = {
+          id: 'transTok1',
+          actorId: 'actorManneo',
+          name: 'Manneo',
+          actorLink: false,
+          hidden: false,
+          texture: { src: 'old.webp', scaleX: -1, scaleY: 1 },
+          ring: { enabled: true, subject: { texture: 'old-subj.webp' } },
+          flags,
+          getFlag(mod, key) { return flags[mod]?.[key]; },
+          async setFlag(mod, key, val) { (flags[mod] ??= {})[key] = val; },
+          async unsetFlag(mod, key) { if (flags[mod]) delete flags[mod][key]; }
+        };
+        const srcTex = new FakeTexture();
+        srcTex.valid = true;
+        srcTex.width = 512;
+        srcTex.height = 512;
+        srcTex.orig = { width: 512, height: 512 };
+        const srcMesh = makeMesh(srcTex);
+        srcMesh.scale = { x: -1, y: 1 };
+        const tok = new FakeTransitionToken(doc, srcMesh);
+        await setTokenBlood(tok, 0.55);
+
+        const ctx = { preAnimate: [], postAnimate: [], onAnimate: [] };
+        tok._prepareAnimation(
+          {},
+          { texture: { src: 'new.webp' }, ring: { subject: { texture: 'new-subj.webp' } } },
+          ctx,
+          {}
+        );
+        await Promise.all(ctx.preAnimate.map(fn => fn(ctx)));
+        const snap = renderedTargets[0];
+        // Complete transition → postAnimate cleans up temporary targetCoat (detaches filter + clears tokenRef)
+        await Promise.all(ctx.postAnimate.map(fn => fn(ctx)));
+        const cleanedUp = Boolean(snap?.coat && snap.coat.coatFilter === null && snap.coat.tokenRef === null);
+
+        // Cancelled before preAnimate resolves → must not render or leak a coat
+        renderedTargets.length = 0;
+        const ctxCancel = { preAnimate: [], postAnimate: [], onAnimate: [] };
+        tok._prepareAnimation(
+          {},
+          { texture: { src: 'new2.webp' }, ring: { subject: { texture: 'new2-subj.webp' } } },
+          ctxCancel,
+          {}
+        );
+        ctxCancel.postAnimate.forEach(fn => fn(ctxCancel));
+        await Promise.all(ctxCancel.preAnimate.map(fn => fn(ctxCancel)));
+
+        check(
+          Boolean(snap) &&
+          snap.clear === true &&
+          snap.coatVisible === true &&
+          Math.abs(snap.coatSev - 0.55) < 0.001 &&
+          snap.coatScaleX === 1 &&
+          snap.coatFilterRes === 1 &&
+          cleanedUp === true &&
+          (hookMap.get('createTokenMesh')?.size ?? 0) === 0 &&
+          renderedTargets.length === 0,
+          `transition-blood-coat: vis=${snap?.coatVisible}, sev=${snap?.coatSev}, sx=${snap?.coatScaleX}, res=${snap?.coatFilterRes}, cleaned=${cleanedUp}, hooksLeft=${hookMap.get('createTokenMesh')?.size ?? 0}, cancelledRenders=${renderedTargets.length}`
+        );
+      } finally {
+        canvas.app.renderer = prevRenderer;
+        globalThis.Hooks = prevHooks;
+      }
+    }
+
+    // 15) Video motion warp solver + cyclic track interpolation (zero-FPS-cost 4x4 pyramidal LK)
+    {
+      const VM = await import(`${root}/scripts/blood/video-motion.mjs`);
+      VM.clearVideoMotionCache();
+
+      const DIM = 128;
+      const smoothEdge = (dist, halfW = 1.5) => Math.max(0, Math.min(1, 0.5 - dist / (2 * halfW)));
+      const paintFigure = (dxTop, dyTop, dxBot, dyBot) => {
+        const luma = new Uint8Array(DIM * DIM);
+        const alpha = new Uint8Array(DIM * DIM);
+        for (let y = 0; y < DIM; y++) {
+          const rowT = Math.max(0, Math.min(1, (y - 16) / 96));
+          const sx = dxTop + (dxBot - dxTop) * rowT;
+          const sy = dyTop + (dyBot - dyTop) * rowT;
+          for (let x = 0; x < DIM; x++) {
+            const ox = x - sx;
+            const oy = y - sy;
+            // Anti-aliased head circle at (64, 28) r=16 + torso ellipse at (64, 78) rx=28 ry=34
+            const dHead = Math.hypot(ox - 64, oy - 28) - 16;
+            const dTorso = (Math.hypot((ox - 64) / 28, (oy - 78) / 34) - 1) * 30;
+            const aCov = Math.max(smoothEdge(dHead, 1.4), smoothEdge(dTorso, 1.4));
+            if (aCov > 0.01) {
+              const i = y * DIM + x;
+              alpha[i] = Math.round(aCov * 255);
+              const stripe = Math.sin(ox * 0.35) * 45 + Math.cos(oy * 0.30) * 45;
+              luma[i] = Math.max(20, Math.min(240, Math.round(130 + stripe)));
+            }
+          }
+        }
+        return { luma, alpha };
+      };
+
+      const ref = paintFigure(0, 0, 0, 0);
+      const refModel = VM.buildLkReferenceModel(ref.luma, ref.alpha, DIM);
+
+      // Sub-pixel subtle breathing (+0.65, -0.85) px — old 48x48 SAD crushed this to 0
+      const subtle = paintFigure(0.65, -0.85, 0.65, -0.85);
+      const warpSubtle = VM.solveLkGridWarp(refModel, subtle.luma, subtle.alpha, 1, 1);
+      const subDx = warpSubtle[5 * 2] * DIM;
+      const subDy = warpSubtle[5 * 2 + 1] * DIM;
+      check(
+        Math.abs(subDx - 0.65) < 0.25 && Math.abs(subDy - (-0.85)) < 0.25,
+        `video-motion sub-pixel breathing: got (${subDx.toFixed(2)}, ${subDy.toFixed(2)}) px, expected (0.65, -0.85)`
+      );
+
+      // Larger rigid translation (+6, -4) px solved via 2-level pyramid
+      const shifted = paintFigure(6, -4, 6, -4);
+      const tSolve0 = performance.now();
+      const warpRigid = VM.solveLkGridWarp(refModel, shifted.luma, shifted.alpha, 1, 1);
+      const solveMs = performance.now() - tSolve0;
+      const midDx = warpRigid[5 * 2] * DIM;
+      const midDy = warpRigid[5 * 2 + 1] * DIM;
+      check(
+        Math.abs(midDx - 6) < 0.85 && Math.abs(midDy - (-4)) < 0.85,
+        `video-motion rigid shift: got (${midDx.toFixed(2)}, ${midDy.toFixed(2)}) px, expected (6, -4), solve=${solveMs.toFixed(2)}ms`
+      );
+
+      // Non-rigid sway: head leans right +5 px while lower hips stay fixed
+      const swayed = paintFigure(5, 0, 0, 0);
+      const warpSway = VM.solveLkGridWarp(refModel, swayed.luma, swayed.alpha, 1, 1);
+      const headDx = ((warpSway[1 * 2] + warpSway[2 * 2]) * 0.5) * DIM;
+      const hipDx = ((warpSway[13 * 2] + warpSway[14 * 2]) * 0.5) * DIM;
+      check(
+        headDx > hipDx + 2.0 && headDx > 2.8 && Math.abs(hipDx) < 1.6,
+        `video-motion head sway vs fixed hips: headDx=${headDx.toFixed(2)}px, hipDx=${hipDx.toFixed(2)}px`
+      );
+
+      // Pre-baked cyclic track registration + wrap-around interpolation + hot-path throughput
+      const f0 = new Float32Array(VM.WARP_FLOATS).fill(0);
+      const f1 = new Float32Array(VM.WARP_FLOATS);
+      f1[2] = 0.08;
+      const okReg = VM.registerVideoMotionTrack('modules/test/idle.webm', {
+        duration: 2.0,
+        uvBox: [0.2, 0.15, 0.8, 0.75],
+        frames: [f0, f1]
+      });
+      const fakeVideo = { tagName: 'VIDEO', currentSrc: 'modules/test/idle.webm', duration: 2.0, currentTime: 0.5, readyState: 4, videoWidth: 1024, videoHeight: 1024 };
+      const out = new Float32Array(VM.WARP_FLOATS);
+      const outRect = new Float32Array(4);
+      const okSampleMid = VM.sampleVideoMotionWarp(fakeVideo, out, null, outRect);
+      const midHead = out[2];
+      fakeVideo.currentTime = 1.5;
+      VM.sampleVideoMotionWarp(fakeVideo, out, null, outRect);
+      const wrapHead = out[2];
+
+      const tHot0 = performance.now();
+      for (let i = 0; i < 10000; i++) {
+        fakeVideo.currentTime = (i % 200) * 0.01;
+        VM.sampleVideoMotionWarp(fakeVideo, out, null, outRect);
+      }
+      const hotMs = performance.now() - tHot0;
+
+      const stats = VM.getVideoMotionStats();
+      check(
+        okReg && okSampleMid && Math.abs(outRect[0] - 0.2) < 0.001 && Math.abs(midHead - 0.04) < 0.001 && Math.abs(wrapHead - 0.04) < 0.001 && stats.complete === 1 && hotMs < 150,
+        `video-motion cyclic track: reg=${okReg}, rect0=${outRect[0].toFixed(2)}, mid=${midHead.toFixed(4)}, wrap=${wrapHead.toFixed(4)}, complete=${stats.complete}, 10k=${hotMs.toFixed(2)}ms`
+      );
+      VM.clearVideoMotionCache();
     }
 }
 

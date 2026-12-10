@@ -114,6 +114,17 @@ export function sweepDoorSnow(...args: any[]): any {
     : { cleared: 0, piled: 0, type: null };
 }
 
+export function notifyDoorProgress(
+  wallDoc: any,
+  fromProgress: number,
+  toProgress: number,
+  opts: { live?: boolean; settled?: boolean } = {}
+): any {
+  return _snowAdapter?.onDoorProgress
+    ? _snowAdapter.onDoorProgress(wallDoc, fromProgress, toProgress, opts)
+    : null;
+}
+
 export function burySnowTracksAt(...args: any[]): number {
   return _snowAdapter?.burySnowTracksAt ? _snowAdapter.burySnowTracksAt(...args) : 0;
 }
@@ -158,6 +169,7 @@ registerAPI('bloodSdk', {
   sceneWeatherInfo,
   mixHex,
   playBurst,
+  notifyDoorProgress,
   spawnStepPuff,
   mintSeed,
   isBoundlessActive,

@@ -1,6 +1,7 @@
 import { MODULE_ID, DANGER_LEVELS, INTRO_CONFIG, TBC_CONFIG } from './config.mjs';
 import { registerAPI, publishAPI } from './core/runtime.mjs';
 import { getSocket } from './core/socket-manager.mjs';
+import { timeAPI } from './core/time-dilation.mjs';
 import { initCache } from './cache.mjs';
 import { CinemaMenuDialog } from './cut-ins/ui/cinema-menu.mjs';
 import { ActorIntroConfigDialog } from './cut-ins/ui/actor-intro-config.mjs';
@@ -26,7 +27,7 @@ import {
   playActorIntro
 } from './cut-ins/index.mjs';
 import { registerFinisher } from './cut-ins/finishers/index.mjs';
-import { FINISHER_SOUND_FLAVORS, stopAllFinisherSounds } from './cut-ins/finishers/finisher-audio.mjs';
+import { FINISHER_SOUND_FLAVORS, playFinisherSound, registerFinisherSound, unregisterFinisherSound, getFinisherSoundFlavors, stopAllFinisherSounds } from './cut-ins/finishers/finisher-audio.mjs';
 import { registerEffectSettingsStorage } from './cut-ins/utils/effect-settings.mjs';
 import './animations/token-movement.mjs';
 import { RollStats } from './stat-tracker.mjs';
@@ -65,12 +66,72 @@ function registerCoreAPIs() {
   registerAPI('getActorDisplayPortrait', getActorDisplayPortrait);
   registerAPI('getActorIntroTitle', getActorIntroTitle);
   registerAPI('getActorIntroDescription', getActorIntroDescription);
-  registerAPI('finisherSounds', { flavors: FINISHER_SOUND_FLAVORS, stopAll: stopAllFinisherSounds });
+  registerAPI('finisherSounds', {
+    flavors: FINISHER_SOUND_FLAVORS,
+    getFlavors: getFinisherSoundFlavors,
+    play: playFinisherSound,
+    register: registerFinisherSound,
+    unregister: unregisterFinisherSound,
+    stopAll: stopAllFinisherSounds
+  });
   registerAPI('playIntroduction', (opts?: any) => playActorIntro(null, opts));
+  registerAPI('playOpening', (opts?: any) => {
+    const opening = effectRegistry.get('star-wars-opening')
+      || effectRegistry.getByCategory('openings').find(e => e.isAvailable);
+    return opening ? opening.execute(opts) : null;
+  });
   registerAPI('playEnding', (opts?: any) => {
     const ending = effectRegistry.get('tbc-ending')
       || effectRegistry.getByCategory('endings').find(e => e.isAvailable);
     return ending ? ending.execute(opts) : null;
+  });
+
+  const resolveStatsCharId = (target: any): string | undefined => {
+    if (!target) return undefined;
+    if (typeof target === 'string') return target;
+    if (target.actor?.uuid) return target.actor.uuid;
+    if (target.document?.actor?.uuid) return target.document.actor.uuid;
+    if (target.uuid) return target.uuid;
+    return target.id ?? undefined;
+  };
+  registerAPI('stats', {
+    RollStats,
+    isEnabled: () => {
+      try { return Boolean(game.settings?.get?.(MODULE_ID, 'statsEnabled')); }
+      catch { return true; }
+    },
+    open: (actorOrId?: any) => RollStats.showStats(resolveStatsCharId(actorOrId)),
+    getCharacterIds: () => RollStats._getAllCharIds(),
+    getActorStats: (actorOrId: any, period: 'session' | 'all' = 'session') => {
+      const id = resolveStatsCharId(actorOrId);
+      if (!id) return null;
+      const data = RollStats._getPeriodData(id, period);
+      return data ? foundry.utils.deepClone(data) : null;
+    },
+    getAllStats: (period: 'session' | 'all' = 'session', { pcOnly = false, includeInactive = false }: { pcOnly?: boolean; includeInactive?: boolean } = {}) => {
+      return RollStats._getAllCharIds()
+        .filter((id) => !pcOnly || RollStats._isCharPC(id))
+        .map((id) => {
+          const stats = RollStats._getPeriodData(id, period);
+          if (!stats || (!includeInactive && !RollStats._hasActivity(stats))) return null;
+          return { id, name: RollStats._getCharName(id), isPC: RollStats._isCharPC(id), stats: foundry.utils.deepClone(stats) };
+        })
+        .filter(Boolean);
+    },
+    getLog: () => foundry.utils.deepClone(RollStats._rollLog ?? []),
+    newSession: async ({ confirm = true }: { confirm?: boolean } = {}) => {
+      if (!game.user?.isGM) return;
+      if (confirm) return RollStats.newSession();
+      return RollStats._rotateSession(RollStats._today());
+    },
+    reset: () => RollStats.resetStats(),
+    exportToChat: (actorOrId: any, period: 'session' | 'all' = 'session') => {
+      const id = resolveStatsCharId(actorOrId);
+      if (!id) return;
+      return RollStats._exportToChat(id, period);
+    },
+    exportSummaryToChat: (period: 'session' | 'all' = 'session', { pcOnly = false }: { pcOnly?: boolean } = {}) =>
+      RollStats._exportSummaryToChat(period, pcOnly)
   });
 }
 
@@ -81,6 +142,14 @@ Hooks.once('init', () => {
   console.log(`${MODULE_ID} | Initializing cinema module`);
 
   registerEffectSettingsStorage();
+  game.settings.register(MODULE_ID, 'finisherHideUi', {
+    name: `${MODULE_ID}.cut-ins.finisher.common.settings.hideUi`,
+    hint: `${MODULE_ID}.cut-ins.finisher.common.settings.hideUiHint`,
+    scope: 'client',
+    config: true,
+    type: Boolean,
+    default: true
+  });
   RollStats.registerSettings();
   RollStats.registerLogSetting();
 
@@ -187,7 +256,8 @@ export {
   getActorDisplayName,
   getActorDisplayPortrait,
   getActorIntroTitle,
-  getActorIntroDescription
+  getActorIntroDescription,
+  timeAPI
 };
 
 Hooks.once('ready', () => {

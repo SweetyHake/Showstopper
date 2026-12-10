@@ -18,6 +18,8 @@
  *   effect.complete();               // natural finish (runs disposers)
  */
 
+import { timeController } from './time-dilation.mjs';
+
 class CanvasEffectManager {
   #effects = new Set<any>();
   #byToken = new Map<any, any>();
@@ -133,6 +135,26 @@ export class CanvasEffect {
       }, ms);
       const removeDisposer = this.addDisposer(() => {
         clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * Awaitable timeout on Showstopper's global scaled simulation clock that short-circuits on stop().
+   */
+  waitScaled(ms) {
+    return new Promise<void>(resolve => {
+      if (this.#finished || this.#stopped) {
+        resolve();
+        return;
+      }
+      const timerId = timeController.setTimeout(() => {
+        removeDisposer();
+        resolve();
+      }, ms);
+      const removeDisposer = this.addDisposer(() => {
+        timeController.clearTimeout(timerId);
         resolve();
       });
     });

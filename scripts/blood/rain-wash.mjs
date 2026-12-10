@@ -13,8 +13,9 @@
  *   - Stains with `nw: 1` (brush "No wash" or Blood Zone `tracked`) never wash away.
  *   - Points beneath opaque overhead tiles or the scene/level foreground roof layer
  *     (`isPointUnderCover`) are sheltered; blood/tokens ON a roof remain exposed.
- *   - Interiors marked with a `showstopper.snowZone` (`mode: 'none'`) region are
- *     sheltered from precipitation (both ground stains and tokens).
+ *   - Interiors marked with a Foundry core `suppressWeather` region, FXMaster
+ *     `fxmaster.suppressSceneParticles` region, or `showstopper.snowZone` (`mode: 'none'`)
+ *     region are sheltered from precipitation (both ground stains and tokens).
  *   - When rain comes solely from local FXMaster rain regions (`weather.regionalRain`),
  *     washout applies only inside those rain regions.
  */
@@ -23,7 +24,7 @@ import { STAIN } from './stains.mjs';
 import { isPointUnderCover, currentLevelId, elevationMatches } from './elevation.mjs';
 import { bloodZoneModeAt, isBloodZoneWriter } from './zones.mjs';
 import { getTokenBlood, reduceTokenBlood } from './bloodied.mjs';
-import { clamp, elevOf, settingGet, worldTime, sceneWeatherInfo, RAIN_WEATHER_RE, STORM_WEATHER_RE } from './util.mjs';
+import { clamp, elevOf, settingGet, worldTime, sceneWeatherInfo, inspectFxMasterRegionWeather } from './util.mjs';
 const LIVE_TICK_MS = 3000;
 const LIVE_MAX_DT_SEC = 10; // cap real-time step after tab sleep / lag spike
 const LIVE_FLOOR_ALPHA_PER_SEC = 0.011; // ~70s for a standard 0.85 splat in normal rain
@@ -37,6 +38,8 @@ const MAX_LIVE_BATCH = 240; // round-robin stain cap per live tick for steady FP
 const MAX_BATCH_SCALE = 4; // cap step scaling on huge scenes
 const MAX_STEP_ALPHA = 0.22; // keep live visual fading gradual even under scaling
 const SNOW_ZONE_TYPE = `${MODULE_ID}.snowZone`;
+const SUPPRESS_WEATHER_TYPE = 'suppressWeather';
+const FXMASTER_SUPPRESS_PARTICLES_TYPE = 'fxmaster.suppressSceneParticles';
 const REGION_HOOKS = [
     'createRegion', 'updateRegion', 'deleteRegion',
     'createRegionBehavior', 'updateRegionBehavior', 'deleteRegionBehavior',
@@ -79,7 +82,11 @@ function _regionMatchesPoint(entry, x, y, elev, levelId) {
         if (!elevationMatches(elev, re))
             return false;
     }
-    return Boolean(entry.tree.testPoint({ x, y }));
+    if (entry.tree?.testPoint)
+        return Boolean(entry.tree.testPoint({ x, y }));
+    if (typeof reg?.testPoint === 'function')
+        return Boolean(reg.testPoint({ x, y, elevation: elev }));
+    return false;
 }
 export class RainWashEngine {
     constructor(getStore, { onTokenWashed = null } = {}) {
@@ -107,7 +114,13 @@ export class RainWashEngine {
         on('updateScene', (scene, changes) => {
             if (!canvas?.scene || scene?.id !== canvas.scene.id)
                 return;
-            if (changes && ('weather' in changes || changes.flags?.fxmaster)) {
+            if (changes && ('weather' in changes || changes.flags?.fxmaster || 'environment' in changes)) {
+                this._onWeatherChanged();
+            }
+        });
+        on('updateSetting', (setting) => {
+            const key = String(setting?.key ?? '');
+            if (key === 'fxmaster.enable' || key === 'fxmaster.disableAll') {
                 this._onWeatherChanged();
             }
         });
@@ -152,7 +165,7 @@ export class RainWashEngine {
             this._lastLiveAt = Date.now();
         }
     }
-    /** Cached shelter (`snowZone: none`) and FXMaster local rain regions for the active scene. */
+    /** Cached shelter (`suppressWeather`, `fxmaster.suppressSceneParticles`, `snowZone: none`) and FXMaster local rain regions for the active scene. */
     _regionSets() {
         const sc = canvas?.scene ?? null;
         const regs = sc?.regions ?? null;
@@ -163,46 +176,25 @@ export class RainWashEngine {
         const rainRegions = [];
         for (const region of regs ?? []) {
             try {
-                const tree = region?.polygonTree;
-                if (!tree?.testPoint)
+                const tree = region?.polygonTree ?? null;
+                if (!tree?.testPoint && typeof region?.testPoint !== 'function')
                     continue;
                 let isShelter = false;
-                let isRain = false;
-                let isStorm = false;
                 for (const b of region.behaviors ?? []) {
                     if (!b || b.disabled)
                         continue;
-                    if (b.type === SNOW_ZONE_TYPE && b.system?.mode === 'none') {
+                    if (b.type === SUPPRESS_WEATHER_TYPE
+                        || b.type === FXMASTER_SUPPRESS_PARTICLES_TYPE
+                        || (b.type === SNOW_ZONE_TYPE && b.system?.mode === 'none')) {
                         isShelter = true;
                     }
-                    else if (b.type === 'fxmaster.particleEffectsRegion') {
-                        const sys = b.system ?? {};
-                        if (sys.rainstorm_enabled) {
-                            isRain = true;
-                            isStorm = true;
-                        }
-                        else if (sys.rain_enabled) {
-                            isRain = true;
-                        }
-                        const bFx = b.flags?.fxmaster?.particleEffects;
-                        if (bFx && typeof bFx === 'object') {
-                            for (const [k, eff] of Object.entries(bFx)) {
-                                if (eff && typeof eff === 'object' && eff.enabled === false)
-                                    continue;
-                                const tag = `${k} ${eff?.type ?? ''}`;
-                                if (RAIN_WEATHER_RE.test(tag)) {
-                                    isRain = true;
-                                    if (STORM_WEATHER_RE.test(tag))
-                                        isStorm = true;
-                                }
-                            }
-                        }
-                    }
                 }
+                const fxRegion = inspectFxMasterRegionWeather(region, sc);
                 if (isShelter)
                     shelters.push({ tree, region });
-                if (isRain)
-                    rainRegions.push({ tree, region, storm: isStorm });
+                if (fxRegion.rain && fxRegion.mult > 0) {
+                    rainRegions.push({ tree, region, storm: fxRegion.storm, mult: fxRegion.mult });
+                }
             }
             catch { /* malformed region must not break rain washout */ }
         }
@@ -221,21 +213,30 @@ export class RainWashEngine {
             return 0;
         const lvl = levelId ?? currentLevelId();
         const sets = this._regionSets();
-        let mult = w.storm ? STORM_MULT : 1;
-        if (w.regionalRain) {
-            let hit = false;
-            let regStorm = false;
-            for (const entry of sets.rainRegions) {
-                if (_regionMatchesPoint(entry, x, y, elev, lvl)) {
-                    hit = true;
-                    if (entry.storm)
-                        regStorm = true;
-                }
+        let mult = 0;
+        const layers = Array.isArray(w.rainLayers) ? w.rainLayers : null;
+        if (layers && layers.length) {
+            for (const layer of layers) {
+                if (!layer || !(layer.mult > 0))
+                    continue;
+                if (layer.levels && (!lvl || !layer.levels.includes(lvl)))
+                    continue;
+                if (layer.mult > mult)
+                    mult = layer.mult;
             }
-            if (!hit)
-                return 0;
-            mult = regStorm ? STORM_MULT : 1;
         }
+        else if (!w.regionalRain) {
+            mult = w.storm ? STORM_MULT : 1;
+        }
+        for (const entry of sets.rainRegions) {
+            if (_regionMatchesPoint(entry, x, y, elev, lvl)) {
+                const regMult = Number(entry.mult) || (entry.storm ? STORM_MULT : 1);
+                if (regMult > mult)
+                    mult = regMult;
+            }
+        }
+        if (!(mult > 0))
+            return 0;
         for (const entry of sets.shelters) {
             if (_regionMatchesPoint(entry, x, y, elev, lvl))
                 return 0;

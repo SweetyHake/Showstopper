@@ -22,6 +22,7 @@
  */
 
 import { registerAPI } from "../core/runtime.mjs";
+import { getTimeScale, simNowMs } from "../core/time-dilation.mjs";
 
 export const LEVELS_3D_ID = "levels-3d-preview";
 
@@ -883,7 +884,7 @@ function _tickFlashes3D(): void {
     return;
   }
 
-  const now = performance.now();
+  const now = simNowMs();
   for (const [tokenId, flash] of [..._activeFlashes]) {
     const t3d = getToken3D(tokenId);
     if (!t3d || t3d.model !== flash.modelRef) {
@@ -995,7 +996,7 @@ export function flashToken3D(
     colorG,
     colorB,
     intensity: effIntensity,
-    startMs: performance.now(),
+    startMs: simNowMs(),
     durationMs
   });
 
@@ -1493,8 +1494,9 @@ function _tickBloodParticles3D(nowMs: number): void {
     return;
   }
 
-  const dt = _pLastMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - _pLastMs) / 1000)) : 0.016;
+  const rawDt = _pLastMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - _pLastMs) / 1000)) : 0.016;
   _pLastMs = nowMs;
+  const dt = rawDt * getTimeScale();
   const drag = Math.max(0, 1 - 1.6 * dt);
 
   let i = 0;

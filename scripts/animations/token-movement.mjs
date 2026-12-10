@@ -1,6 +1,8 @@
 /**
- * Token movement and 2.5D animation system (`walk`, `fly` / `hover`, `jump`) for Foundry VTT v14 (`token-movement.mts`):
- *  - grounded stride (`walk`), clean aerodynamic flight and hovering (`fly` / `hover`), and parabolic arc jumps (`jump`);
+ * Token movement and 2.5D animation system (`walk`, `crawl`, `swim`, `climb`, `burrow`, `fly` / `hover`, `jump`) for Foundry VTT v14 (`token-movement.mts`):
+ *  - grounded stride (`walk`), low-profile crawling (`crawl` / `prone`), fluid swimming & water bobbing (`swim`),
+ *    hand-over-hand climbing (`climb`), underground burrowing (`burrow`),
+ *    clean aerodynamic flight and hovering (`fly` / `hover`), and parabolic arc jumps (`jump`);
  *  - controlled, distance-invariant movement speed scaled from the actor sheet's movement speeds (`actor.system.attributes.movement`);
  *  - ultra-responsive WASD movement without the OS 500 ms key-repeat delay or queued step overshoot after key release.
  *
@@ -31,12 +33,18 @@
  *       re-entrancy guards around `super.*()` calls (fully compatible with `Token5e` and Dynamic Token Rings).
  */
 import { registerAPI } from '../core/runtime.mjs';
+import { emitRaw, registerRawHandler } from '../core/socket-manager.mjs';
+import { getTimeScale } from '../core/time-dilation.mjs';
 import { triggerWildCanvasSplash } from '../integrations/wild-canvas.mjs';
 import { is3DCanvasActive, setToken3DJumpLift } from '../integrations/levels-3d.mjs';
 const MODULE_ID = 'showstopper';
 const SETTING_NS = 'tokenMovement';
 export const TOKEN_MOVEMENT_DEFAULTS = {
     walk: true,
+    crawl: true,
+    swim: true,
+    climb: true,
+    burrow: true,
     jump: true,
     fly: true,
     fall: true,
@@ -58,6 +66,10 @@ export function getTokenMovementSetting(key) {
 export function getTokenMovementSettings() {
     return {
         walk: getTokenMovementSetting('walk'),
+        crawl: getTokenMovementSetting('crawl'),
+        swim: getTokenMovementSetting('swim'),
+        climb: getTokenMovementSetting('climb'),
+        burrow: getTokenMovementSetting('burrow'),
         jump: getTokenMovementSetting('jump'),
         fly: getTokenMovementSetting('fly'),
         fall: getTokenMovementSetting('fall'),
@@ -69,8 +81,11 @@ export function getTokenMovementSettings() {
 const JUMP_ACTION_RE = /^(jump|leap|hop|vault|bound|прыж|прыжок)$/i;
 const FLY_ACTION_RE = /^(fly|hover|flight|glide|soar|полёт|полет|парение)$/i;
 const FALL_ACTION_RE = /^(fall|falling|plummet|drop|падение|падать)$/i;
-const WALK_ACTION_RE = /^(walk|run|step|stride|march|crawl|climb|swim|burrow|ходьба|шаг|бег|ползти|лазание|плавание)$/i;
-const CLIMB_ACTION_RE = /^(climb|лазание|карабкаться)$/i;
+const CRAWL_ACTION_RE = /^(crawl|crawling|ползание|ползти|ползком)$/i;
+const SWIM_ACTION_RE = /^(swim|swimming|плавание|плыть|вплавь)$/i;
+const CLIMB_ACTION_RE = /^(climb|climbing|лазание|карабкаться)$/i;
+const BURROW_ACTION_RE = /^(burrow|burrowing|dig|tunnel|копание|копать|нора)$/i;
+const WALK_ACTION_RE = /^(walk|run|step|stride|march|ходьба|шаг|бег)$/i;
 const GROUND_DEFAULT_ACTION_RE = /^(walk|run|step|stride|march|move|ходьба|шаг|бег)$/i;
 const TELEPORT_ACTION_RE = /^(blink|teleport|displace|телепорт|телепортация)$/i;
 const INPUT_METHOD_RE = /^(dragging|keyboard|api|hud|config|paste|undo)$/i;
@@ -180,6 +195,24 @@ export function isFallActionName(raw) {
         return false;
     return FALL_ACTION_RE.test(s);
 }
+/** Check whether a string identifies a crawl movement action (`crawl`). */
+export function isCrawlActionName(raw) {
+    if (!raw || typeof raw !== 'string')
+        return false;
+    const s = raw.trim();
+    if (!s || INPUT_METHOD_RE.test(s))
+        return false;
+    return CRAWL_ACTION_RE.test(s);
+}
+/** Check whether a string identifies a swim movement action (`swim`). */
+export function isSwimActionName(raw) {
+    if (!raw || typeof raw !== 'string')
+        return false;
+    const s = raw.trim();
+    if (!s || INPUT_METHOD_RE.test(s))
+        return false;
+    return SWIM_ACTION_RE.test(s);
+}
 /** Check whether a string identifies a grounded walk/stride movement action. */
 export function isWalkActionName(raw) {
     if (!raw || typeof raw !== 'string')
@@ -197,6 +230,15 @@ export function isClimbActionName(raw) {
     if (!s || INPUT_METHOD_RE.test(s))
         return false;
     return CLIMB_ACTION_RE.test(s);
+}
+/** Check whether a string identifies a burrow movement action (`burrow`). */
+export function isBurrowActionName(raw) {
+    if (!raw || typeof raw !== 'string')
+        return false;
+    const s = raw.trim();
+    if (!s || INPUT_METHOD_RE.test(s))
+        return false;
+    return BURROW_ACTION_RE.test(s);
 }
 /**
  * Whether the token currently occupies (or `positionOverride` lies inside) a Foundry v14 `changeLevel` region
@@ -288,6 +330,33 @@ export function getViewedLevelBaseElevation() {
     return 0;
 }
 /**
+ * Lowest base floor elevation across all levels in the active scene (`canvas.scene.levels`),
+ * falling back to `getViewedLevelBaseElevation()` on single-level scenes / headless tests.
+ * Used as the reference plane for below-floor perspective shrink so a token standing on
+ * ground height (`0 ft`) is never shrunk as `-10 ft` when viewed from an upper level (`Roof: 10 ft`).
+ */
+export function getSceneMinLevelElevation() {
+    const cv = globalThis.canvas;
+    const viewedBase = getViewedLevelBaseElevation();
+    const levels = cv?.scene?.levels;
+    if (!levels)
+        return viewedBase;
+    const list = Array.isArray(levels.contents)
+        ? levels.contents
+        : Array.from(levels.values?.() ?? []);
+    if (!list.length)
+        return viewedBase;
+    let minElev = Infinity;
+    for (const lvl of list) {
+        const base = Number(lvl?.elevation?.base);
+        const bottom = Number(lvl?.elevation?.bottom);
+        const v = Number.isFinite(base) ? base : (Number.isFinite(bottom) ? bottom : NaN);
+        if (Number.isFinite(v) && v < minElev)
+            minElev = v;
+    }
+    return Number.isFinite(minElev) ? Math.min(minElev, viewedBase) : viewedBase;
+}
+/**
  * Read a token's Actor without triggering Foundry v14 lazy `ActorDelta` materialization (`doc.isLazyDelta`).
  * Touching `token.actor` while `doc.isLazyDelta` is true (especially inside `applyTokenStatusEffect` fired during
  * `new ActorDelta() -> prepareData()`) re-enters the `delta` getter before `Object.defineProperty` caches the instance,
@@ -362,6 +431,61 @@ export function isTokenFalling(token) {
     return false;
 }
 /**
+ * Whether the token currently has the `Prone` condition (`statusId: "prone"`).
+ * Safe against Foundry v14 lazy `ActorDelta` materialization (`doc.isLazyDelta`).
+ */
+export function isTokenProne(token) {
+    if (!token)
+        return false;
+    try {
+        const doc = token.document ?? token;
+        if (doc?.isLazyDelta) {
+            const deltaEffects = doc._source?.delta?.effects;
+            if (Array.isArray(deltaEffects)) {
+                for (let i = 0; i < deltaEffects.length; i++) {
+                    const eff = deltaEffects[i];
+                    if (!eff || eff.disabled)
+                        continue;
+                    const sts = eff.statuses;
+                    if (eff._id === 'dnd5eprone0000' || (Array.isArray(sts) ? sts.includes('prone') : Boolean(sts?.has?.('prone')))) {
+                        return true;
+                    }
+                }
+            }
+            if (doc.baseActor?.statuses?.has?.('prone'))
+                return true;
+            return false;
+        }
+        const actor = token.actor ?? doc?.actor;
+        if (actor?.statuses?.has?.('prone'))
+            return true;
+        if (doc?.statuses?.has?.('prone'))
+            return true;
+        if (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('prone'))
+            return true;
+        const effects = actor?.effects;
+        if (effects) {
+            const iter = typeof effects.values === 'function' ? effects.values() : (Array.isArray(effects) ? effects : []);
+            for (const eff of iter) {
+                if (!eff || eff.disabled || eff.isSuppressed)
+                    continue;
+                if (eff.statuses?.has?.('prone') || eff._id === 'dnd5eprone0000')
+                    return true;
+            }
+        }
+    }
+    catch { /* ignore */ }
+    return false;
+}
+function _isMeterUnit(units) {
+    const u = String(units || '').trim().toLowerCase();
+    return u === 'm' || u.startsWith('met') || u === 'м' || u.startsWith('мет');
+}
+function _isFeetUnit(units) {
+    const u = String(units || '').trim().toLowerCase();
+    return u === 'ft' || u === 'feet' || u === 'foot' || u === 'фт' || u.startsWith('фут');
+}
+/**
  * Extract the token's fly speed from the actor sheet (`actor.system.attributes.movement`),
  * normalized to feet (where `1.5 m` = `5 ft`).
  */
@@ -377,8 +501,10 @@ export function getActorSheetFlySpeedFt(token) {
         const rawFly = Number(speeds?.fly ?? mov.fly) || 0;
         if (!(rawFly > 0))
             return 0;
-        const units = String(mov.units ?? globalThis.canvas?.scene?.grid?.units ?? 'ft').trim().toLowerCase();
-        if (units === 'm' || units.startsWith('met') || units === 'м' || units.startsWith('мет')) {
+        const actorUnits = String(mov.units ?? '').trim().toLowerCase();
+        const sceneUnits = String(globalThis.canvas?.scene?.grid?.units ?? 'ft').trim().toLowerCase();
+        const units = actorUnits || (_isMeterUnit(sceneUnits) ? 'm' : 'ft');
+        if (_isMeterUnit(units)) {
             return rawFly * (5 / 1.5);
         }
         return rawFly;
@@ -1058,6 +1184,57 @@ function _isLogicalTokenInFlyMode(token, targetElevOverride, levelOverride) {
 export function isTokenInFlyMode(token, targetElevOverride, levelOverride) {
     return getTokenMovementSetting('fly') && _isLogicalTokenInFlyMode(token, targetElevOverride, levelOverride);
 }
+/** Whether the token carries an active `swimming` status effect (safe against lazy `ActorDelta`). */
+function _hasSwimmingStatus(token) {
+    if (!token)
+        return false;
+    try {
+        const doc = token.document ?? token;
+        if (doc?.isLazyDelta) {
+            const deltaEffects = doc._source?.delta?.effects;
+            if (Array.isArray(deltaEffects)) {
+                for (let i = 0; i < deltaEffects.length; i++) {
+                    const eff = deltaEffects[i];
+                    if (!eff || eff.disabled)
+                        continue;
+                    const sts = eff.statuses;
+                    if (Array.isArray(sts) ? sts.includes('swimming') : Boolean(sts?.has?.('swimming')))
+                        return true;
+                }
+            }
+            return Boolean(doc.baseActor?.statuses?.has?.('swimming'));
+        }
+        const actor = token.actor ?? doc?.actor;
+        if (actor?.statuses?.has?.('swimming'))
+            return true;
+        if (doc?.statuses?.has?.('swimming'))
+            return true;
+        if (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('swimming'))
+            return true;
+    }
+    catch { /* ignore */ }
+    return false;
+}
+function _isLogicalTokenInSwimMode(token) {
+    if (!token || isTokenFalling(token))
+        return false;
+    if (_isLogicalTokenInFlyMode(token))
+        return false;
+    const doc = token.document ?? token;
+    const docAction = String(doc?.movementAction ?? doc?._source?.movementAction ?? '').trim();
+    if (isSwimActionName(docAction))
+        return true;
+    if (_hasSwimmingStatus(token))
+        return true;
+    return false;
+}
+/**
+ * Whether the token is currently in swimming mode (`movementAction === 'swim'` or `swimming` status,
+ * outside active flight/falling) and Swimming animations are enabled.
+ */
+export function isTokenInSwimMode(token) {
+    return getTokenMovementSetting('swim') && _isLogicalTokenInSwimMode(token);
+}
 /* --------------------- Movement Segment Classification --------------------- */
 function _isLogicalFallSegment(token, from, changes, options = {}) {
     if (!changes || (!('x' in changes) && !('y' in changes) && !('elevation' in changes)))
@@ -1119,9 +1296,9 @@ function _isLogicalJumpSegment(token, from, changes, options = {}) {
         return true;
     if (!optAct && isJumpActionName(docAction))
         return true;
-    // Deliberate `climb` or transiting a `changeLevel` region (stairs/ladder) is never an automatic mid-air jump
+    // Deliberate `climb`, `burrow`, `swim`, `crawl` / `prone`, or transiting a `changeLevel` region (stairs/ladder) is never an automatic mid-air jump
     const activeAct = optAct || docAction;
-    if (isClimbActionName(activeAct) || isTokenInLevelChangeRegion(token))
+    if (isClimbActionName(activeAct) || isBurrowActionName(activeAct) || isSwimActionName(activeAct) || isCrawlActionName(activeAct) || isTokenProne(token) || isTokenInLevelChangeRegion(token))
         return false;
     // Automatic upward jump when elevation increases (`toElev > fromElev`) on the same level and the token ends up airborne
     // (not supported by a level floor/tile/platform/other token) outside of normal `fly` mode:
@@ -1211,6 +1388,196 @@ function _isLogicalFlySegment(token, from, changes, options = {}) {
 export function isFlyAnimationSegment(token, from, changes, options = {}) {
     return getTokenMovementSetting('fly') && _isLogicalFlySegment(token, from, changes, options);
 }
+function _isLogicalBurrowSegment(token, from, changes, options = {}) {
+    if (!changes || (!('x' in changes) && !('y' in changes)))
+        return false;
+    const x0 = Number(from?.x ?? token?.document?.x ?? 0);
+    const y0 = Number(from?.y ?? token?.document?.y ?? 0);
+    const x1 = Number(changes.x ?? x0);
+    const y1 = Number(changes.y ?? y0);
+    if (Math.hypot(x1 - x0, y1 - y0) < 4)
+        return false;
+    if (options?.burrow === false || _isTeleportOperation(options, undefined, token?.document?.id) || options?.jump === true || options?.fly === true || options?.fall === true || options?.swim === true || options?.climb === true || options?.crawl === true)
+        return false;
+    if (_isLogicalFallSegment(token, from, changes, options))
+        return false;
+    const optAct = typeof options?.action === 'string' ? options.action.trim() : '';
+    const explicitAct = (optAct && !INPUT_METHOD_RE.test(optAct)) ? optAct : '';
+    if (explicitAct) {
+        if (TELEPORT_ACTION_RE.test(explicitAct) || isFallActionName(explicitAct))
+            return false;
+        try {
+            const cfgAct = globalThis.CONFIG?.Token?.movement?.actions?.[explicitAct];
+            if (cfgAct?.teleport)
+                return false;
+        }
+        catch { /* ignore */ }
+    }
+    const docAct = String(token?.document?.movementAction ?? token?.document?._source?.movementAction ?? '').trim();
+    if (docAct && TELEPORT_ACTION_RE.test(docAct))
+        return false;
+    if (_isLogicalJumpSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalFlySegment(token, from, changes, options))
+        return false;
+    if (options?.burrow === true)
+        return true;
+    if (explicitAct ? isBurrowActionName(explicitAct) : isBurrowActionName(docAct))
+        return true;
+    return false;
+}
+/** Determine whether a `Token#animate` movement segment represents underground burrowing (`burrow`). */
+export function isBurrowAnimationSegment(token, from, changes, options = {}) {
+    return getTokenMovementSetting('burrow') && _isLogicalBurrowSegment(token, from, changes, options);
+}
+function _isLogicalClimbSegment(token, from, changes, options = {}) {
+    if (!changes || (!('x' in changes) && !('y' in changes)))
+        return false;
+    const x0 = Number(from?.x ?? token?.document?.x ?? 0);
+    const y0 = Number(from?.y ?? token?.document?.y ?? 0);
+    const x1 = Number(changes.x ?? x0);
+    const y1 = Number(changes.y ?? y0);
+    if (Math.hypot(x1 - x0, y1 - y0) < 4)
+        return false;
+    if (options?.climb === false || _isTeleportOperation(options, undefined, token?.document?.id) || options?.jump === true || options?.fly === true || options?.fall === true || options?.burrow === true || options?.swim === true || options?.crawl === true)
+        return false;
+    if (_isLogicalFallSegment(token, from, changes, options))
+        return false;
+    const optAct = typeof options?.action === 'string' ? options.action.trim() : '';
+    const explicitAct = (optAct && !INPUT_METHOD_RE.test(optAct)) ? optAct : '';
+    if (explicitAct) {
+        if (TELEPORT_ACTION_RE.test(explicitAct) || isFallActionName(explicitAct))
+            return false;
+        try {
+            const cfgAct = globalThis.CONFIG?.Token?.movement?.actions?.[explicitAct];
+            if (cfgAct?.teleport)
+                return false;
+        }
+        catch { /* ignore */ }
+    }
+    const docAct = String(token?.document?.movementAction ?? token?.document?._source?.movementAction ?? '').trim();
+    if (docAct && TELEPORT_ACTION_RE.test(docAct))
+        return false;
+    if (_isLogicalJumpSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalFlySegment(token, from, changes, options))
+        return false;
+    if (_isLogicalBurrowSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalSwimSegment(token, from, changes, options))
+        return false;
+    if (options?.climb === true)
+        return true;
+    if (explicitAct ? isClimbActionName(explicitAct) : isClimbActionName(docAct))
+        return true;
+    return false;
+}
+/** Determine whether a `Token#animate` movement segment represents hand-over-hand climbing (`climb`). */
+export function isClimbAnimationSegment(token, from, changes, options = {}) {
+    return getTokenMovementSetting('climb') && _isLogicalClimbSegment(token, from, changes, options);
+}
+function _isLogicalSwimSegment(token, from, changes, options = {}) {
+    if (!changes || (!('x' in changes) && !('y' in changes)))
+        return false;
+    const x0 = Number(from?.x ?? token?.document?.x ?? 0);
+    const y0 = Number(from?.y ?? token?.document?.y ?? 0);
+    const x1 = Number(changes.x ?? x0);
+    const y1 = Number(changes.y ?? y0);
+    if (Math.hypot(x1 - x0, y1 - y0) < 4)
+        return false;
+    if (options?.swim === false || _isTeleportOperation(options, undefined, token?.document?.id) || options?.jump === true || options?.fly === true || options?.fall === true || options?.burrow === true || options?.climb === true || options?.crawl === true)
+        return false;
+    if (_isLogicalFallSegment(token, from, changes, options))
+        return false;
+    const optAct = typeof options?.action === 'string' ? options.action.trim() : '';
+    const explicitAct = (optAct && !INPUT_METHOD_RE.test(optAct)) ? optAct : '';
+    if (explicitAct) {
+        if (TELEPORT_ACTION_RE.test(explicitAct) || isFallActionName(explicitAct))
+            return false;
+        try {
+            const cfgAct = globalThis.CONFIG?.Token?.movement?.actions?.[explicitAct];
+            if (cfgAct?.teleport)
+                return false;
+        }
+        catch { /* ignore */ }
+    }
+    const docAct = String(token?.document?.movementAction ?? token?.document?._source?.movementAction ?? '').trim();
+    if (docAct && TELEPORT_ACTION_RE.test(docAct))
+        return false;
+    if (_isLogicalJumpSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalFlySegment(token, from, changes, options))
+        return false;
+    if (_isLogicalBurrowSegment(token, from, changes, options))
+        return false;
+    if (options?.swim === true)
+        return true;
+    if (explicitAct ? isSwimActionName(explicitAct) : isSwimActionName(docAct))
+        return true;
+    if (!explicitAct && _hasSwimmingStatus(token))
+        return true;
+    return false;
+}
+/**
+ * Determine whether a `Token#animate` movement segment represents swimming (`swim` movement action or `swimming` status).
+ */
+export function isSwimAnimationSegment(token, from, changes, options = {}) {
+    return getTokenMovementSetting('swim') && _isLogicalSwimSegment(token, from, changes, options);
+}
+function _isLogicalCrawlSegment(token, from, changes, options = {}) {
+    if (!changes || (!('x' in changes) && !('y' in changes)))
+        return false;
+    const x0 = Number(from?.x ?? token?.document?.x ?? 0);
+    const y0 = Number(from?.y ?? token?.document?.y ?? 0);
+    const x1 = Number(changes.x ?? x0);
+    const y1 = Number(changes.y ?? y0);
+    if (Math.hypot(x1 - x0, y1 - y0) < 4)
+        return false;
+    if (options?.crawl === false || _isTeleportOperation(options, undefined, token?.document?.id) || options?.jump === true || options?.fly === true || options?.fall === true || options?.burrow === true || options?.swim === true || options?.climb === true)
+        return false;
+    if (_isLogicalFallSegment(token, from, changes, options))
+        return false;
+    const optAct = typeof options?.action === 'string' ? options.action.trim() : '';
+    const explicitAct = (optAct && !INPUT_METHOD_RE.test(optAct)) ? optAct : '';
+    if (explicitAct) {
+        if (TELEPORT_ACTION_RE.test(explicitAct) || isFallActionName(explicitAct))
+            return false;
+        try {
+            const cfgAct = globalThis.CONFIG?.Token?.movement?.actions?.[explicitAct];
+            if (cfgAct?.teleport)
+                return false;
+        }
+        catch { /* ignore */ }
+    }
+    const docAct = String(token?.document?.movementAction ?? token?.document?._source?.movementAction ?? '').trim();
+    if (docAct && TELEPORT_ACTION_RE.test(docAct))
+        return false;
+    if (_isLogicalJumpSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalFlySegment(token, from, changes, options))
+        return false;
+    if (_isLogicalBurrowSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalSwimSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalClimbSegment(token, from, changes, options))
+        return false;
+    if (options?.crawl === true)
+        return true;
+    if (explicitAct ? isCrawlActionName(explicitAct) : isCrawlActionName(docAct))
+        return true;
+    if (isTokenProne(token))
+        return true;
+    return false;
+}
+/**
+ * Determine whether a `Token#animate` movement segment represents crawling (`crawl` movement action or `prone` condition):
+ *  - any non-teleport, non-falling, non-jumping, non-flying horizontal/diagonal movement
+ *    while `movementAction === 'crawl'` or the token has the `prone` status.
+ */
+export function isCrawlAnimationSegment(token, from, changes, options = {}) {
+    return getTokenMovementSetting('crawl') && _isLogicalCrawlSegment(token, from, changes, options);
+}
 function _isLogicalWalkSegment(token, from, changes, options = {}) {
     if (!changes || (!('x' in changes) && !('y' in changes)))
         return false;
@@ -1220,7 +1587,7 @@ function _isLogicalWalkSegment(token, from, changes, options = {}) {
     const y1 = Number(changes.y ?? y0);
     if (Math.hypot(x1 - x0, y1 - y0) < 4)
         return false;
-    if (options?.walk === false || _isTeleportOperation(options, undefined, token?.document?.id) || options?.jump === true || options?.fly === true || options?.fall === true)
+    if (options?.walk === false || _isTeleportOperation(options, undefined, token?.document?.id) || options?.jump === true || options?.fly === true || options?.fall === true || options?.burrow === true || options?.swim === true || options?.climb === true || options?.crawl === true)
         return false;
     if (_isLogicalFallSegment(token, from, changes, options))
         return false;
@@ -1241,6 +1608,14 @@ function _isLogicalWalkSegment(token, from, changes, options = {}) {
     if (_isLogicalJumpSegment(token, from, changes, options))
         return false;
     if (_isLogicalFlySegment(token, from, changes, options))
+        return false;
+    if (_isLogicalBurrowSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalSwimSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalClimbSegment(token, from, changes, options))
+        return false;
+    if (_isLogicalCrawlSegment(token, from, changes, options))
         return false;
     if (options?.walk === true)
         return true;
@@ -1266,10 +1641,13 @@ export function isWalkAnimationSegment(token, from, changes, options = {}) {
 }
 /* --------------------- Sheet-Driven Speed & Duration Scaling --------------------- */
 /**
- * Standard D&D 5e reference creature speed (`30` ft, or `6` five-foot grid cells).
+ * Standard D&D 5e reference creature speed (`30` ft, or `6` five-foot grid cells),
+ * bounded by `[MIN_ACTOR_SPEED_FT, MAX_ACTOR_SPEED_FT]` (`10 ft` .. `60 ft`).
  */
 export const REFERENCE_ACTOR_SPEED_FT = 30;
 export const REFERENCE_ACTOR_SPEED_CELLS = 6;
+export const MIN_ACTOR_SPEED_FT = 10;
+export const MAX_ACTOR_SPEED_FT = 60;
 const _movementSpeedConfig = {
     /** Base animation speed for a 30-ft reference creature (in grid cells per second). */
     baseCellsPerSecond: 2.6,
@@ -1279,15 +1657,24 @@ const _movementSpeedConfig = {
 /**
  * Extract the token's movement speed from its actor sheet (`actor.system.attributes.movement`)
  * for the active movement mode (`walk`, `fly`, `swim`, `climb`, `burrow`, `crawl`),
- * converted to grid cells per round (where the `30 ft` reference equals `6 cells`).
+ * clamped to `[10 ft .. 60 ft]` and converted to grid cells per round (where `30 ft` equals `6 cells`).
  */
 export function getActorSheetMovementCells(token, actionOverride) {
-    const mov = _getTokenActorSafe(token, { allowBaseFallback: true })?.system?.attributes?.movement;
-    if (!mov)
-        return REFERENCE_ACTOR_SPEED_CELLS;
     const rawAct = String(actionOverride ?? token?.document?.movementAction ?? token?.document?._source?.movementAction ?? 'walk')
         .trim()
         .toLowerCase();
+    const mov = _getTokenActorSafe(token, { allowBaseFallback: true })?.system?.attributes?.movement;
+    if (!mov) {
+        if (isBurrowActionName(rawAct))
+            return REFERENCE_ACTOR_SPEED_CELLS * 0.55;
+        if (isClimbActionName(rawAct))
+            return REFERENCE_ACTOR_SPEED_CELLS * 0.6;
+        if (isSwimActionName(rawAct) || (!isFlyActionName(rawAct) && !isJumpActionName(rawAct) && !isCrawlActionName(rawAct) && _hasSwimmingStatus(token))) {
+            return REFERENCE_ACTOR_SPEED_CELLS * 0.75;
+        }
+        const isCrawlNoMov = isCrawlActionName(rawAct) || (!isFlyActionName(rawAct) && !isJumpActionName(rawAct) && isTokenProne(token));
+        return isCrawlNoMov ? (REFERENCE_ACTOR_SPEED_CELLS * 0.5) : REFERENCE_ACTOR_SPEED_CELLS;
+    }
     const speeds = mov.speeds ?? mov;
     let rawSpeed = 0;
     const srcElev = Number(token?.document?._source?.elevation);
@@ -1297,51 +1684,69 @@ export function getActorSheetMovementCells(token, actionOverride) {
     const effectiveFly = FLY_ACTION_RE.test(rawAct)
         ? (curElev > floorElev + 0.05)
         : (curElev > floorElev + 0.05 && (!rawAct || GROUND_DEFAULT_ACTION_RE.test(rawAct)) && hasActorSheetFlySpeed(token));
+    const effectiveBurrow = !effectiveFly && isBurrowActionName(rawAct);
+    const effectiveSwim = !effectiveFly && !effectiveBurrow && (isSwimActionName(rawAct) || (!isJumpActionName(rawAct) && !isClimbActionName(rawAct) && !isCrawlActionName(rawAct) && _hasSwimmingStatus(token)));
+    const effectiveClimb = !effectiveFly && !effectiveBurrow && !effectiveSwim && isClimbActionName(rawAct);
+    const effectiveCrawl = !effectiveFly && !effectiveBurrow && !effectiveSwim && !effectiveClimb && (isCrawlActionName(rawAct) || (!isJumpActionName(rawAct) && isTokenProne(token)));
     if (effectiveFly) {
         rawSpeed = Number(speeds.fly ?? mov.fly) || Number(speeds.walk ?? mov.walk) || Number(mov.max) || Number(mov.speed) || 0;
     }
-    else if (/^swim$/i.test(rawAct)) {
-        rawSpeed = Number(speeds.swim ?? mov.swim) || (Number(speeds.walk ?? mov.walk) * 0.5) || 0;
+    else if (effectiveBurrow) {
+        rawSpeed = Number(speeds.burrow ?? mov.burrow) || ((Number(speeds.walk ?? mov.walk) || Number(mov.speed) || Number(mov.max) || 0) * 0.5);
     }
-    else if (/^climb$/i.test(rawAct)) {
-        rawSpeed = Number(speeds.climb ?? mov.climb) || (Number(speeds.walk ?? mov.walk) * 0.5) || 0;
+    else if (effectiveSwim) {
+        rawSpeed = Number(speeds.swim ?? mov.swim) || ((Number(speeds.walk ?? mov.walk) || Number(mov.speed) || Number(mov.max) || 0) * 0.5);
     }
-    else if (/^burrow$/i.test(rawAct)) {
-        rawSpeed = Number(speeds.burrow ?? mov.burrow) || (Number(speeds.walk ?? mov.walk) * 0.5) || 0;
+    else if (effectiveClimb) {
+        rawSpeed = Number(speeds.climb ?? mov.climb) || ((Number(speeds.walk ?? mov.walk) || Number(mov.speed) || Number(mov.max) || 0) * 0.5);
     }
-    else if (/^crawl$/i.test(rawAct)) {
-        rawSpeed = (Number(speeds.walk ?? mov.walk) * 0.5) || 0;
+    else if (effectiveCrawl) {
+        rawSpeed = ((Number(speeds.walk ?? mov.walk) || Number(mov.speed) || Number(mov.max) || 0) * 0.5);
     }
     else {
         rawSpeed = Number(speeds.walk ?? mov.walk) || Number(mov.speed) || Number(mov.max) || 0;
     }
-    if (!(rawSpeed > 0))
-        return REFERENCE_ACTOR_SPEED_CELLS;
+    if (!(rawSpeed > 0)) {
+        if (effectiveBurrow)
+            return REFERENCE_ACTOR_SPEED_CELLS * 0.55;
+        if (effectiveClimb)
+            return REFERENCE_ACTOR_SPEED_CELLS * 0.6;
+        if (effectiveSwim)
+            return REFERENCE_ACTOR_SPEED_CELLS * 0.75;
+        return effectiveCrawl ? (REFERENCE_ACTOR_SPEED_CELLS * 0.5) : REFERENCE_ACTOR_SPEED_CELLS;
+    }
     const sceneDist = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
-    const units = String(mov.units ?? globalThis.canvas?.scene?.grid?.units ?? 'ft').trim().toLowerCase();
-    // On a standard 5-ft (or 1.5-m) scene grid, convert sheet feet/meters into grid cells;
-    // otherwise compare directly against the 30 ft = 6 cells reference
-    let cellsPerRound;
-    if (sceneDist > 0 && ((units.startsWith('ft') && sceneDist <= 10) || (units.startsWith('m') && sceneDist <= 3))) {
-        cellsPerRound = rawSpeed / sceneDist;
+    const sceneUnits = String(globalThis.canvas?.scene?.grid?.units ?? '').trim().toLowerCase();
+    const isTacticalFeet = sceneDist > 0 && sceneDist <= 10 && (_isFeetUnit(sceneUnits) || (!sceneUnits && sceneDist >= 3));
+    const isTacticalMeters = sceneDist > 0 && sceneDist <= 3 && _isMeterUnit(sceneUnits);
+    // On large-scale / non-tactical scenes (`1 mil`, `1 mi`, `km`, `50 ft`, hex world maps, etc.),
+    // disable sheet-speed scaling so tokens move at the uniform reference pace (`1.0x`).
+    if (!isTacticalFeet && !isTacticalMeters) {
+        return REFERENCE_ACTOR_SPEED_CELLS;
     }
-    else {
-        cellsPerRound = (rawSpeed / REFERENCE_ACTOR_SPEED_FT) * REFERENCE_ACTOR_SPEED_CELLS;
-    }
+    const actorUnits = String(mov.units ?? '').trim().toLowerCase();
+    // Normalize actor sheet speed to feet first; if mov.units is unset, inherit the tactical scene's unit type.
+    const effectiveActorUnits = actorUnits || (isTacticalMeters ? 'm' : 'ft');
+    const rawSpeedFt = _isMeterUnit(effectiveActorUnits) ? rawSpeed * (5 / 1.5) : rawSpeed;
+    const clampedSpeedFt = Math.max(MIN_ACTOR_SPEED_FT, Math.min(MAX_ACTOR_SPEED_FT, rawSpeedFt));
+    const sceneDistFt = isTacticalMeters ? sceneDist * (5 / 1.5) : sceneDist;
+    const cellsPerRound = clampedSpeedFt / sceneDistFt;
     return Math.max(1, Math.min(24, cellsPerRound));
 }
 /**
  * Compute the token's relative animation speed factor (`speedFactor`) from its actor sheet:
  *  - returns `1.0` for a standard `30 ft` (`6 cells`) character;
- *  - returns `~1.38..1.55` for fast creatures (`50 ft` such as a Hell Hound, or `60 ft`) so they move noticeably swifter;
- *  - returns `~0.64..0.77` for slow creatures (`15..20 ft`) so they feel heavier and more deliberate;
- *  - the `sheetSpeedInfluence = 0.65` exponent keeps animations readable even at extreme speeds (`80+ ft` or `10 ft`).
+ *  - returns `~1.38..1.57` for fast creatures (`50..60 ft`, capped at `60 ft`);
+ *  - returns `~0.49..0.77` for slow creatures (`10..20 ft`, floored at `10 ft`);
+ *  - the `sheetSpeedInfluence = 0.65` exponent keeps animations readable across the `[10 ft .. 60 ft]` range.
  */
 export function resolveTokenSpeedFactor(token, actionOverride) {
     if (!token)
         return 1.0;
     const actorCells = getActorSheetMovementCells(token, actionOverride);
-    const ratio = Math.max(0.25, Math.min(3.5, actorCells / REFERENCE_ACTOR_SPEED_CELLS));
+    const minRatio = MIN_ACTOR_SPEED_FT / REFERENCE_ACTOR_SPEED_FT;
+    const maxRatio = MAX_ACTOR_SPEED_FT / REFERENCE_ACTOR_SPEED_FT;
+    const ratio = Math.max(minRatio, Math.min(maxRatio, actorCells / REFERENCE_ACTOR_SPEED_CELLS));
     const sheetFactor = Math.pow(ratio, _movementSpeedConfig.sheetSpeedInfluence);
     return Math.max(0.25, Math.min(4.0, sheetFactor));
 }
@@ -1420,20 +1825,113 @@ export function computeWalkDurationMs(distPx, gridSize = 100, explicitDuration, 
     return Math.max(40, Math.min(60000, Math.round(ms)));
 }
 /**
+ * Compute crawling animation duration (`crawl` / `prone`, ms) from `distPx`, `gridSize`,
+ * and halved actor-sheet walk speed (`actor.system.attributes.movement`):
+ *  - strictly linear in distance (`~526 ms` per cell for a 30-ft reference creature):
+ *    deliberate, grounded haul pace (~1.7x slower than walking) identical across mouse drag and WASD.
+ */
+export function computeCrawlDurationMs(distPx, gridSize = 100, explicitDuration, { token = null, speedFactor } = {}) {
+    if (Number.isFinite(explicitDuration) && explicitDuration >= 0)
+        return explicitDuration;
+    const g = Math.max(20, Number(gridSize) || 100);
+    const dist = Math.max(0, Number(distPx) || 0);
+    if (dist < 4)
+        return 0;
+    const cells = dist / g;
+    const factor = Number.isFinite(Number(speedFactor)) && Number(speedFactor) > 0
+        ? Number(speedFactor)
+        : resolveTokenSpeedFactor(token, 'crawl');
+    const ms = (cells * 335) / factor;
+    return Math.max(60, Math.min(60000, Math.round(ms)));
+}
+/**
+ * Compute swimming animation duration (`swim`, ms) from `distPx`, `gridSize`,
+ * and actor-sheet swim speed (`speeds.swim`, or halved `walk` for non-swimmers):
+ *  - strictly linear in distance (`350 ms` per cell for a 30-ft swimmer, `~549 ms` for a 30-ft walker without a swim speed).
+ */
+export function computeSwimDurationMs(distPx, gridSize = 100, explicitDuration, { token = null, speedFactor } = {}) {
+    if (Number.isFinite(explicitDuration) && explicitDuration >= 0)
+        return explicitDuration;
+    const g = Math.max(20, Number(gridSize) || 100);
+    const dist = Math.max(0, Number(distPx) || 0);
+    if (dist < 4)
+        return 0;
+    const cells = dist / g;
+    const factor = Number.isFinite(Number(speedFactor)) && Number(speedFactor) > 0
+        ? Number(speedFactor)
+        : resolveTokenSpeedFactor(token, 'swim');
+    const ms = (cells * 350) / factor;
+    return Math.max(50, Math.min(60000, Math.round(ms)));
+}
+/**
+ * Compute climbing animation duration (`climb`, ms) from `distPx`, `gridSize`,
+ * and actor-sheet climb speed (`speeds.climb`, or halved `walk` for non-climbers):
+ *  - strictly linear in distance (`345 ms` per cell for a 30-ft climber, `~541 ms` without a climb speed).
+ */
+export function computeClimbDurationMs(distPx, gridSize = 100, explicitDuration, { token = null, speedFactor } = {}) {
+    if (Number.isFinite(explicitDuration) && explicitDuration >= 0)
+        return explicitDuration;
+    const g = Math.max(20, Number(gridSize) || 100);
+    const dist = Math.max(0, Number(distPx) || 0);
+    if (dist < 4)
+        return 0;
+    const cells = dist / g;
+    const factor = Number.isFinite(Number(speedFactor)) && Number(speedFactor) > 0
+        ? Number(speedFactor)
+        : resolveTokenSpeedFactor(token, 'climb');
+    const ms = (cells * 345) / factor;
+    return Math.max(55, Math.min(60000, Math.round(ms)));
+}
+/**
+ * Compute burrowing animation duration (`burrow`, ms) from `distPx`, `gridSize`,
+ * and actor-sheet burrow speed (`speeds.burrow`, or halved `walk`):
+ *  - strictly linear in distance (`360 ms` per cell for a 30-ft burrower, `~565 ms` without a burrow speed).
+ */
+export function computeBurrowDurationMs(distPx, gridSize = 100, explicitDuration, { token = null, speedFactor } = {}) {
+    if (Number.isFinite(explicitDuration) && explicitDuration >= 0)
+        return explicitDuration;
+    const g = Math.max(20, Number(gridSize) || 100);
+    const dist = Math.max(0, Number(distPx) || 0);
+    if (dist < 4)
+        return 0;
+    const cells = dist / g;
+    const factor = Number.isFinite(Number(speedFactor)) && Number(speedFactor) > 0
+        ? Number(speedFactor)
+        : resolveTokenSpeedFactor(token, 'burrow');
+    const ms = (cells * 360) / factor;
+    return Math.max(60, Math.min(60000, Math.round(ms)));
+}
+/**
  * Compute fall-and-impact animation duration (`Falling`, ms) from `dropElevation`
  * (in scene elevation units, typically feet) and `gridDistance` (typically 5 ft):
  *  - gravitational free-fall time scales with the square root of drop height ($\sqrt{h}$) + a heavy ground-impact and elastic settle phase (`~340 ms`);
  *  - takes `~580 ms` from 10 ft (`2 cells`), `~720 ms` from 30 ft (`6 cells`), `~860 ms` from 60 ft (`12 cells`), and `~1050 ms` from 120 ft.
  */
-export function computeFallDurationMs(dropElevation = 30, gridDistance = 5, explicitDuration) {
+export function computeFallDurationMs(dropElevation = 30, gridDistance = 5, explicitDuration, { landingRoll = false } = {}) {
     if (Number.isFinite(explicitDuration) && explicitDuration >= 0)
         return explicitDuration;
     const gDist = Math.max(0.5, Number(gridDistance) || 5);
     const drop = Math.max(gDist, Math.abs(Number(dropElevation) || 0));
     const cells = Math.max(1, drop / gDist);
     const freeFallMs = 210 + Math.sqrt(cells) * 145;
-    const impactSettleMs = 340;
-    return Math.max(480, Math.min(2200, Math.round(freeFallMs + impactSettleMs)));
+    const impactSettleMs = landingRoll ? 660 : 340;
+    return Math.max(480, Math.min(2400, Math.round(freeFallMs + impactSettleMs)));
+}
+/**
+ * Fraction of `computeFallDurationMs` at which ground contact occurs:
+ *  - standard fall: fixed `FALL_IMPACT_T` (`0.56`);
+ *  - parkour landing roll: dynamic `freeFallMs / totalMs` (`~0.35` at 5 ft, `~0.46` at 30 ft)
+ *    so free-fall stays brisk and heavy, followed by a clear touchdown (~145 ms) and a clean ~515 ms roll.
+ */
+export function computeFallImpactT(dropElevation = 30, gridDistance = 5, { landingRoll = false } = {}) {
+    if (!landingRoll)
+        return FALL_IMPACT_T;
+    const gDist = Math.max(0.5, Number(gridDistance) || 5);
+    const drop = Math.max(gDist, Math.abs(Number(dropElevation) || 0));
+    const cells = Math.max(1, drop / gDist);
+    const freeFallMs = 210 + Math.sqrt(cells) * 145;
+    const totalMs = Math.max(480, Math.min(2400, Math.round(freeFallMs + 660)));
+    return Math.max(0.28, Math.min(0.54, freeFallMs / totalMs));
 }
 /**
  * Compute in-place vertical upward jump duration (`_ssAirJump`, ms) when gaining elevation into mid-air:
@@ -1641,6 +2139,16 @@ function _isTokenReadyForNextWasdStep(tok, isExplicitTap = false) {
             return false;
         if (tok._ssMoveHasChain)
             return false;
+        if (tok._ssFallPlunge) {
+            const pDur = Math.max(120, Number(tok._ssFallPlunge.durationMs) || 700);
+            if (((Number(tok._ssFallPlunge.elapsed) || 0) / pDur) < 0.85)
+                return false;
+        }
+        if (tok._ssAirJump) {
+            const jDur = Math.max(120, Number(tok._ssAirJump.durationMs) || 535);
+            if (((Number(tok._ssAirJump.elapsed) || 0) / jDur) < AIR_JUMP_APEX_T)
+                return false;
+        }
     }
     const hasTrackU = tok._ssMoveTrackU !== undefined && tok._ssMoveTrackU !== null;
     if (!tok._ssActiveMoveAnim && !hasTrackU)
@@ -1698,7 +2206,15 @@ function _dispatchWasdStepNow(explicitDirs, isExplicitTap = false) {
                 ? computeJumpDurationMs(stepDist, grid, undefined, { token: tok })
                 : (isTokenInFlyMode(tok)
                     ? computeFlyDurationMs(stepDist, grid, undefined, { token: tok, keyboard: true })
-                    : computeWalkDurationMs(stepDist, grid, undefined, { token: tok, action: tokAction, keyboard: true }));
+                    : (isBurrowActionName(tokAction)
+                        ? computeBurrowDurationMs(stepDist, grid, undefined, { token: tok, keyboard: true })
+                        : ((isSwimActionName(tokAction) || _hasSwimmingStatus(tok))
+                            ? computeSwimDurationMs(stepDist, grid, undefined, { token: tok, keyboard: true })
+                            : (isClimbActionName(tokAction)
+                                ? computeClimbDurationMs(stepDist, grid, undefined, { token: tok, keyboard: true })
+                                : ((isCrawlActionName(tokAction) || isTokenProne(tok))
+                                    ? computeCrawlDurationMs(stepDist, grid, undefined, { token: tok, keyboard: true })
+                                    : computeWalkDurationMs(stepDist, grid, undefined, { token: tok, action: tokAction, keyboard: true }))))));
             if (dur > stepDur)
                 stepDur = dur;
         }
@@ -1911,6 +2427,49 @@ export function isMoveKeyHeld() {
     }
     catch { /* ignore */ }
     return _rawHeldMoveCodes.size > 0;
+}
+/**
+ * Check whether any movement key (WASD / arrows) is currently held down.
+ * Holding any movement direction while descending into a landing turns the standard ground impact into a parkour roll.
+ */
+export function isLandingRollKeyHeld() {
+    return isMoveKeyHeld();
+}
+const REMOTE_LANDING_ROLL_TTL_MS = 1500;
+function _resolveLandingRollDir(token, dx = 0) {
+    if (dx < -2)
+        return -1;
+    if (dx > 2)
+        return 1;
+    const vec = getActiveMoveDirectionVector();
+    if (vec.dx < 0)
+        return -1;
+    if (vec.dx > 0)
+        return 1;
+    const docScaleX = Number(token?.document?.texture?.scaleX ?? token?.document?._source?.texture?.scaleX);
+    if (Number.isFinite(docScaleX) && docScaleX < 0)
+        return -1;
+    return 1;
+}
+function _broadcastLandingRoll(token, rollDir) {
+    try {
+        const tokenId = token?.document?.id ?? token?.id;
+        const sceneId = token?.scene?.id ?? globalThis.canvas?.scene?.id;
+        if (!tokenId || !sceneId)
+            return;
+        emitRaw('tm-roll', { sceneId, tokenId, rollDir: rollDir < 0 ? -1 : 1 });
+    }
+    catch { /* ignore in headless / non-socket environments */ }
+}
+function _consumeRemoteLandingRoll(token) {
+    const rec = token?._ssRemoteLandingRoll;
+    if (!rec)
+        return null;
+    token._ssRemoteLandingRoll = null;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if ((now - (Number(rec.at) || 0)) > REMOTE_LANDING_ROLL_TTL_MS)
+        return null;
+    return rec.rollDir < 0 ? -1 : 1;
 }
 /** Check whether a movement operation originated from keyboard input (WASD / arrow keys). */
 export function isKeyboardMovement(token, options = {}) {
@@ -2756,7 +3315,7 @@ export const FALL_IMPACT_T = 0.56;
  *  - Phase 2 (`u ∈ [FALL_IMPACT_T .. 1.0]`): C⁰-continuous transition at `FALL_IMPACT_T` into heavy ground impact
  *    (`scaleX ~ 1.28`, `scaleY ~ 0.72`), downward sole press, elastic `rebound hop`, and settle back to `1.0x, 0px, 0°`.
  */
-export function computeFallPlungeFrame(uRaw, { fromElevation = 30, toElevation = 0, gridSize = 100, tokenSize = 100, gridDistance = 5, dx = 0, dy = 0, startOffsetX = 0, startOffsetY = 0, startTilt = 0, startScaleX = 1, startScaleY = 1 } = {}) {
+export function computeFallPlungeFrame(uRaw, { fromElevation = 30, toElevation = 0, gridSize = 100, tokenSize = 100, gridDistance = 5, dx = 0, dy = 0, startOffsetX = 0, startOffsetY = 0, startTilt = 0, startScaleX = 1, startScaleY = 1, landingRoll = false, rollDir = 1 } = {}) {
     const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
     const g = Math.max(20, Number(gridSize) || 100);
     const tsize = Math.max(20, Number(tokenSize) || g);
@@ -2774,7 +3333,9 @@ export function computeFallPlungeFrame(uRaw, { fromElevation = 30, toElevation =
     const initT = Number.isFinite(Number(startTilt)) ? Number(startTilt) : 0;
     const initScX = Number.isFinite(Number(startScaleX)) && Number(startScaleX) > 0.2 ? Number(startScaleX) : 1;
     const initScY = Number.isFinite(Number(startScaleY)) && Number(startScaleY) > 0.2 ? Number(startScaleY) : 1;
-    // Exact terminal values at touchdown (`tFall = 1.0`, `u = FALL_IMPACT_T`) for a zero-pop C⁰ seam
+    // Exact terminal values at touchdown (`tFall = 1.0`, `u = impactT`) for a zero-pop C⁰ seam
+    const impactT = computeFallImpactT(dropElev, gDist, { landingRoll });
+    const dir = rollDir < 0 ? -1 : 1;
     const terminalStretch = (0.065 + 0.135) * severity;
     const impactEntryScaleX = Math.max(0.75, 1 - terminalStretch * 0.68);
     const impactEntryScaleY = Math.min(1.32, 1 + terminalStretch);
@@ -2787,12 +3348,13 @@ export function computeFallPlungeFrame(uRaw, { fromElevation = 30, toElevation =
     let scaleX = 1;
     let scaleY = 1;
     let tiltAngle = 0;
+    let steadyScale = undefined;
     let shadowScale = 1;
     let shadowAlpha = 0;
     let arcFactor = 0;
-    if (u < FALL_IMPACT_T) {
-        // Phase 1: Gravitationally accelerated free-fall
-        const tFall = Math.max(0, Math.min(1, u / FALL_IMPACT_T));
+    if (u < impactT) {
+        // Phase 1: Gravitationally accelerated free-fall (same brisk gravity even when rolling on landing)
+        const tFall = Math.max(0, Math.min(1, u / impactT));
         // Power-law downward acceleration (brief initial drop-off -> rapid terminal dive toward the ground)
         fallProgress = Math.pow(tFall, 2.15);
         visualElevation = elev0 + (elev1 - elev0) * fallProgress;
@@ -2814,11 +3376,48 @@ export function computeFallPlungeFrame(uRaw, { fromElevation = 30, toElevation =
         shadowScale = Math.max(0.40, 0.48 + 0.52 * fallProgress);
         shadowAlpha = Math.max(0.12, Math.min(0.50, 0.18 + 0.30 * fallProgress));
     }
+    else if (landingRoll) {
+        // Phase 2 (Parkour Landing Roll — holding any WASD direction):
+        //   2a) distinct upright touchdown squash (tImp 0..0.22, ~145 ms) — lands cleanly first;
+        //   2b) silky isotropic-scale 360° roll after landing (tImp 0.22..1.00, ~515 ms) with zero oval wobble or snap-back.
+        fallProgress = 1;
+        visualElevation = elev1;
+        const tImp = Math.max(0, Math.min(1, (u - impactT) / Math.max(1e-4, 1 - impactT)));
+        const spinStart = 0.22;
+        const tSpin = tImp <= spinStart ? 0 : Math.max(0, Math.min(1, (tImp - spinStart) / (1 - spinStart)));
+        // 2a: Upright landing squash completes strictly before rotation begins (`0..spinStart`),
+        // so `scaleX === scaleY` during the entire 360° spin (no rotating-egg distortion on circular tokens!).
+        const entryDecay = tImp < 0.10 ? (1 - _smootherstep(tImp / 0.10)) : 0;
+        const landEnv = tImp < spinStart ? Math.sin(Math.PI * (tImp / spinStart)) : 0;
+        // 2b: Isotropic compact tuck (`scaleX === scaleY ~ 0.88`) throughout the 360° roll,
+        // plus a tiny upright stand-up breath once rotation is nearly finished (`tSpin > 0.84`).
+        const tuckEnv = tSpin > 0 ? Math.sin(Math.PI * tSpin) : 0;
+        const isoTuck = 1 - 0.11 * severity * tuckEnv;
+        const standBreath = tSpin > 0.84 ? Math.sin(Math.PI * ((tSpin - 0.84) / 0.16)) : 0;
+        scaleX = Math.max(0.80, isoTuck + (impactEntryScaleX - 1) * entryDecay + 0.15 * severity * landEnv - 0.025 * severity * standBreath);
+        scaleY = Math.max(0.76, isoTuck + (impactEntryScaleY - 1) * entryDecay - 0.18 * severity * landEnv + 0.040 * severity * standBreath);
+        // Clear downward landing press first, then a subtle low roll arc on the ground
+        offsetY = tsize * severity * (0.072 * landEnv - 0.042 * tuckEnv);
+        offsetX = 0;
+        steadyLiftY = 0;
+        steadyScale = 1;
+        // Rotation: settle cleanly to 0° during touchdown (`0..spinStart`), then one silky C² 360° spin (`spinStart..1.00`)
+        if (tImp <= spinStart) {
+            const landSettle = _smootherstep(tImp / spinStart);
+            tiltAngle = impactEntryTilt * (1 - landSettle);
+        }
+        else {
+            tiltAngle = dir * 360 * _smootherstep(tSpin);
+        }
+        arcFactor = 0;
+        shadowScale = 1 + 0.12 * landEnv - 0.12 * tuckEnv;
+        shadowAlpha = 0.50 * (1 - _smootherstep(tSpin));
+    }
     else {
         // Phase 2: Ground `impact squash`, elastic `rebound`, and settle
         fallProgress = 1;
         visualElevation = elev1;
-        const tImp = Math.max(0, Math.min(1, (u - FALL_IMPACT_T) / (1 - FALL_IMPACT_T)));
+        const tImp = Math.max(0, Math.min(1, (u - impactT) / Math.max(1e-4, 1 - impactT)));
         const maxSquashX = 1 + 0.22 * severity;
         const minSquashY = Math.max(0.70, 1 - 0.20 * severity);
         const reboundScaleX = Math.max(0.92, 1 - 0.055 * severity);
@@ -2890,6 +3489,7 @@ export function computeFallPlungeFrame(uRaw, { fromElevation = 30, toElevation =
         offsetX: paceOffsetX + offsetX,
         offsetY: paceOffsetY + offsetY,
         steadyLiftY: paceOffsetY + steadyLiftY,
+        steadyScale,
         scaleX,
         scaleY,
         tiltAngle,
@@ -3063,6 +3663,697 @@ export function computeWalkFrame(uRaw, { dx = 100, dy = 0, gridSize = 100, token
     };
 }
 /**
+ * Pure frame evaluator for low-profile crawling (`crawl` movement action or `prone` condition, `u` ∈ [0..1]):
+ *  - low center of gravity pressed toward the ground (`offsetY >= paceOffsetY`, `scaleY < 1 < scaleX`) with zero airborne bounce;
+ *  - rhythmic brace-and-haul inchworm cadence (`surgePx`) alternating left/right shoulder rolls (`crawlRoll`) and subtle perpendicular body wiggle;
+ *  - dense, widened ground contact shadow reflecting a prone/crouched silhouette;
+ *  - C²-continuous cell boundaries (`startSpeed`, `endSpeed`, `stepParity`, `stepPhaseOffset`, `releaseU`) matching WASD and multi-cell drags seamlessly.
+ */
+export function computeCrawlFrame(uRaw, { dx = 100, dy = 0, gridSize = 100, tokenSize = 100, startSpeed = 0, endSpeed = 0, stepParity = 1, stepPhaseOffset = 0, continuousPhase = false, releaseU = -1, releaseProgress = 0, releaseVelocity = 1, releaseStepPhase = -1, targetEndStepPhase = -1, startLean } = {}) {
+    const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
+    const g = Math.max(20, Number(gridSize) || 100);
+    const tsize = Math.max(20, Number(tokenSize) || g);
+    const dist = Math.hypot(dx, dy);
+    const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
+    const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
+    const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
+    const rawCells = dist / g;
+    const cells = Math.max(1, rawCells);
+    const startHold = Math.min(1, v0);
+    const endHold = Math.min(1, releaseU >= 0 ? 0 : v1);
+    const phase0 = Math.max(0, Number(stepPhaseOffset) || 0);
+    const isContinuous = Boolean(continuousPhase) || v0 > 0.05 || v1 > 0.05;
+    if (dist < 4 || (u <= 0 && startHold <= 0.001) || (u >= 1 && endHold <= 0.001)) {
+        const isEnd = u >= 1 && dist >= 4;
+        let restPhase = phase0;
+        if (isEnd) {
+            if (!isContinuous) {
+                restPhase = Math.max(1, Math.round(rawCells));
+            }
+            else if (targetEndStepPhase > 0) {
+                restPhase = targetEndStepPhase;
+            }
+            else {
+                const refPhase = releaseStepPhase >= 0 ? releaseStepPhase : phase0;
+                const minEnd = Math.ceil(refPhase + 0.05);
+                restPhase = Math.max(minEnd, Math.round(phase0 + rawCells));
+            }
+        }
+        return {
+            u,
+            flightProgress: isEnd ? 1 : 0,
+            arcFactor: 0,
+            paceOffsetX: 0,
+            paceOffsetY: 0,
+            offsetX: 0,
+            offsetY: 0,
+            steadyLiftY: 0,
+            steadyScale: 1,
+            scaleX: 1,
+            scaleY: 1,
+            tiltAngle: 0,
+            shadowScale: 1,
+            shadowAlpha: 0,
+            stepPhase: restPhase,
+            forwardLean: 0
+        };
+    }
+    const moveEnv = _computeMoveEnvelope(u, startHold, endHold, cells, 0.28, releaseU);
+    const rampCells = 0.22;
+    // 1) Base horizontal progress with heavy start/stop friction
+    let flightProgress;
+    if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
+        const span = Math.max(1e-4, 1 - releaseU);
+        const remP = Math.max(0, 1 - releaseProgress);
+        if (remP <= 1e-4) {
+            flightProgress = 1;
+        }
+        else {
+            const t = Math.max(0, Math.min(1, (u - releaseU) / span));
+            const scaledV0 = Math.max(0.15, Math.min(1.6, (releaseVelocity * span) / remP));
+            flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0, Math.max(0.25, cells * remP), rampCells);
+        }
+    }
+    else {
+        flightProgress = _hermiteProgress(u, v0, v1, cells, rampCells);
+    }
+    // 2) Continuous distance-proportional haul cadence (1 crawl stroke per grid cell)
+    let stepPhase;
+    if (!isContinuous) {
+        const steps = Math.max(1, Math.round(rawCells));
+        stepPhase = u * steps;
+    }
+    else if (releaseU >= 0 && releaseU < 0.98 && u > releaseU && releaseStepPhase >= 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(releaseStepPhase + 0.05);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        const tRel = Math.max(0, Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)));
+        stepPhase = releaseStepPhase + (endPhase - releaseStepPhase) * tRel;
+    }
+    else if (endHold < 0.5 && releaseU < 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(phase0 + 0.15);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        stepPhase = phase0 + u * (endPhase - phase0);
+    }
+    else {
+        stepPhase = phase0 + u * rawCells;
+    }
+    const stepIdx = Math.floor(stepPhase);
+    const localU = stepPhase - stepIdx; // [0..1) within the current crawl stroke
+    const footSign = ((stepIdx % 2 === 0) ? 1 : -1) * parity;
+    // Monotonic brace-and-haul surge along the travel vector (0 at localU = 0 and 1 for seamless WASD boundaries)
+    const dirX = dist > 1e-4 ? dx / dist : 1;
+    const dirY = dist > 1e-4 ? dy / dist : 0;
+    const perpX = -dirY;
+    const perpY = dirX;
+    const distFactor = Math.min(1, dist / g);
+    const surgeWave = Math.sin(localU * Math.PI * 2);
+    const surgePx = -Math.min(g * 0.085, tsize * 0.080) * distFactor * surgeWave * moveEnv;
+    const paceDelta = flightProgress - u;
+    const paceOffsetX = dx * paceDelta + dirX * surgePx;
+    const paceOffsetY = dy * paceDelta + dirY * surgePx;
+    // 3) Grounded low-profile press & alternating perpendicular body wiggle (zero upward bounce)
+    const strokeSin = Math.sin(localU * Math.PI);
+    const haulPress = -surgeWave; // -1 on reach/extension (0.25), +1 on grounded compress/settle (0.75)
+    const groundPressY = (Math.min(g * 0.058, tsize * 0.052) + Math.min(g * 0.020, tsize * 0.018) * haulPress) * moveEnv;
+    const wiggleAmp = Math.min(g * 0.038, tsize * 0.034);
+    const wiggle = footSign * wiggleAmp * strokeSin * moveEnv;
+    const offsetX = paceOffsetX + perpX * wiggle;
+    const offsetY = paceOffsetY + groundPressY + perpY * wiggle * 0.55;
+    const steadyLiftY = paceOffsetY;
+    // 4) Low-profile volume-preserving squash & stretch
+    const scaleX = 1 + (0.055 + 0.032 * haulPress) * moveEnv;
+    const scaleY = 1 + (-0.072 - 0.036 * haulPress) * moveEnv;
+    // 5) Heavy alternating shoulder roll + forward crawl lean
+    const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
+    const targetForwardLean = dirSign * 2.5 * moveEnv;
+    const hasStartLean = startHold > 0.05 && Number.isFinite(Number(startLean));
+    const forwardLean = hasStartLean
+        ? (Number(startLean) + (targetForwardLean - Number(startLean)) * _smootherstep(Math.min(1, u / 0.35)))
+        : targetForwardLean;
+    const crawlRoll = footSign * 7.6 * strokeSin * (0.80 + 0.20 * strokeSin) * moveEnv;
+    const tiltAngle = forwardLean + crawlRoll;
+    // 6) Dense, widened contact shadow beneath the crawling silhouette
+    const shadowScale = 1 + (0.11 + 0.03 * strokeSin) * moveEnv;
+    const shadowAlpha = 0.34 * moveEnv;
+    return {
+        u,
+        flightProgress,
+        arcFactor: 0,
+        paceOffsetX,
+        paceOffsetY,
+        offsetX,
+        offsetY,
+        steadyLiftY,
+        steadyScale: 1,
+        scaleX,
+        scaleY,
+        tiltAngle,
+        shadowScale,
+        shadowAlpha,
+        stepPhase,
+        forwardLean
+    };
+}
+/**
+ * Stationary `Idle Swim` frame (buoyant water bobbing / treading water) while a token has `movementAction: 'swim'`
+ * (or the `swimming` status) outside flight/falling.
+ * Uses two incommensurate water-wave harmonics (`ω₁ = 1.65`, `ω₂ = 2.67`) with zero phase pop at `phaseRad === 0`
+ * and completely steady UI overlays (`steadyLiftY === 0`, `steadyScale === 1`).
+ */
+export function computeIdleSwimFrame(blendRaw, phaseRad = 0, { gridSize = 100, tokenSize = 100 } = {}) {
+    const b = _smootherstep(Math.max(0, Math.min(1, Number(blendRaw) || 0)));
+    const g = Math.max(20, Number(gridSize) || 100);
+    const tsize = Math.max(20, Number(tokenSize) || g);
+    const p = Number(phaseRad) || 0;
+    const startEnv = p >= 0 && p < 0.35 ? _smootherstep(p / 0.35) : 1;
+    const wave1 = Math.sin(p * 1.65);
+    const wave2 = Math.sin(p * 2.67);
+    const driftX = Math.sin(p * 1.65 - 1.05) * startEnv;
+    const rollWave = Math.sin(p * 1.65 - 0.55) * startEnv;
+    const offsetX = tsize * 0.012 * driftX * b;
+    const offsetY = tsize * (0.024 * wave1 + 0.008 * wave2) * b;
+    const scaleX = 1 + 0.013 * wave1 * b;
+    const scaleY = 1 - 0.015 * wave1 * b;
+    const tiltAngle = (2.1 * rollWave + 0.75 * wave2) * b;
+    const shadowScale = 1 + 0.04 * b;
+    const shadowAlpha = 0.22 * b;
+    return {
+        u: b,
+        flightProgress: 0,
+        arcFactor: 0,
+        paceOffsetX: 0,
+        paceOffsetY: 0,
+        offsetX,
+        offsetY,
+        steadyLiftY: 0,
+        steadyCenterY: 0,
+        steadyScale: 1,
+        scaleX,
+        scaleY,
+        tiltAngle,
+        shadowScale,
+        shadowAlpha,
+        no3DLift: true
+    };
+}
+/**
+ * Pure frame evaluator for fluid swimming (`swim`, `u` ∈ [0..1]):
+ *  - smooth hydrodynamic stroke-and-glide cadence (`surgePx`) with longer water-gliding acceleration/deceleration ramps;
+ *  - S-curve perpendicular undulation (`wiggle`), gentle buoyancy rise/dip (`buoyancyBob`), and streamlined body tilt (`forwardLean + swimRoll`);
+ *  - seamless bit-exact transitions with `computeIdleSwimFrame` (`startSwim` / `endSwim`) and across WASD cell boundaries.
+ */
+export function computeSwimFrame(uRaw, { dx = 100, dy = 0, gridSize = 100, tokenSize = 100, startSwim = 0, endSwim = 0, startSpeed = 0, endSpeed = 0, stepParity = 1, stepPhaseOffset = 0, continuousPhase = false, releaseU = -1, releaseProgress = 0, releaseVelocity = 1, releaseStepPhase = -1, targetEndStepPhase = -1, startLean } = {}) {
+    const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
+    const g = Math.max(20, Number(gridSize) || 100);
+    const tsize = Math.max(20, Number(tokenSize) || g);
+    const dist = Math.hypot(dx, dy);
+    const sSwim = Math.max(0, Math.min(1, Number(startSwim) || 0));
+    const eSwim = Math.max(0, Math.min(1, Number(endSwim) || 0));
+    const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
+    const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
+    const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
+    const rawCells = dist / g;
+    const cells = Math.max(1, rawCells);
+    const startHold = Math.min(1, v0);
+    const endHold = Math.min(1, releaseU >= 0 ? 0 : v1);
+    const phase0 = Math.max(0, Number(stepPhaseOffset) || 0);
+    const isContinuous = Boolean(continuousPhase) || v0 > 0.05 || v1 > 0.05;
+    if (dist < 4 || (u <= 0 && startHold <= 0.001) || (u >= 1 && endHold <= 0.001)) {
+        const isEnd = u >= 1 && dist >= 4;
+        const baseSwim = isEnd ? eSwim : sSwim;
+        let restPhase = phase0;
+        if (isEnd) {
+            if (!isContinuous) {
+                restPhase = Math.max(1, Math.round(rawCells));
+            }
+            else if (targetEndStepPhase > 0) {
+                restPhase = targetEndStepPhase;
+            }
+            else {
+                const refPhase = releaseStepPhase >= 0 ? releaseStepPhase : phase0;
+                const minEnd = Math.ceil(refPhase + 0.05);
+                restPhase = Math.max(minEnd, Math.round(phase0 + rawCells));
+            }
+        }
+        return {
+            u,
+            flightProgress: isEnd ? 1 : 0,
+            arcFactor: 0,
+            paceOffsetX: 0,
+            paceOffsetY: 0,
+            offsetX: 0,
+            offsetY: 0,
+            steadyLiftY: 0,
+            steadyCenterY: 0,
+            steadyScale: 1,
+            scaleX: 1,
+            scaleY: 1,
+            tiltAngle: 0,
+            shadowScale: 1 + 0.04 * baseSwim,
+            shadowAlpha: 0.22 * baseSwim,
+            stepPhase: restPhase,
+            forwardLean: 0,
+            no3DLift: true
+        };
+    }
+    const moveEnv = _computeMoveEnvelope(u, startHold, endHold, cells, 0.30, releaseU);
+    const rampCells = 0.28;
+    // 1) Fluid horizontal progress with smooth water glide inertia
+    let flightProgress;
+    if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
+        const span = Math.max(1e-4, 1 - releaseU);
+        const remP = Math.max(0, 1 - releaseProgress);
+        if (remP <= 1e-4) {
+            flightProgress = 1;
+        }
+        else {
+            const t = Math.max(0, Math.min(1, (u - releaseU) / span));
+            const scaledV0 = Math.max(0.15, Math.min(1.6, (releaseVelocity * span) / remP));
+            flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0, Math.max(0.25, cells * remP), rampCells);
+        }
+    }
+    else {
+        flightProgress = _hermiteProgress(u, v0, v1, cells, rampCells);
+    }
+    // 2) Continuous distance-proportional swim-stroke cadence (1 stroke per grid cell)
+    let stepPhase;
+    if (!isContinuous) {
+        const steps = Math.max(1, Math.round(rawCells));
+        stepPhase = u * steps;
+    }
+    else if (releaseU >= 0 && releaseU < 0.98 && u > releaseU && releaseStepPhase >= 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(releaseStepPhase + 0.05);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        const tRel = Math.max(0, Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)));
+        stepPhase = releaseStepPhase + (endPhase - releaseStepPhase) * tRel;
+    }
+    else if (endHold < 0.5 && releaseU < 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(phase0 + 0.15);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        stepPhase = phase0 + u * (endPhase - phase0);
+    }
+    else {
+        stepPhase = phase0 + u * rawCells;
+    }
+    const stepIdx = Math.floor(stepPhase);
+    const localU = stepPhase - stepIdx; // [0..1) within the current swim stroke
+    const footSign = ((stepIdx % 2 === 0) ? 1 : -1) * parity;
+    // Monotonic stroke-and-glide surge along the heading (0 at localU = 0 and 1 for seamless WASD boundaries)
+    const dirX = dist > 1e-4 ? dx / dist : 1;
+    const dirY = dist > 1e-4 ? dy / dist : 0;
+    const perpX = -dirY;
+    const perpY = dirX;
+    const distFactor = Math.min(1, dist / g);
+    const surgeWave = Math.sin(localU * Math.PI * 2);
+    const surgePx = -Math.min(g * 0.068, tsize * 0.064) * distFactor * surgeWave * moveEnv;
+    const paceDelta = flightProgress - u;
+    const paceOffsetX = dx * paceDelta + dirX * surgePx;
+    const paceOffsetY = dy * paceDelta + dirY * surgePx;
+    // 3) S-curve lateral undulation + gentle buoyancy bob
+    const strokeSin = Math.sin(localU * Math.PI);
+    const wiggleAmp = Math.min(g * 0.044, tsize * 0.040);
+    const wiggle = footSign * wiggleAmp * strokeSin * moveEnv;
+    const buoyancyBob = -Math.min(g * 0.028, tsize * 0.025) * surgeWave * moveEnv;
+    const offsetX = paceOffsetX + perpX * wiggle;
+    const offsetY = paceOffsetY + buoyancyBob + perpY * wiggle * 0.65;
+    const steadyLiftY = paceOffsetY;
+    // 4) Streamlined fluid breathing
+    const scaleX = 1 + (-0.024 * surgeWave + 0.018 * strokeSin) * moveEnv;
+    const scaleY = 1 + (0.028 * surgeWave - 0.016 * strokeSin) * moveEnv;
+    // 5) Streamlined forward dive lean + soft alternating stroke roll
+    const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
+    const targetForwardLean = dirSign * 4.2 * moveEnv;
+    const hasStartLean = startHold > 0.05 && Number.isFinite(Number(startLean));
+    const forwardLean = hasStartLean
+        ? (Number(startLean) + (targetForwardLean - Number(startLean)) * _smootherstep(Math.min(1, u / 0.35)))
+        : targetForwardLean;
+    const swimRoll = footSign * 4.8 * strokeSin * moveEnv;
+    const tiltAngle = forwardLean + swimRoll;
+    // 6) Soft submerged water shadow
+    const sU = _smootherstep(u);
+    const swimBase = sSwim * (1 - sU) + eSwim * sU;
+    const shadowScale = 1 + 0.04 * swimBase + 0.04 * moveEnv;
+    const shadowAlpha = Math.max(0.22 * swimBase, 0.27 * moveEnv);
+    return {
+        u,
+        flightProgress,
+        arcFactor: 0,
+        paceOffsetX,
+        paceOffsetY,
+        offsetX,
+        offsetY,
+        steadyLiftY,
+        steadyCenterY: paceOffsetY,
+        steadyScale: 1,
+        scaleX,
+        scaleY,
+        tiltAngle,
+        shadowScale,
+        shadowAlpha,
+        stepPhase,
+        forwardLean,
+        no3DLift: true
+    };
+}
+/**
+ * Pure frame evaluator for hand-over-hand climbing (`climb`, `u` ∈ [0..1]):
+ *  - vertical reach stretch (`scaleY > 1 > scaleX`), rhythmic grip-and-pull cadence (`surgePx`),
+ *    alternating shoulder lean (`climbRoll`), and tight wall-hug shadow;
+ *  - C²-continuous across WASD cell boundaries with zero bounce.
+ */
+export function computeClimbFrame(uRaw, { dx = 100, dy = 0, gridSize = 100, tokenSize = 100, startSpeed = 0, endSpeed = 0, stepParity = 1, stepPhaseOffset = 0, continuousPhase = false, releaseU = -1, releaseProgress = 0, releaseVelocity = 1, releaseStepPhase = -1, targetEndStepPhase = -1, startLean } = {}) {
+    const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
+    const g = Math.max(20, Number(gridSize) || 100);
+    const tsize = Math.max(20, Number(tokenSize) || g);
+    const dist = Math.hypot(dx, dy);
+    const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
+    const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
+    const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
+    const rawCells = dist / g;
+    const cells = Math.max(1, rawCells);
+    const startHold = Math.min(1, v0);
+    const endHold = Math.min(1, releaseU >= 0 ? 0 : v1);
+    const phase0 = Math.max(0, Number(stepPhaseOffset) || 0);
+    const isContinuous = Boolean(continuousPhase) || v0 > 0.05 || v1 > 0.05;
+    if (dist < 4 || (u <= 0 && startHold <= 0.001) || (u >= 1 && endHold <= 0.001)) {
+        const isEnd = u >= 1 && dist >= 4;
+        let restPhase = phase0;
+        if (isEnd) {
+            if (!isContinuous) {
+                restPhase = Math.max(1, Math.round(rawCells));
+            }
+            else if (targetEndStepPhase > 0) {
+                restPhase = targetEndStepPhase;
+            }
+            else {
+                const refPhase = releaseStepPhase >= 0 ? releaseStepPhase : phase0;
+                const minEnd = Math.ceil(refPhase + 0.05);
+                restPhase = Math.max(minEnd, Math.round(phase0 + rawCells));
+            }
+        }
+        return {
+            u,
+            flightProgress: isEnd ? 1 : 0,
+            arcFactor: 0,
+            paceOffsetX: 0,
+            paceOffsetY: 0,
+            offsetX: 0,
+            offsetY: 0,
+            steadyLiftY: 0,
+            steadyCenterY: 0,
+            steadyScale: 1,
+            scaleX: 1,
+            scaleY: 1,
+            tiltAngle: 0,
+            shadowScale: 1,
+            shadowAlpha: 0,
+            stepPhase: restPhase,
+            forwardLean: 0,
+            no3DLift: true
+        };
+    }
+    const moveEnv = _computeMoveEnvelope(u, startHold, endHold, cells, 0.26, releaseU);
+    const rampCells = 0.20;
+    let flightProgress;
+    if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
+        const span = Math.max(1e-4, 1 - releaseU);
+        const remP = Math.max(0, 1 - releaseProgress);
+        if (remP <= 1e-4) {
+            flightProgress = 1;
+        }
+        else {
+            const t = Math.max(0, Math.min(1, (u - releaseU) / span));
+            const scaledV0 = Math.max(0.15, Math.min(1.6, (releaseVelocity * span) / remP));
+            flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0, Math.max(0.25, cells * remP), rampCells);
+        }
+    }
+    else {
+        flightProgress = _hermiteProgress(u, v0, v1, cells, rampCells);
+    }
+    let stepPhase;
+    if (!isContinuous) {
+        const steps = Math.max(1, Math.round(rawCells));
+        stepPhase = u * steps;
+    }
+    else if (releaseU >= 0 && releaseU < 0.98 && u > releaseU && releaseStepPhase >= 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(releaseStepPhase + 0.05);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        const tRel = Math.max(0, Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)));
+        stepPhase = releaseStepPhase + (endPhase - releaseStepPhase) * tRel;
+    }
+    else if (endHold < 0.5 && releaseU < 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(phase0 + 0.15);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        stepPhase = phase0 + u * (endPhase - phase0);
+    }
+    else {
+        stepPhase = phase0 + u * rawCells;
+    }
+    const stepIdx = Math.floor(stepPhase);
+    const localU = stepPhase - stepIdx;
+    const footSign = ((stepIdx % 2 === 0) ? 1 : -1) * parity;
+    // Monotonic grip-and-pull surge (0 at localU = 0 and 1 for seamless WASD boundaries)
+    const dirX = dist > 1e-4 ? dx / dist : 1;
+    const dirY = dist > 1e-4 ? dy / dist : 0;
+    const perpX = -dirY;
+    const perpY = dirX;
+    const distFactor = Math.min(1, dist / g);
+    const reachWave = Math.sin(localU * Math.PI * 2);
+    const surgePx = -Math.min(g * 0.095, tsize * 0.088) * distFactor * reachWave * moveEnv;
+    const paceDelta = flightProgress - u;
+    const paceOffsetX = dx * paceDelta + dirX * surgePx;
+    const paceOffsetY = dy * paceDelta + dirY * surgePx;
+    const strokeSin = Math.sin(localU * Math.PI);
+    const wiggleAmp = Math.min(g * 0.026, tsize * 0.024);
+    const wiggle = footSign * wiggleAmp * strokeSin * moveEnv;
+    const pullLiftY = -Math.min(g * 0.024, tsize * 0.022) * strokeSin * moveEnv;
+    const offsetX = paceOffsetX + perpX * wiggle;
+    const offsetY = paceOffsetY + pullLiftY + perpY * wiggle * 0.5;
+    const steadyLiftY = paceOffsetY;
+    // Vertical reach stretch (narrower X, taller Y, pulsing on reach vs. tuck)
+    const scaleX = 1 - (0.042 + 0.026 * reachWave) * moveEnv;
+    const scaleY = 1 + (0.058 + 0.032 * reachWave) * moveEnv;
+    // Alternating hand-over-hand shoulder tilt
+    const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
+    const targetForwardLean = dirSign * 1.4 * moveEnv;
+    const hasStartLean = startHold > 0.05 && Number.isFinite(Number(startLean));
+    const forwardLean = hasStartLean
+        ? (Number(startLean) + (targetForwardLean - Number(startLean)) * _smootherstep(Math.min(1, u / 0.35)))
+        : targetForwardLean;
+    const climbRoll = footSign * 6.4 * strokeSin * moveEnv;
+    const tiltAngle = forwardLean + climbRoll;
+    const shadowScale = 1 - 0.14 * moveEnv;
+    const shadowAlpha = 0.20 * moveEnv;
+    return {
+        u,
+        flightProgress,
+        arcFactor: 0,
+        paceOffsetX,
+        paceOffsetY,
+        offsetX,
+        offsetY,
+        steadyLiftY,
+        steadyCenterY: paceOffsetY,
+        steadyScale: 1,
+        scaleX,
+        scaleY,
+        tiltAngle,
+        shadowScale,
+        shadowAlpha,
+        stepPhase,
+        forwardLean,
+        no3DLift: true
+    };
+}
+/**
+ * Pure frame evaluator for grounded "bulldozer" burrowing (`burrow`, `u` ∈ [0..1]):
+ *  - low, sturdy forward push with heavy monotonic excavation surges (`surgePx`), alternating shoulder heaves (`digLean`),
+ *    and volume-preserving digging squash/stretch at full size and opacity (no high-frequency jitter);
+ *  - brief dive crouch on surface entry, elastic emerge hop on exit, and a dark earth-mound shadow;
+ *  - seamless bit-exact continuity across held WASD cells (`startSpeed`, `endSpeed`, `stepParity`, `stepPhaseOffset`, `startLean`).
+ */
+export function computeBurrowFrame(uRaw, { dx = 100, dy = 0, gridSize = 100, tokenSize = 100, startSpeed = 0, endSpeed = 0, stepParity = 1, stepPhaseOffset = 0, continuousPhase = false, releaseU = -1, releaseProgress = 0, releaseVelocity = 1, releaseStepPhase = -1, targetEndStepPhase = -1, startLean } = {}) {
+    const u = Math.max(0, Math.min(1, Number(uRaw) || 0));
+    const g = Math.max(20, Number(gridSize) || 100);
+    const tsize = Math.max(20, Number(tokenSize) || g);
+    const dist = Math.hypot(dx, dy);
+    const v0 = Math.max(0, Math.min(1.5, Number(startSpeed) || 0));
+    const v1 = Math.max(0, Math.min(1.5, Number(endSpeed) || 0));
+    const parity = (Number(stepParity) || 1) >= 0 ? 1 : -1;
+    const rawCells = dist / g;
+    const cells = Math.max(1, rawCells);
+    const startHold = Math.min(1, v0);
+    const endHold = Math.min(1, releaseU >= 0 ? 0 : v1);
+    const phase0 = Math.max(0, Number(stepPhaseOffset) || 0);
+    const isContinuous = Boolean(continuousPhase) || v0 > 0.05 || v1 > 0.05;
+    if (dist < 4 || (u <= 0 && startHold <= 0.001) || (u >= 1 && endHold <= 0.001)) {
+        const isEnd = u >= 1 && dist >= 4;
+        let restPhase = phase0;
+        if (isEnd) {
+            if (!isContinuous) {
+                restPhase = Math.max(1, Math.round(rawCells));
+            }
+            else if (targetEndStepPhase > 0) {
+                restPhase = targetEndStepPhase;
+            }
+            else {
+                const refPhase = releaseStepPhase >= 0 ? releaseStepPhase : phase0;
+                const minEnd = Math.ceil(refPhase + 0.05);
+                restPhase = Math.max(minEnd, Math.round(phase0 + rawCells));
+            }
+        }
+        return {
+            u,
+            flightProgress: isEnd ? 1 : 0,
+            arcFactor: 0,
+            paceOffsetX: 0,
+            paceOffsetY: 0,
+            offsetX: 0,
+            offsetY: 0,
+            steadyLiftY: 0,
+            steadyCenterY: 0,
+            steadyScale: 1,
+            scaleX: 1,
+            scaleY: 1,
+            tiltAngle: 0,
+            shadowScale: 1,
+            shadowAlpha: 0,
+            stepPhase: restPhase,
+            forwardLean: 0,
+            no3DLift: true
+        };
+    }
+    const depthEnv = _computeMoveEnvelope(u, startHold, endHold, cells, 0.28, releaseU);
+    const rampCells = 0.24;
+    let flightProgress;
+    if (releaseU >= 0 && releaseU < 0.98 && u > releaseU) {
+        const span = Math.max(1e-4, 1 - releaseU);
+        const remP = Math.max(0, 1 - releaseProgress);
+        if (remP <= 1e-4) {
+            flightProgress = 1;
+        }
+        else {
+            const t = Math.max(0, Math.min(1, (u - releaseU) / span));
+            const scaledV0 = Math.max(0.15, Math.min(1.6, (releaseVelocity * span) / remP));
+            flightProgress = releaseProgress + remP * _hermiteProgress(t, scaledV0, 0, Math.max(0.25, cells * remP), rampCells);
+        }
+    }
+    else {
+        flightProgress = _hermiteProgress(u, v0, v1, cells, rampCells);
+    }
+    let stepPhase;
+    if (!isContinuous) {
+        const steps = Math.max(1, Math.round(rawCells));
+        stepPhase = u * steps;
+    }
+    else if (releaseU >= 0 && releaseU < 0.98 && u > releaseU && releaseStepPhase >= 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(releaseStepPhase + 0.05);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        const tRel = Math.max(0, Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)));
+        stepPhase = releaseStepPhase + (endPhase - releaseStepPhase) * tRel;
+    }
+    else if (endHold < 0.5 && releaseU < 0) {
+        const projectedEnd = phase0 + rawCells;
+        const minEnd = Math.ceil(phase0 + 0.15);
+        const endPhase = targetEndStepPhase > 0
+            ? targetEndStepPhase
+            : Math.max(minEnd, Math.round(projectedEnd));
+        stepPhase = phase0 + u * (endPhase - phase0);
+    }
+    else {
+        stepPhase = phase0 + u * rawCells;
+    }
+    const stepIdx = Math.floor(stepPhase);
+    const localU = stepPhase - stepIdx;
+    const footSign = ((stepIdx % 2 === 0) ? 1 : -1) * parity;
+    // Heavy monotonic bulldozer surge along travel direction (0 at localU = 0 and 1 for seamless WASD)
+    const dirX = dist > 1e-4 ? dx / dist : 1;
+    const dirY = dist > 1e-4 ? dy / dist : 0;
+    const perpX = -dirY;
+    const perpY = dirX;
+    const distFactor = Math.min(1, dist / g);
+    const digWave = Math.sin(localU * Math.PI * 2);
+    const surgePx = -Math.min(g * 0.105, tsize * 0.095) * distFactor * digWave * depthEnv;
+    const paceDelta = flightProgress - u;
+    const paceOffsetX = dx * paceDelta + dirX * surgePx;
+    const paceOffsetY = dy * paceDelta + dirY * surgePx;
+    // Dive crouch impulse on surface entry and elastic pop-out hop on surface exit
+    const diveSpan = Math.min(0.24, 0.26 / cells);
+    const divePulse = (1 - startHold) * (u < diveSpan ? Math.sin((u / Math.max(1e-4, diveSpan)) * Math.PI) : 0);
+    const emergeSpan = Math.min(0.26, 0.28 / cells);
+    const effEmergeSpan = releaseU >= 0 ? Math.min(emergeSpan, Math.max(0.06, 1 - releaseU)) : emergeSpan;
+    const emergeStart = 1 - effEmergeSpan;
+    let emergeHop = 0;
+    if (endHold < 0.5 && u > emergeStart) {
+        const tEm = Math.max(0, Math.min(1, (u - emergeStart) / Math.max(1e-4, effEmergeSpan)));
+        emergeHop = (1 - endHold) * Math.sin(tEm * Math.PI) * Math.cos(tEm * Math.PI * 0.5);
+    }
+    // Low grounded stance + alternating lateral scoop heave (no jitter)
+    const strokeSin = Math.sin(localU * Math.PI);
+    const sinkY = Math.min(g * 0.055, tsize * 0.050) * depthEnv;
+    const emergeLiftY = -Math.min(g * 0.085, tsize * 0.078) * emergeHop;
+    const wiggleAmp = Math.min(g * 0.026, tsize * 0.024);
+    const wiggle = footSign * wiggleAmp * strokeSin * depthEnv;
+    const offsetX = paceOffsetX + perpX * wiggle;
+    const offsetY = paceOffsetY + sinkY + emergeLiftY + perpY * wiggle * 0.45;
+    // Full-size volume-preserving digging compression & power push
+    const digCompress = -digWave;
+    const scaleX = 1 + (0.045 + 0.040 * digCompress) * depthEnv + 0.06 * divePulse - 0.05 * emergeHop;
+    const scaleY = 1 + (-0.050 - 0.042 * digCompress) * depthEnv - 0.07 * divePulse + 0.10 * emergeHop;
+    // Forward burrowing lean + alternating heavy shoulder heave
+    const dirSign = Math.abs(dx) > 2 ? Math.sign(dx) : (dy < 0 ? 1 : -1);
+    const targetForwardLean = dirSign * 3.8 * depthEnv;
+    const hasStartLean = startHold > 0.05 && Number.isFinite(Number(startLean));
+    const forwardLean = hasStartLean
+        ? (Number(startLean) + (targetForwardLean - Number(startLean)) * _smootherstep(Math.min(1, u / 0.35)))
+        : targetForwardLean;
+    const digLean = footSign * 6.8 * strokeSin * (0.75 + 0.25 * strokeSin) * depthEnv;
+    const tiltAngle = forwardLean + digLean + dirSign * 4.5 * divePulse;
+    const shadowScale = 1 + 0.18 * depthEnv;
+    const shadowAlpha = 0.40 * depthEnv;
+    return {
+        u,
+        flightProgress,
+        arcFactor: 0,
+        paceOffsetX,
+        paceOffsetY,
+        offsetX,
+        offsetY,
+        steadyLiftY: paceOffsetY,
+        steadyCenterY: paceOffsetY,
+        steadyScale: 1,
+        scaleX,
+        scaleY,
+        tiltAngle,
+        shadowScale,
+        shadowAlpha,
+        stepPhase,
+        forwardLean,
+        no3DLift: true
+    };
+}
+/**
  * C²-smooth altitude normalization (in grid cells) with zero derivative at `0`:
  *  - strictly `0` on the ground (`0 ft`);
  *  - gentle, organic onset at low elevations (`5..10 ft` = `1.5..3 m`) with no dead step or exaggeration (`~0.014..0.050`);
@@ -3124,6 +4415,9 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
     const baseElev = Number.isFinite(Number(options.baseElevation))
         ? Number(options.baseElevation)
         : getViewedLevelBaseElevation();
+    const minElev = Number.isFinite(Number(options.minElevation))
+        ? Number(options.minElevation)
+        : Math.min(baseElev, getSceneMinLevelElevation());
     const surfElev = Number.isFinite(Number(options.surfaceElevation))
         ? Number(options.surfaceElevation)
         : baseElev;
@@ -3135,7 +4429,7 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
     const deltaElevation = tokElev - obsElev;
     const deltaCells = deltaElevation / gridDist;
     const groundCells = options.isGroundedOnSurface ? 0 : (Math.max(0, relTokElev) / gridDist);
-    const belowCells = Math.max(0, -relTokElev) / gridDist;
+    const belowCells = Math.max(0, minElev - tokElev) / gridDist;
     const shadowCells = options.isGroundedOnSurface ? 0 : (Math.max(0, tokElev - surfElev) / gridDist);
     const obsCells = Math.max(0, relObsElev) / gridDist;
     // 1) Virtual camera lens altitude (`cameraAltitudeFt`) and normalized token-to-lens proximity (`rho`)
@@ -3438,6 +4732,297 @@ function _destroyJumpShadow(token) {
         }
     }
     catch { /* ignore */ }
+}
+const BURROW_PARTICLE_CAP = 120;
+const BURROW_CLOD_TINTS = [0x6b4c35, 0x543a27, 0x7d5d43, 0x463122, 0x8a6f55];
+const BURROW_DUST_TINTS = [0x9a846c, 0x867058, 0x76624d];
+let _burrowVfxLayer = null;
+let _burrowClodTex = null;
+let _burrowDustTex = null;
+let _burrowTickerAttached = false;
+const _burrowParticles = [];
+const _burrowSpritePool = [];
+function _ensureBurrowTextures() {
+    if (_burrowClodTex && _burrowDustTex)
+        return true;
+    if (typeof document === 'undefined' || typeof PIXI === 'undefined' || typeof PIXI.Texture?.from !== 'function')
+        return false;
+    try {
+        if (!_burrowClodTex) {
+            const s = 24;
+            const cv = document.createElement('canvas');
+            cv.width = s;
+            cv.height = s;
+            const ctx = cv.getContext?.('2d');
+            if (!ctx)
+                return false;
+            ctx.beginPath();
+            ctx.moveTo(6, 4);
+            ctx.lineTo(17, 3);
+            ctx.lineTo(21, 10);
+            ctx.lineTo(18, 19);
+            ctx.lineTo(9, 21);
+            ctx.lineTo(3, 14);
+            ctx.closePath();
+            const g = ctx.createLinearGradient(4, 3, 20, 21);
+            g.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+            g.addColorStop(0.55, 'rgba(218, 212, 204, 1.0)');
+            g.addColorStop(1.0, 'rgba(130, 122, 114, 1.0)');
+            ctx.fillStyle = g;
+            ctx.fill();
+            _burrowClodTex = PIXI.Texture.from(cv);
+        }
+        if (!_burrowDustTex) {
+            const s = 48;
+            const cv = document.createElement('canvas');
+            cv.width = s;
+            cv.height = s;
+            const ctx = cv.getContext?.('2d');
+            if (!ctx)
+                return false;
+            const r = s * 0.5;
+            const grad = ctx.createRadialGradient(r, r, r * 0.1, r, r, r);
+            grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.72)');
+            grad.addColorStop(0.5, 'rgba(245, 240, 232, 0.36)');
+            grad.addColorStop(1.0, 'rgba(240, 234, 224, 0.0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, s, s);
+            _burrowDustTex = PIXI.Texture.from(cv);
+        }
+        return Boolean(_burrowClodTex && _burrowDustTex);
+    }
+    catch {
+        return false;
+    }
+}
+function _ensureBurrowLayer(elevation) {
+    const cv = globalThis.canvas;
+    const P = globalThis.PIXI;
+    if (!cv?.primary || !P?.Container || !P?.Sprite)
+        return false;
+    if (!_ensureBurrowTextures())
+        return false;
+    const elev = Number.isFinite(elevation) ? elevation : getViewedLevelBaseElevation();
+    if (!_burrowVfxLayer || _burrowVfxLayer.destroyed || _burrowVfxLayer.parent !== cv.primary) {
+        _burrowVfxLayer = new P.Container();
+        _burrowVfxLayer.name = 'showstopper.burrowDebris';
+        _burrowVfxLayer.eventMode = 'none';
+        _burrowVfxLayer.interactiveChildren = false;
+        try {
+            const layers = globalThis.foundry?.canvas?.groups?.PrimaryCanvasGroup?.SORT_LAYERS;
+            _burrowVfxLayer.sortLayer = layers ? layers.TOKENS + 1 : 800;
+        }
+        catch {
+            _burrowVfxLayer.sortLayer = 800;
+        }
+        _burrowVfxLayer.elevation = elev;
+        _burrowVfxLayer.sort = 9999;
+        cv.primary.addChild(_burrowVfxLayer);
+        cv.primary.sortDirty = true;
+    }
+    else if (_burrowVfxLayer.elevation !== elev) {
+        _burrowVfxLayer.elevation = elev;
+        cv.primary.sortDirty = true;
+    }
+    return true;
+}
+function _tickBurrowParticles() {
+    const ticker = _getTicker();
+    if (!ticker || !_burrowParticles.length) {
+        if (_burrowTickerAttached) {
+            try {
+                ticker?.remove?.(_tickBurrowParticles);
+            }
+            catch { /* ignore */ }
+            _burrowTickerAttached = false;
+        }
+        return;
+    }
+    // `ticker.deltaMS` is already scaled by Showstopper's global time-dilation (`ticker.speed`)
+    const dtSec = Math.min(0.05, Math.max(0, (Number(ticker.deltaMS) || 0) * 0.001));
+    if (dtSec <= 0)
+        return;
+    for (let i = _burrowParticles.length - 1; i >= 0; i--) {
+        const p = _burrowParticles[i];
+        p.age += dtSec;
+        if (p.age >= p.life || !p.sprite || p.sprite.destroyed) {
+            _burrowParticles.splice(i, 1);
+            if (p.sprite) {
+                p.sprite.parent?.removeChild?.(p.sprite);
+                if (!p.sprite.destroyed)
+                    _burrowSpritePool.push(p.sprite);
+            }
+            continue;
+        }
+        const t = p.age / p.life;
+        if (p.kind === 'clod') {
+            const drag = Math.exp(-3.2 * dtSec);
+            p.vx *= drag;
+            p.vy *= drag;
+            p.x += p.vx * dtSec;
+            p.y += p.vy * dtSec;
+            p.vz -= p.grav * dtSec;
+            p.z = Math.max(0, p.z + p.vz * dtSec);
+            if (p.z === 0 && p.vz < 0) {
+                p.vz *= -0.25;
+                p.vx *= 0.55;
+                p.vy *= 0.55;
+            }
+            p.sprite.position.set(p.x, p.y - p.z);
+            p.sprite.rotation += p.rotSpeed * dtSec;
+            const sc = p.baseScale * (1 - 0.35 * t * t);
+            p.sprite.scale.set(sc, sc);
+            p.sprite.alpha = p.peakAlpha * (t < 0.12 ? (t / 0.12) : (t > 0.65 ? (1 - (t - 0.65) / 0.35) : 1));
+        }
+        else {
+            const drag = Math.exp(-4.0 * dtSec);
+            p.vx *= drag;
+            p.vy *= drag;
+            p.x += p.vx * dtSec;
+            p.y += p.vy * dtSec;
+            p.sprite.position.set(p.x, p.y);
+            p.sprite.rotation += p.rotSpeed * dtSec;
+            const sc = p.baseScale * (0.65 + 1.15 * Math.sqrt(t));
+            p.sprite.scale.set(sc, sc);
+            const fadeIn = t < 0.18 ? (t / 0.18) : 1;
+            const fadeOut = 1 - t * t;
+            p.sprite.alpha = p.peakAlpha * fadeIn * fadeOut;
+        }
+    }
+    if (!_burrowParticles.length && _burrowTickerAttached) {
+        try {
+            ticker.remove?.(_tickBurrowParticles);
+        }
+        catch { /* ignore */ }
+        _burrowTickerAttached = false;
+    }
+}
+function _spawnBurrowDebris(token, { x, y, dirX = 1, dirY = 0, tokenSize = 100, elevation = 0, mode = 'stroke', sideSign = 1 }) {
+    if (!token || token.destroyed || token.visible === false || token.document?.hidden)
+        return;
+    if (!_ensureBurrowLayer(elevation))
+        return;
+    const P = globalThis.PIXI;
+    const ticker = _getTicker();
+    if (!ticker?.add)
+        return;
+    const tsize = Math.max(24, Number(tokenSize) || 100);
+    const scaleRef = tsize / 100;
+    const backAngle = Math.atan2(-dirY, -dirX);
+    const clodCount = mode === 'emerge' ? 6 : (mode === 'dive' ? 5 : 4);
+    const dustCount = mode === 'emerge' ? 3 : (mode === 'dive' ? 2 : 2);
+    for (let i = 0; i < clodCount; i++) {
+        if (_burrowParticles.length >= BURROW_PARTICLE_CAP)
+            break;
+        const s = _burrowSpritePool.pop() ?? new P.Sprite();
+        s.texture = _burrowClodTex;
+        s.anchor?.set?.(0.5, 0.5);
+        s.blendMode = P.BLEND_MODES?.NORMAL ?? 0;
+        s.tint = BURROW_CLOD_TINTS[(Math.random() * BURROW_CLOD_TINTS.length) | 0];
+        s.visible = true;
+        _burrowVfxLayer.addChild(s);
+        const isRadial = mode === 'emerge';
+        const spread = isRadial
+            ? ((i / clodCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.55)
+            : (backAngle + sideSign * (0.45 + Math.random() * 0.75) * (i % 2 === 0 ? 1 : -0.65) + (Math.random() - 0.5) * 0.55);
+        const speed = (mode === 'emerge' ? (75 + Math.random() * 85) : (55 + Math.random() * 75)) * scaleRef;
+        const startR = tsize * (0.14 + Math.random() * 0.16);
+        const px = x + Math.cos(spread) * startR;
+        const py = y + Math.sin(spread) * startR + tsize * 0.18;
+        const baseScale = (0.34 + Math.random() * 0.34) * scaleRef;
+        s.position.set(px, py);
+        s.scale.set(baseScale, baseScale);
+        s.rotation = Math.random() * Math.PI * 2;
+        s.alpha = 0;
+        _burrowParticles.push({
+            kind: 'clod',
+            sprite: s,
+            age: 0,
+            life: 0.36 + Math.random() * 0.22,
+            x: px,
+            y: py,
+            vx: Math.cos(spread) * speed,
+            vy: Math.sin(spread) * speed,
+            z: 2 * scaleRef,
+            vz: (mode === 'emerge' ? (120 + Math.random() * 75) : (85 + Math.random() * 65)) * scaleRef,
+            grav: 440 * scaleRef,
+            rotSpeed: (Math.random() - 0.5) * 14,
+            baseScale,
+            peakAlpha: 0.88 + Math.random() * 0.12
+        });
+    }
+    for (let i = 0; i < dustCount; i++) {
+        if (_burrowParticles.length >= BURROW_PARTICLE_CAP)
+            break;
+        const s = _burrowSpritePool.pop() ?? new P.Sprite();
+        s.texture = _burrowDustTex;
+        s.anchor?.set?.(0.5, 0.5);
+        s.blendMode = P.BLEND_MODES?.NORMAL ?? 0;
+        s.tint = BURROW_DUST_TINTS[(Math.random() * BURROW_DUST_TINTS.length) | 0];
+        s.visible = true;
+        _burrowVfxLayer.addChild(s);
+        const ang = mode === 'emerge'
+            ? (Math.random() * Math.PI * 2)
+            : (backAngle + (Math.random() - 0.5) * 1.4);
+        const speed = (28 + Math.random() * 35) * scaleRef;
+        const px = x + Math.cos(ang) * tsize * 0.16;
+        const py = y + Math.sin(ang) * tsize * 0.14 + tsize * 0.20;
+        const baseScale = (0.55 + Math.random() * 0.38) * scaleRef;
+        s.position.set(px, py);
+        s.scale.set(baseScale * 0.65, baseScale * 0.65);
+        s.rotation = Math.random() * Math.PI * 2;
+        s.alpha = 0;
+        _burrowParticles.push({
+            kind: 'dust',
+            sprite: s,
+            age: 0,
+            life: 0.44 + Math.random() * 0.24,
+            x: px,
+            y: py,
+            vx: Math.cos(ang) * speed,
+            vy: Math.sin(ang) * speed,
+            z: 0,
+            vz: 0,
+            grav: 0,
+            rotSpeed: (Math.random() - 0.5) * 2.2,
+            baseScale,
+            peakAlpha: 0.42 + Math.random() * 0.16
+        });
+    }
+    if (!_burrowTickerAttached && _burrowParticles.length > 0) {
+        ticker.add(_tickBurrowParticles);
+        _burrowTickerAttached = true;
+    }
+}
+function _destroyBurrowDebris() {
+    if (_burrowTickerAttached) {
+        try {
+            _getTicker()?.remove?.(_tickBurrowParticles);
+        }
+        catch { /* ignore */ }
+        _burrowTickerAttached = false;
+    }
+    for (const p of _burrowParticles) {
+        try {
+            p.sprite?.destroy?.();
+        }
+        catch { /* ignore */ }
+    }
+    _burrowParticles.length = 0;
+    for (const s of _burrowSpritePool) {
+        try {
+            s?.destroy?.();
+        }
+        catch { /* ignore */ }
+    }
+    _burrowSpritePool.length = 0;
+    if (_burrowVfxLayer && !_burrowVfxLayer.destroyed) {
+        try {
+            _burrowVfxLayer.destroy({ children: true });
+        }
+        catch { /* ignore */ }
+    }
+    _burrowVfxLayer = null;
 }
 function _getCameraCenter() {
     const pivot = globalThis.canvas?.stage?.pivot;
@@ -4647,7 +6232,8 @@ function _applyStationaryPerspectiveToToken(token, persp, batchCtx) {
         !token._ssJumpShadow &&
         !mesh._ssDofBlurFilter &&
         !(Number(mesh._ssDofBlurPx) > 0.01) &&
-        !(Number(token._ssHoverBlend) > 0.01)) {
+        !(Number(token._ssHoverBlend) > 0.01) &&
+        !(Number(token._ssSwimBlend) > 0.01)) {
         return;
     }
     const grid = batchCtx ? batchCtx.grid : (cv?.grid?.size ?? 100);
@@ -5059,7 +6645,7 @@ export function applyJumpStateToToken(token) {
     catch { /* ignore */ }
     if (is3DCanvasActive() && token.id) {
         // Mirror vertical parabolic jump/hop lift (upward = negative 2D offsetY relative to paceOffsetY) onto Token3D
-        const liftPx = Math.max(0, (Number(state.paceOffsetY) || 0) - (Number(state.offsetY) || 0));
+        const liftPx = state.no3DLift ? 0 : Math.max(0, (Number(state.paceOffsetY) || 0) - (Number(state.offsetY) || 0));
         setToken3DJumpLift(token.id, liftPx);
     }
     _syncDragPreviewFromToken(token);
@@ -5149,6 +6735,12 @@ export function clearJumpStateForToken(token, { destroyShadow = false } = {}) {
     token._ssWasFalling = false;
     token._ssHoverBlend = 0;
     token._ssHoverTarget = 0;
+    token._ssSwimBlend = 0;
+    token._ssSwimTarget = 0;
+    token._ssSwimDecel = null;
+    token._ssSwimHoldUntil = 0;
+    token._ssFallMix = undefined;
+    token._ssFallAnticipate = null;
     token._ssLastElevation = _readTokenRawElevation(token);
     token._ssLastLevel = token.document?._source?.level ?? token.document?.level ?? undefined;
     token._ssPrevAnimElevation = undefined;
@@ -5162,6 +6754,7 @@ export function clearJumpStateForToken(token, { destroyShadow = false } = {}) {
     token._ssWalkStepPhase = 0;
     token._ssWalkLean = 0;
     token._ssWalkLastEndMs = 0;
+    token._ssWalkMode = undefined;
     token._ssWalkSettle = null;
     if (token._ssWalkHoldTimer) {
         clearTimeout(token._ssWalkHoldTimer);
@@ -5236,13 +6829,80 @@ function _stepElevationValue(current, target, dtSec) {
     }
     return { value: current + step, moving: true };
 }
+/** Cross-fade duration (s) between `Idle Hover` and the `Falling` loop when a token switches between flight and free fall mid-air. */
+const AIR_LOOP_MIX_SEC = 0.45;
+/** How long (ms) a movement-action toggle may anticipate the `falling` ActiveEffect round-trip before the status is authoritative again. */
+const FALL_ANTICIPATION_MS = 1500;
+/** Linear blend of two frame states (numeric fields only; fields present in a single frame are taken as is). */
+function _lerpJumpFrame(a, b, t) {
+    const out = { ...a };
+    for (const key of Object.keys(b)) {
+        const bv = b[key];
+        if (typeof bv !== 'number')
+            continue;
+        const av = a[key];
+        out[key] = typeof av === 'number' ? av + (bv - av) * t : bv;
+    }
+    return out;
+}
+/** Phase speed of the shared air loop clock (`Idle Hover` 2.35 rad/s, `Falling` 1.90 rad/s), blended by the cross-fade. */
+function _airLoopPhaseRate(mix) {
+    return 2.35 + (1.90 - 2.35) * Math.max(0, Math.min(1, Number(mix) || 0));
+}
+/**
+ * Step the `Idle Hover` (`0`) ↔ `Falling` (`1`) cross-fade (`token._ssFallMix`) toward `target`.
+ * Snaps when the air loop is entered from the ground (`snap`) or has no prior mix state.
+ */
+function _stepAirLoopMix(token, target, dtSec, snap) {
+    const cur = Number(token._ssFallMix);
+    if (snap || !Number.isFinite(cur)) {
+        token._ssFallMix = target;
+        return target;
+    }
+    const rate = dtSec / AIR_LOOP_MIX_SEC;
+    const next = cur < target ? Math.min(target, cur + rate) : Math.max(target, cur - rate);
+    token._ssFallMix = next;
+    return next;
+}
+/**
+ * Air loop frame for an airborne token: `Idle Hover` and the `Falling` loop share `blend` and the phase clock,
+ * and are cross-faded by `token._ssFallMix` so toggling flight mid-air never pops the token's pose.
+ */
+function _computeAirLoopFrame(token, blend, phase, gridSize, tokenSize) {
+    const mix = Math.max(0, Math.min(1, Number(token?._ssFallMix) || 0));
+    if (mix <= 0.001)
+        return computeIdleHoverFrame(blend, phase, { gridSize, tokenSize, verticalBoost: 0 });
+    const fall = computeFallingLoopFrame(blend, phase, { gridSize, tokenSize, elevation: _getTokenVisualElevation(token) });
+    if (mix >= 0.999)
+        return fall;
+    const hover = computeIdleHoverFrame(blend, phase, { gridSize, tokenSize, verticalBoost: 0 });
+    return _lerpJumpFrame(hover, fall, _smootherstep(mix));
+}
+/**
+ * Pending visual falling state after an in-place movement-action toggle (`fly` ↔ ground), used until the
+ * `falling` ActiveEffect round-trip lands. Returns `null` once the status is authoritative again.
+ */
+function _getFallAnticipation(token) {
+    const pending = token?._ssFallAnticipate;
+    if (!pending)
+        return null;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now > Number(pending.until) || isTokenFalling(token) === Boolean(pending.falling)) {
+        token._ssFallAnticipate = null;
+        return null;
+    }
+    return Boolean(pending.falling);
+}
 function _tickHoverTokens() {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // Clamp timestep `dtSec <= 0.025` (25 ms) so a heavy synchronous `updateToken` frame in Foundry v14
     // (`initializeSources` + `canvas.perception` vision/lighting rebuild) never jumps `vf.u` ahead by 5–6 frames.
     const rawElapsedMs = _lastHoverTickMs ? (now - _lastHoverTickMs) : 16.67;
     const effectiveElapsedMs = rawElapsedMs < 2.0 ? 16.67 : rawElapsedMs;
-    const dtSec = Math.min(0.025, Math.max(0.004, effectiveElapsedMs * 0.001));
+    const realDtSec = Math.min(0.025, Math.max(0.004, effectiveElapsedMs * 0.001));
+    // Token visuals (altitude glide, hover bob, jumps, falls) follow global time dilation;
+    // the observer/camera pass below keeps `realDtSec` so the view stays responsive in slow-mo.
+    const dtSec = realDtSec * getTimeScale();
     _lastHoverTickMs = now;
     const grid = globalThis.canvas?.grid?.size ?? 100;
     // 1) Smoothly interpolate visual elevation across all tokens changing altitude (`_elevAnimatingTokens`),
@@ -5289,7 +6949,7 @@ function _tickHoverTokens() {
         obsStillMoving = true;
     }
     else {
-        const steppedObs = _stepElevationValue(_currentObserverElevation, _targetObserverElevation, dtSec);
+        const steppedObs = _stepElevationValue(_currentObserverElevation, _targetObserverElevation, realDtSec);
         if (steppedObs.value !== _currentObserverElevation) {
             _currentObserverElevation = steppedObs.value;
             obsChangedThisTick = true;
@@ -5327,8 +6987,27 @@ function _tickHoverTokens() {
         }
         if (plunge) {
             plunge.elapsed = (Number(plunge.elapsed) || 0) + dtSec * 1000;
-            const durMs = Math.max(120, Number(plunge.durationMs) || 700);
-            const u = Math.max(0, Math.min(1, plunge.elapsed / durMs));
+            let durMs = Math.max(120, Number(plunge.durationMs) || 700);
+            let u = Math.max(0, Math.min(1, plunge.elapsed / durMs));
+            // Parkour roll latch: holding `W` before ground impact (`u < FALL_IMPACT_T`) switches
+            // Phase 2 seamlessly into a 360° landing roll while preserving exact free-fall progress `tFall`.
+            if (!plunge.landingRoll &&
+                plunge.allowMidAirRollLatch !== false &&
+                u < FALL_IMPACT_T &&
+                token.controlled &&
+                isLandingRollKeyHeld()) {
+                const tFall = u / FALL_IMPACT_T;
+                const dropSpan = plunge.fromElevation - plunge.toElevation;
+                plunge.landingRoll = true;
+                plunge.rollDir = _resolveLandingRollDir(token, plunge.dx);
+                const nextDur = computeFallDurationMs(dropSpan, plunge.gridDistance, undefined, { landingRoll: true });
+                const nextImpactT = computeFallImpactT(dropSpan, plunge.gridDistance, { landingRoll: true });
+                plunge.durationMs = nextDur;
+                plunge.elapsed = tFall * nextImpactT * nextDur;
+                durMs = nextDur;
+                u = Math.max(0, Math.min(1, plunge.elapsed / durMs));
+                _broadcastLandingRoll(token, plunge.rollDir);
+            }
             const frame = computeFallPlungeFrame(u, {
                 fromElevation: plunge.fromElevation,
                 toElevation: plunge.toElevation,
@@ -5339,7 +7018,9 @@ function _tickHoverTokens() {
                 startOffsetY: plunge.startOffsetY,
                 startTilt: plunge.startTilt,
                 startScaleX: plunge.startScaleX,
-                startScaleY: plunge.startScaleY
+                startScaleY: plunge.startScaleY,
+                landingRoll: Boolean(plunge.landingRoll),
+                rollDir: plunge.rollDir ?? 1
             });
             token._ssVisualElevation = frame.visualElevation;
             token._ssHoverBlend = Math.max(0, 1 - frame.fallProgress);
@@ -5364,8 +7045,20 @@ function _tickHoverTokens() {
                 triggerWildCanvasSplash(token, {
                     elevation: plunge.toElevation,
                     phase: 'land',
-                    scale: 1.25
+                    scale: plunge.landingRoll ? 0.85 : 1.25
                 });
+            }
+            if (plunge.landingRoll && !plunge._rollDustFired && frame.fallProgress >= 0.99) {
+                const rollImpactT = computeFallImpactT(plunge.fromElevation - plunge.toElevation, plunge.gridDistance, { landingRoll: true });
+                const tRoll = (u - rollImpactT) / Math.max(1e-4, 1 - rollImpactT);
+                if (tRoll >= 0.45 && tRoll < 0.88) {
+                    plunge._rollDustFired = true;
+                    triggerWildCanvasSplash(token, {
+                        elevation: plunge.toElevation,
+                        phase: 'land',
+                        scale: 0.55
+                    });
+                }
             }
             if (token === obsTok) {
                 if (Math.abs(_currentObserverElevation - frame.visualElevation) > 1e-7) {
@@ -5384,6 +7077,7 @@ function _tickHoverTokens() {
                     token._ssHoverBlend = 1;
                     token._ssHoverTarget = 1;
                     token._ssWasFalling = stillFalling;
+                    token._ssFallMix = stillFalling ? 1 : 0;
                 }
                 else {
                     const savedElev = rawElev;
@@ -5466,6 +7160,7 @@ function _tickHoverTokens() {
                     token._ssHoverTarget = 1;
                     token._ssHoverPhase = 0;
                     token._ssWasFalling = true;
+                    token._ssFallMix = 1;
                     const nextFallFrame = computeFallingLoopFrame(1, 0, {
                         gridSize: grid,
                         tokenSize,
@@ -5485,6 +7180,7 @@ function _tickHoverTokens() {
                     token._ssHoverTarget = 1;
                     token._ssHoverPhase = 0;
                     token._ssWasFalling = false;
+                    token._ssFallMix = 0;
                 }
                 else {
                     const savedElev = rawElev;
@@ -5508,29 +7204,30 @@ function _tickHoverTokens() {
             }
         }
         // 2b) Continuous free-fall animation while the `Falling` status (`statusId: "falling"`) is active
+        //     (or while an in-place `fly` ↔ ground action toggle still awaits its `falling` ActiveEffect round-trip)
         const landedSuppressFall = _isLandedPlungeSuppressed(token, rawElev);
         if (landedSuppressFall && !isTokenFalling(token)) {
             token._ssLandedPlungeElev = undefined;
         }
-        const isFallingNow = !landedSuppressFall && getTokenMovementSetting('fall') && isTokenFalling(token) && !token.document?.hidden;
+        const anticipatedFall = _getFallAnticipation(token);
+        const logicalFallingNow = anticipatedFall ?? isTokenFalling(token);
+        const isFallingNow = !landedSuppressFall && getTokenMovementSetting('fall') && logicalFallingNow && !token.document?.hidden;
         if (isFallingNow) {
             token._ssWasFalling = true;
             token._ssHoverTarget = 1;
+            let blend = Number(token._ssHoverBlend) || 0;
+            // Mid-air `Idle Hover` -> `Falling` cross-fades; a fall started from the ground snaps straight into the loop
+            const mix = _stepAirLoopMix(token, 1, dtSec, blend <= 0.001);
             if (token._ssHoverPhase == null)
                 token._ssHoverPhase = _tokenPhaseOffset(token);
-            token._ssHoverPhase = (token._ssHoverPhase + dtSec * 1.90) % (Math.PI * 200);
-            let blend = Number(token._ssHoverBlend) || 0;
+            token._ssHoverPhase = (token._ssHoverPhase + dtSec * _airLoopPhaseRate(mix)) % (Math.PI * 200);
             const rate = dtSec / 0.22;
             if (blend < 1)
                 blend = Math.min(1, blend + rate);
             token._ssHoverBlend = blend;
             token._ssVerticalFlight = null;
             token._ssFlyDecel = null;
-            const fallFrame = computeFallingLoopFrame(blend, token._ssHoverPhase, {
-                gridSize: grid,
-                tokenSize,
-                elevation: _getTokenVisualElevation(token)
-            });
+            const fallFrame = _computeAirLoopFrame(token, blend, token._ssHoverPhase, grid, tokenSize);
             token._ssJumpState = {
                 ...fallFrame,
                 baseScaleX,
@@ -5544,9 +7241,19 @@ function _tickHoverTokens() {
         // IMPORTANT: Do NOT check `token.visible` in `wantFly`!
         // In Foundry VTT v14, `PlaceableObject#draw()` temporarily sets `this.visible = false` BEFORE `Hooks.callAll("drawToken")`
         // and across `await this._draw()`. Checking `token.visible` would trigger a bogus landing on every mid-air token redraw!
-        const wantFly = isTokenInFlyMode(token) && !token.document?.hidden;
+        // A pending `fly` selection (`anticipatedFall === false`) keeps the token aloft while `falling` is still being removed.
+        const wantFly = anticipatedFall === false
+            ? (getTokenMovementSetting('fly') && !token.document?.hidden)
+            : (isTokenInFlyMode(token) && !token.document?.hidden);
+        const wantSwim = !wantFly && isTokenInSwimMode(token) && !token.document?.hidden;
+        if (wantFly) {
+            token._ssSwimBlend = 0;
+            token._ssSwimTarget = 0;
+            token._ssSwimDecel = null;
+            token._ssSwimHoldUntil = 0;
+        }
         const walkSettle = token._ssWalkSettle;
-        if (walkSettle && !wantFly) {
+        if (walkSettle && !wantFly && !wantSwim) {
             walkSettle.elapsed = (Number(walkSettle.elapsed) || 0) + dtSec;
             const durSec = Math.max(0.05, Number(walkSettle.duration) || 0.14);
             const tSettle = Math.min(1, walkSettle.elapsed / durSec);
@@ -5568,11 +7275,13 @@ function _tickHoverTokens() {
                 offsetX: (Number(st.offsetX) || 0) * decay,
                 offsetY: (Number(st.offsetY) || 0) * decay,
                 steadyLiftY: (Number(st.steadyLiftY) || 0) * decay,
+                steadyScale: 1,
                 scaleX: 1 + ((Number(st.scaleX) || 1) - 1) * decay,
                 scaleY: 1 + ((Number(st.scaleY) || 1) - 1) * decay,
                 tiltAngle: (Number(st.tiltAngle) || 0) * decay,
                 shadowScale: 1 + ((Number(st.shadowScale) || 1) - 1) * decay,
-                shadowAlpha: (Number(st.shadowAlpha) || 0) * decay
+                shadowAlpha: (Number(st.shadowAlpha) || 0) * decay,
+                no3DLift: Boolean(st.no3DLift)
             };
             token._ssJumpState = {
                 ...settledFrame,
@@ -5584,8 +7293,58 @@ function _tickHoverTokens() {
             applyJumpStateToToken(token);
             continue;
         }
-        if (walkSettle && wantFly) {
+        if (walkSettle && (wantFly || wantSwim)) {
             token._ssWalkSettle = null;
+        }
+        // 2c) Continuous `Idle Swim` water bobbing when in swimming mode (`movementAction: 'swim'` or `swimming` status)
+        //     and not hovering/falling in mid-air
+        const curHoverBlend = Number(token._ssHoverBlend) || 0;
+        const curSwimBlend = Number(token._ssSwimBlend) || 0;
+        if (!wantFly && curHoverBlend <= 0.001 && (wantSwim || curSwimBlend > 0.001)) {
+            if (wantSwim && token._ssSwimHoldUntil && now < Number(token._ssSwimHoldUntil)) {
+                continue;
+            }
+            token._ssSwimHoldUntil = 0;
+            const sTarget = wantSwim ? 1 : 0;
+            token._ssSwimTarget = sTarget;
+            let sBlend = curSwimBlend;
+            if (token._ssSwimPhase == null)
+                token._ssSwimPhase = _tokenPhaseOffset(token);
+            token._ssSwimPhase = (token._ssSwimPhase + dtSec) % (Math.PI * 200);
+            const sRate = dtSec / (sTarget > sBlend ? 0.36 : 0.32);
+            if (sBlend < sTarget)
+                sBlend = Math.min(sTarget, sBlend + sRate);
+            else if (sBlend > sTarget)
+                sBlend = Math.max(sTarget, sBlend - sRate);
+            token._ssSwimBlend = sBlend;
+            if (sBlend <= 0.001 && sTarget === 0) {
+                const savedElev = token._ssLastElevation;
+                clearJumpStateForToken(token);
+                token._ssLastElevation = savedElev;
+                continue;
+            }
+            const swimFrame = computeIdleSwimFrame(sBlend, token._ssSwimPhase, { gridSize: grid, tokenSize });
+            const sDecel = token._ssSwimDecel;
+            if (sDecel && sDecel.duration > 0) {
+                sDecel.elapsed = (Number(sDecel.elapsed) || 0) + dtSec;
+                const tDecel = Math.min(1, sDecel.elapsed / sDecel.duration);
+                const decay = 1 - _smootherstep(tDecel);
+                swimFrame.offsetX = (swimFrame.offsetX || 0) + (sDecel.offsetX || 0) * decay;
+                swimFrame.offsetY = (swimFrame.offsetY || 0) + (sDecel.offsetY || 0) * decay;
+                swimFrame.tiltAngle = (swimFrame.tiltAngle || 0) + (sDecel.tilt || 0) * decay;
+                swimFrame.scaleX = (swimFrame.scaleX || 1) + ((sDecel.scaleX || 1) - 1) * decay;
+                swimFrame.scaleY = (swimFrame.scaleY || 1) + ((sDecel.scaleY || 1) - 1) * decay;
+                if (tDecel >= 1)
+                    token._ssSwimDecel = null;
+            }
+            token._ssJumpState = {
+                ...swimFrame,
+                baseScaleX,
+                baseScaleY
+            };
+            _activeJumpTokens.add(token);
+            applyJumpStateToToken(token);
+            continue;
         }
         if (wantFly && token._ssFlyHoldUntil && now < Number(token._ssFlyHoldUntil)) {
             continue;
@@ -5593,10 +7352,12 @@ function _tickHoverTokens() {
         token._ssFlyHoldUntil = 0;
         const target = wantFly ? 1 : 0;
         token._ssHoverTarget = target;
+        let blend = Number(token._ssHoverBlend) || 0;
+        // Mid-air `Falling` -> `Idle Hover` cross-fades; a takeoff from the ground snaps straight into hover
+        const mix = _stepAirLoopMix(token, 0, dtSec, blend <= 0.001);
         if (token._ssHoverPhase == null)
             token._ssHoverPhase = _tokenPhaseOffset(token);
-        token._ssHoverPhase = (token._ssHoverPhase + dtSec * 2.35) % (Math.PI * 200);
-        let blend = Number(token._ssHoverBlend) || 0;
+        token._ssHoverPhase = (token._ssHoverPhase + dtSec * _airLoopPhaseRate(mix)) % (Math.PI * 200);
         const rate = dtSec / (target > blend ? 0.44 : 0.38);
         if (blend < target)
             blend = Math.min(target, blend + rate);
@@ -5610,7 +7371,7 @@ function _tickHoverTokens() {
             token._ssLastElevation = savedElev;
             continue;
         }
-        const frame = computeIdleHoverFrame(blend, token._ssHoverPhase, { gridSize: grid, tokenSize, verticalBoost: 0 });
+        const frame = _computeAirLoopFrame(token, blend, token._ssHoverPhase, grid, tokenSize);
         // When WASD flight ends right after key release, smoothly finish inertial braking and bank recovery
         const decel = token._ssFlyDecel;
         if (decel && decel.duration > 0) {
@@ -5643,7 +7404,7 @@ function _tickHoverTokens() {
     if (obsChangedThisTick) {
         _updateSceneCameraAndDepthOfField(_currentObserverElevation, true, obsStillMoving || hasAirborneCamBefore);
     }
-    const camStep = _stepAirborneCameraTarget(dtSec, obsStillMoving);
+    const camStep = _stepAirborneCameraTarget(realDtSec, obsStillMoving);
     const anyCamStillMoving = obsStillMoving || camStep.stillMoving;
     if (obsChangedThisTick || camStep.moved) {
         _updateSceneTokensPerspective(false, anyCamStillMoving);
@@ -5728,16 +7489,19 @@ export function syncTokenFlyHover(token, changed, options) {
     const elevDrop = Math.max(0, prevElev - curElev);
     const elevGain = Math.max(0, curElev - prevElev);
     const hasLandingSurface = _isSupportedAtElevation(token, curElev, undefined, undefined, curLevel);
+    const activePlungeAtTarget = Boolean(token._ssFallPlunge &&
+        Math.abs((Number(token._ssFallPlunge.toElevation) || 0) - curElev) <= 0.05);
     if (Number.isFinite(token._ssLandedPlungeElev)) {
         if (!hasLandingSurface ||
             Math.abs(curElev - Number(token._ssLandedPlungeElev)) > 0.05 ||
             elevGain > 0.5 ||
-            elevDrop > 0.5) {
+            (!activePlungeAtTarget && elevDrop > 0.5)) {
             token._ssLandedPlungeElev = undefined;
         }
     }
     const suppressStaleFalling = _isLandedPlungeSuppressed(token, curElev, hasLandingSurface);
-    if (suppressStaleFalling && !isFallingLogical) {
+    const justClearedLandedFalling = suppressStaleFalling && !isFallingLogical;
+    if (justClearedLandedFalling) {
         token._ssLandedPlungeElev = undefined;
     }
     const effectiveFallingLogical = isFallingLogical && !suppressStaleFalling;
@@ -5754,10 +7518,11 @@ export function syncTokenFlyHover(token, changed, options) {
     //    - explicit fall invocation via `plummet()` / `options.dnd5e.fall.distance` / `action: 'fall'`;
     //    - falling token descending ALL THE WAY onto a solid surface (`hasLandingSurface === true` — never fires on mid-air `Q` steps!);
     //    - `Falling` status removed while already resting on a solid surface (`hasLandingSurface && wasFalling && !isFallingNow`).
-    const shouldStartPlunge = fallAnimEnabled && !token._ssFallPlunge && !token._ssActiveMoveAnim && hasTicker && ((isExplicitFallOpt && (elevDrop > 0.5 || dndFallDist > 0)) ||
+    const shouldStartPlunge = fallAnimEnabled && !token._ssFallPlunge && hasTicker && ((isExplicitFallOpt && (elevDrop > 0.5 || dndFallDist > 0)) ||
         (hasLandingSurface && elevDrop > 0.5 && (isFallingNow || wasFalling)) ||
-        (hasLandingSurface && wasFalling && !isFallingNow && !_isLogicalTokenInFlyMode(token)));
+        (!token._ssActiveMoveAnim && !justClearedLandedFalling && hasLandingSurface && wasFalling && !isFallingNow && !_isLogicalTokenInFlyMode(token)));
     if (shouldStartPlunge) {
+        token._ssActiveMoveAnim = false;
         const grid = globalThis.canvas?.grid?.size ?? 100;
         const wGrids = Math.abs(token.document?.width ?? 1);
         const hGrids = Math.abs(token.document?.height ?? 1);
@@ -5771,7 +7536,31 @@ export function syncTokenFlyHover(token, changed, options) {
                     ? Math.max(curElev + gridDistance, Number(token._ssVisualElevation))
                     : (curElev + gridDistance * 2)));
         const toElevation = curElev;
-        const durationMs = computeFallDurationMs(fromElevation - toElevation, gridDistance);
+        const remoteRollDir = _consumeRemoteLandingRoll(token);
+        const localRollHeld = Boolean(token.controlled && isLandingRollKeyHeld());
+        const explicitRoll = options?.landingRoll;
+        const landingRoll = explicitRoll === true
+            ? true
+            : (explicitRoll === false ? false : (remoteRollDir !== null || localRollHeld));
+        let plungeDx = 0;
+        let plungeDy = 0;
+        if (changed && ('x' in changed || 'y' in changed)) {
+            const movEntry = options?._movement?.[token.document?.id];
+            if (movEntry?.origin && movEntry?.destination) {
+                plungeDx = (Number(movEntry.destination.x) || 0) - (Number(movEntry.origin.x) || 0);
+                plungeDy = (Number(movEntry.destination.y) || 0) - (Number(movEntry.origin.y) || 0);
+            }
+            else {
+                const curX = Number(token.x ?? token.document?.x ?? 0);
+                const curY = Number(token.y ?? token.document?.y ?? 0);
+                plungeDx = ('x' in changed) ? (Number(changed.x) - curX) : 0;
+                plungeDy = ('y' in changed) ? (Number(changed.y) - curY) : 0;
+            }
+        }
+        const rollDir = Number.isFinite(Number(options?.rollDir)) && Number(options?.rollDir) !== 0
+            ? (Number(options.rollDir) < 0 ? -1 : 1)
+            : (remoteRollDir !== null ? remoteRollDir : _resolveLandingRollDir(token, plungeDx));
+        const durationMs = computeFallDurationMs(fromElevation - toElevation, gridDistance, undefined, { landingRoll });
         const startOffsetX = Number(token._ssJumpState?.offsetX) || 0;
         const startOffsetY = Number(token._ssJumpState?.offsetY) || 0;
         const startTilt = Number(token._ssJumpState?.tiltAngle) || 0;
@@ -5785,12 +7574,20 @@ export function syncTokenFlyHover(token, changed, options) {
             gridSize: grid,
             tokenSize,
             gridDistance,
+            dx: plungeDx,
+            dy: plungeDy,
             startOffsetX,
             startOffsetY,
             startTilt,
             startScaleX,
-            startScaleY
+            startScaleY,
+            landingRoll,
+            rollDir,
+            allowMidAirRollLatch: explicitRoll !== false
         };
+        if (landingRoll && localRollHeld && remoteRollDir === null) {
+            _broadcastLandingRoll(token, rollDir);
+        }
         token._ssAirJump = null;
         token._ssWasFalling = isFallingNow;
         if (hasLandingSurface || isExplicitFallOpt) {
@@ -5842,13 +7639,44 @@ export function syncTokenFlyHover(token, changed, options) {
     const isTeleportOpt = _isTeleportOperation(options, undefined, token.document?.id) || Boolean(optActStr && TELEPORT_ACTION_RE.test(optActStr));
     const isClimbOrStairs = options?.jump !== true && (levelChanged ||
         isClimbActionName(optActStr || docActStr) ||
+        isBurrowActionName(optActStr || docActStr) ||
+        isSwimActionName(optActStr || docActStr) ||
+        isCrawlActionName(optActStr || docActStr) ||
+        isTokenProne(token) ||
         isTokenInLevelChangeRegion(token));
     const wasSupportedAtOrigin = _isSupportedAtElevation(token, prevElev, undefined, undefined, prevLevel);
     const hasActiveGroundedJump = Boolean(token._ssAirJump?.startedGrounded) &&
         (Number(token._ssAirJump?.elapsed) || 0) < (Number(token._ssAirJump?.durationMs) || 500) * AIR_JUMP_APEX_T;
+    const hasSameAirJumpTarget = Boolean(token._ssAirJump &&
+        (!changed || !('elevation' in changed) || Math.abs((Number(token._ssAirJump.toElevation) || 0) - curElev) <= 0.05));
+    // In-place vertical air-jump (`_ssAirJump`) is strictly for purely vertical steps (`distXY < 4`).
+    // Horizontal+vertical steps (e.g. holding `W` while pressing `E`) are animated by `attachJumpAnimationToContext`
+    // (`isJumpAnimationSegment`), even when `Hooks.on('updateToken')` fires before the chained `_prepareAnimation`.
+    let isHorizontalAnimatedStep = false;
+    if (changed && ('x' in changed || 'y' in changed) && options?.animate !== false) {
+        const movEntry = options?._movement?.[token.document?.id];
+        let distXY = 0;
+        if (movEntry?.origin && movEntry?.destination) {
+            distXY = Math.hypot((Number(movEntry.destination.x) || 0) - (Number(movEntry.origin.x) || 0), (Number(movEntry.destination.y) || 0) - (Number(movEntry.origin.y) || 0));
+        }
+        else {
+            const curPosX = Number(token.x ?? token.document?.x ?? 0);
+            const curPosY = Number(token.y ?? token.document?.y ?? 0);
+            const tgtPosX = ('x' in changed) ? Number(changed.x) : curPosX;
+            const tgtPosY = ('y' in changed) ? Number(changed.y) : curPosY;
+            distXY = Math.hypot(tgtPosX - curPosX, tgtPosY - curPosY);
+            if (distXY < 4 && (token._animation || token.movementAnimationPromise)) {
+                distXY = 4;
+            }
+        }
+        if (distXY >= 4)
+            isHorizontalAnimatedStep = true;
+    }
     const canLaunchAirJump = options?.jump === true || wasSupportedAtOrigin || hasActiveGroundedJump;
     const shouldStartAirJump = Boolean(jumpAnimEnabled &&
         !token._ssActiveMoveAnim &&
+        !hasSameAirJumpTarget &&
+        !isHorizontalAnimatedStep &&
         hasTicker &&
         !token.document?.hidden &&
         !isFallingLogical &&
@@ -5972,6 +7800,10 @@ export function syncTokenFlyHover(token, changed, options) {
     if (isFallingNow) {
         token._ssWasFalling = true;
         const prevBlend = Number(token._ssHoverBlend) || 0;
+        // Entering from the ground snaps into the falling pose; leaving `Idle Hover` mid-air cross-fades in `_tickHoverTokens`
+        if (prevBlend <= 0.001 || !Number.isFinite(token._ssFallMix)) {
+            token._ssFallMix = (prevBlend <= 0.001 || wasFalling) ? 1 : 0;
+        }
         if (token._ssActiveMoveAnim && hasTicker) {
             // Take over immediately from any grounded walk step as soon as the Falling effect appears
             token._ssActiveMoveAnim = false;
@@ -6007,11 +7839,7 @@ export function syncTokenFlyHover(token, changed, options) {
             const { x: baseScaleX, y: baseScaleY } = _resolveBaseScale(token);
             if (token._ssHoverPhase == null)
                 token._ssHoverPhase = _tokenPhaseOffset(token);
-            const frame = computeFallingLoopFrame(token._ssHoverBlend, token._ssHoverPhase, {
-                gridSize: grid,
-                tokenSize,
-                elevation: _getTokenVisualElevation(token)
-            });
+            const frame = _computeAirLoopFrame(token, token._ssHoverBlend, token._ssHoverPhase, grid, tokenSize);
             token._ssJumpState = {
                 ...frame,
                 baseScaleX,
@@ -6067,7 +7895,10 @@ export function syncTokenFlyHover(token, changed, options) {
             const { x: baseScaleX, y: baseScaleY } = _resolveBaseScale(token);
             if (token._ssHoverPhase == null)
                 token._ssHoverPhase = _tokenPhaseOffset(token);
-            const frame = computeIdleHoverFrame(token._ssHoverBlend, token._ssHoverPhase, { gridSize: grid, tokenSize, verticalBoost: 0 });
+            // Keep a running `Falling` -> `Idle Hover` cross-fade; a fresh takeoff starts from pure hover
+            if (prevBlend <= 0.001 || !Number.isFinite(token._ssFallMix))
+                token._ssFallMix = 0;
+            const frame = _computeAirLoopFrame(token, token._ssHoverBlend, token._ssHoverPhase, grid, tokenSize);
             token._ssJumpState = {
                 ...frame,
                 baseScaleX,
@@ -6078,9 +7909,44 @@ export function syncTokenFlyHover(token, changed, options) {
         }
         return true;
     }
-    if (_hoveringTokens.has(token) || (token._ssHoverBlend ?? 0) > 0) {
+    const inSwim = !inFly && isTokenInSwimMode(token) && !token.document?.hidden;
+    if (inSwim) {
         token._ssVerticalFlight = null;
         token._ssHoverTarget = 0;
+        token._ssSwimTarget = 1;
+        const prevSwimBlend = Number(token._ssSwimBlend) || 0;
+        if (!token._ssActiveMoveAnim && !changed && !hadLastElev && prevSwimBlend <= 0.001) {
+            token._ssSwimBlend = 1;
+        }
+        if (token._ssSwimPhase == null)
+            token._ssSwimPhase = _tokenPhaseOffset(token);
+        if (hasTicker) {
+            if (_hoverTickerAttached)
+                _lastHoverTickMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            _hoveringTokens.add(token);
+            _ensureHoverTicker();
+        }
+        if (!token._ssActiveMoveAnim && (token._ssSwimBlend ?? 0) > 0 && (token._ssHoverBlend ?? 0) <= 0.001) {
+            const grid = globalThis.canvas?.grid?.size ?? 100;
+            const wGrids = Math.abs(token.document?.width ?? 1);
+            const hGrids = Math.abs(token.document?.height ?? 1);
+            const tokenSize = Math.max(wGrids, hGrids) * grid;
+            const { x: baseScaleX, y: baseScaleY } = _resolveBaseScale(token);
+            const frame = computeIdleSwimFrame(token._ssSwimBlend, token._ssSwimPhase, { gridSize: grid, tokenSize });
+            token._ssJumpState = {
+                ...frame,
+                baseScaleX,
+                baseScaleY
+            };
+            _activeJumpTokens.add(token);
+            applyJumpStateToToken(token);
+        }
+        return true;
+    }
+    if (_hoveringTokens.has(token) || (token._ssHoverBlend ?? 0) > 0 || (token._ssSwimBlend ?? 0) > 0) {
+        token._ssVerticalFlight = null;
+        token._ssHoverTarget = 0;
+        token._ssSwimTarget = 0;
         if (hasTicker) {
             if (_hoverTickerAttached)
                 _lastHoverTickMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -6101,6 +7967,7 @@ export function syncTokenFlyHover(token, changed, options) {
 /** Tear down all active jumps, hover loops, and elevation perspective states (on `canvasTearDown`). */
 export function clearAllJumpAnimations() {
     _stopHoverTicker();
+    _destroyBurrowDebris();
     const baseElev = getViewedLevelBaseElevation();
     _currentObserverElevation = baseElev;
     _targetObserverElevation = baseElev;
@@ -6111,6 +7978,7 @@ export function clearAllJumpAnimations() {
     _primaryObserverToken = null;
     _observerElevationOverride = null;
     _clearAllDofFilters();
+    _destroyBurrowDebris();
     _elevAnimatingTokens.clear();
     for (const token of Array.from(_hoveringTokens)) {
         clearJumpStateForToken(token, { destroyShadow: true });
@@ -6126,7 +7994,8 @@ export function clearAllJumpAnimations() {
     _perspectiveTokens.clear();
 }
 /**
- * Attach jump (`jump`), flight (`fly` / `hover`), or walk (`walk`) lifecycle hooks onto `Token#_prepareAnimation`'s `context`.
+ * Attach jump (`jump`), flight (`fly` / `hover`), burrow (`burrow`), swim (`swim`),
+ * climb (`climb`), crawl (`crawl` / `prone`), or walk (`walk`) lifecycle hooks onto `Token#_prepareAnimation`'s `context`.
  */
 export function attachJumpAnimationToContext(token, from, changes, context, options = {}) {
     if (!token || token.isPreview || !context || context._ssJumpAttached)
@@ -6135,8 +8004,12 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
     const isFall = hasActivePlunge || isFallAnimationSegment(token, from, changes, options);
     const isJump = !isFall && isJumpAnimationSegment(token, from, changes, options);
     const isFly = !isFall && !isJump && isFlyAnimationSegment(token, from, changes, options);
-    const isWalk = !isFall && !isJump && !isFly && isWalkAnimationSegment(token, from, changes, options);
-    if (!isFall && !isJump && !isFly && !isWalk)
+    const isBurrow = !isFall && !isJump && !isFly && isBurrowAnimationSegment(token, from, changes, options);
+    const isSwim = !isFall && !isJump && !isFly && !isBurrow && isSwimAnimationSegment(token, from, changes, options);
+    const isClimb = !isFall && !isJump && !isFly && !isBurrow && !isSwim && isClimbAnimationSegment(token, from, changes, options);
+    const isCrawl = !isFall && !isJump && !isFly && !isBurrow && !isSwim && !isClimb && isCrawlAnimationSegment(token, from, changes, options);
+    const isWalk = !isFall && !isJump && !isFly && !isBurrow && !isSwim && !isClimb && !isCrawl && isWalkAnimationSegment(token, from, changes, options);
+    if (!isFall && !isJump && !isFly && !isBurrow && !isSwim && !isClimb && !isCrawl && !isWalk)
         return false;
     const x0 = Number(from?.x ?? token.document?.x ?? 0);
     const y0 = Number(from?.y ?? token.document?.y ?? 0);
@@ -6173,6 +8046,13 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
         if (isFallPlunge && !token._ssFallPlunge) {
             token._ssPrevAnimElevation = fromElev;
             syncTokenFlyHover(token, { ...changes, elevation: toElev }, options);
+        }
+        else if (token._ssFallPlunge) {
+            token._ssPrevAnimElevation = undefined;
+            if (distXY >= 4 && !token._ssFallPlunge.dx && !token._ssFallPlunge.dy) {
+                token._ssFallPlunge.dx = dx;
+                token._ssFallPlunge.dy = dy;
+            }
         }
         else if (!token._ssFallPlunge && isTokenFalling(token)) {
             if (Math.abs(fromElev - toElev) > 0.05) {
@@ -6213,6 +8093,8 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
     }
     token._ssWalkSettle = null;
     token._ssFlyHoldUntil = 0;
+    token._ssSwimHoldUntil = 0;
+    token._ssSwimDecel = null;
     token._ssActiveMoveAnim = true;
     token._ssMoveTrackU = 0;
     token._ssMoveAnimDurMs = Number(context?.duration) || undefined;
@@ -6228,6 +8110,9 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
     const fallStartScaleX = Number(token._ssJumpState?.scaleX) || 1;
     const fallStartScaleY = Number(token._ssJumpState?.scaleY) || 1;
     const fallBasePhase = Number(token._ssHoverPhase) || 0;
+    const fallLandingRoll = isFallPlunge && (options?.landingRoll === true ||
+        (options?.landingRoll !== false && Boolean(token.controlled && isLandingRollKeyHeld())));
+    const fallRollDir = _resolveLandingRollDir(token, dx);
     let startHover = 0;
     let startLiftOffset = 0;
     let startSpeed = 0;
@@ -6235,10 +8120,15 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
     let stepParity = 1;
     let stepPhaseOffset = 0;
     let startLean = undefined;
-    const isKbMove = (isFly || isWalk) && isKeyboardMovement(token, options);
+    const isGroundStride = isWalk || isCrawl || isClimb || isSwim || isBurrow;
+    const strideMode = isBurrow
+        ? 'burrow'
+        : (isSwim ? 'swim' : (isClimb ? 'climb' : (isCrawl ? 'crawl' : 'walk')));
+    const isKbMove = (isFly || isGroundStride) && isKeyboardMovement(token, options);
     const nowStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const prevEndAgeMs = token._ssWalkLastEndMs ? Math.max(0, nowStartMs - Number(token._ssWalkLastEndMs)) : Infinity;
-    const walkRampCells = 0.16;
+    const strideRampCells = isSwim ? 0.28 : (isBurrow ? 0.24 : (isCrawl ? 0.22 : (isClimb ? 0.20 : 0.16)));
+    const startSwim = isSwim ? Math.max(0, Math.min(1, Number(token._ssSwimBlend) || (isTokenInSwimMode(token) ? 1 : 0))) : 0;
     const flyMaxBankDeg = distXY >= 4 ? 5.8 : 0;
     if (isFly) {
         const prevBlend = Number(token._ssHoverBlend);
@@ -6260,9 +8150,10 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
         }
         token._ssFlyDecel = null;
     }
-    else if (isWalk) {
+    else if (isGroundStride) {
         const prevWalkCruise = Number(token._ssWalkCruiseSpeed) || 0;
-        const isFreshContinuation = prevWalkCruise > 0.05 && (prevEndAgeMs <= 240 || isKbMove);
+        const sameMode = !token._ssWalkMode || token._ssWalkMode === strideMode;
+        const isFreshContinuation = sameMode && prevWalkCruise > 0.05 && (prevEndAgeMs <= 240 || isKbMove);
         if (isFreshContinuation) {
             // Preserve step parity & continuous phase seamlessly across WASD / chained waypoint boundaries
             stepParity = (token._ssWalkStepParity === -1) ? -1 : 1;
@@ -6279,6 +8170,7 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
             stepPhaseOffset = 0;
             startLean = undefined;
         }
+        token._ssWalkMode = strideMode;
     }
     let releaseU = -1;
     let releaseProgress = 0;
@@ -6294,12 +8186,16 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
     const initHasChain = Array.isArray(context.chain) && context.chain.length > 0;
     let sawChainedNext = initHasChain;
     let wasContinual = initHasChain || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight));
-    let isWalkContinuous = isWalk && (startSpeed > 0.05 || wasContinual);
+    let isWalkContinuous = isGroundStride && (startSpeed > 0.05 || wasContinual);
     const { x: initBaseX, y: initBaseY } = _resolveBaseScale(token);
     // Initialize the starting frame synchronously (without pushing onto `context.preAnimate`,
     // avoiding an extra async `wait = Promise.all(...)` microtask inside `CanvasAnimation.animate`)
+    const strideFrameFn = isBurrow
+        ? computeBurrowFrame
+        : (isClimb ? computeClimbFrame : (isCrawl ? computeCrawlFrame : computeWalkFrame));
     if (token.mesh && !token.mesh.destroyed) {
         const initEndHover = isFly && isTokenInFlyMode(token, toElev, destLevel) ? 1 : 0;
+        const initEndSwim = isSwim && isTokenInSwimMode(token) ? 1 : 0;
         const initEndSpeed = wasContinual ? 1 : 0;
         const initFrame = isFall
             ? (isFallPlunge
@@ -6315,7 +8211,9 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                     startOffsetY: fallStartOffsetY,
                     startTilt: fallStartTilt,
                     startScaleX: fallStartScaleX,
-                    startScaleY: fallStartScaleY
+                    startScaleY: fallStartScaleY,
+                    landingRoll: fallLandingRoll,
+                    rollDir: fallRollDir
                 })
                 : computeFallingLoopFrame(Number(token._ssHoverBlend) || 1, fallBasePhase, { gridSize: grid, tokenSize, elevation: fromElev }))
             : (isFly
@@ -6331,12 +8229,14 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                     startTilt,
                     startLiftOffset
                 })
-                : (isWalk
-                    ? computeWalkFrame(0, {
+                : (isSwim
+                    ? computeSwimFrame(0, {
                         dx,
                         dy,
                         gridSize: grid,
                         tokenSize,
+                        startSwim,
+                        endSwim: initEndSwim,
                         startSpeed,
                         endSpeed: initEndSpeed,
                         stepParity,
@@ -6344,14 +8244,27 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                         continuousPhase: isWalkContinuous,
                         startLean
                     })
-                    : computeJumpFrame(0, {
-                        dx,
-                        dy,
-                        gridSize: grid,
-                        tokenSize,
-                        endInAir: jumpEndsInAir,
-                        endInFalling: jumpEndsInAir && isTokenFalling(token)
-                    })));
+                    : (isGroundStride
+                        ? strideFrameFn(0, {
+                            dx,
+                            dy,
+                            gridSize: grid,
+                            tokenSize,
+                            startSpeed,
+                            endSpeed: initEndSpeed,
+                            stepParity,
+                            stepPhaseOffset,
+                            continuousPhase: isWalkContinuous,
+                            startLean
+                        })
+                        : computeJumpFrame(0, {
+                            dx,
+                            dy,
+                            gridSize: grid,
+                            tokenSize,
+                            endInAir: jumpEndsInAir,
+                            endInFalling: jumpEndsInAir && isTokenFalling(token)
+                        }))));
         token._ssJumpState = {
             ...initFrame,
             elevation: fromElev,
@@ -6370,6 +8283,21 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
     const toCenterY = y1 + hGrids * grid * 0.5;
     let takeoffSplashFired = false;
     let landSplashFired = false;
+    let burrowNextDebrisPhase = Math.floor(stepPhaseOffset) + 0.35;
+    const burrowDirX = distXY > 1 ? dx / distXY : 1;
+    const burrowDirY = distXY > 1 ? dy / distXY : 0;
+    if (isBurrow && startSpeed <= 0.05) {
+        _spawnBurrowDebris(token, {
+            x: fromCenterX,
+            y: fromCenterY,
+            dirX: burrowDirX,
+            dirY: burrowDirY,
+            tokenSize,
+            elevation: fromElev,
+            mode: 'dive',
+            sideSign: stepParity
+        });
+    }
     context.onAnimate.push((ctx) => {
         if (!token.mesh || token.mesh.destroyed)
             return;
@@ -6424,7 +8352,9 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                     startOffsetY: fallStartOffsetY,
                     startTilt: fallStartTilt,
                     startScaleX: fallStartScaleX,
-                    startScaleY: fallStartScaleY
+                    startScaleY: fallStartScaleY,
+                    landingRoll: fallLandingRoll,
+                    rollDir: fallRollDir
                 });
             }
             else {
@@ -6480,7 +8410,7 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
             token._ssFlyCruiseSpeed = continualNow ? Math.max(0.35, Math.min(1, curVel)) : Math.max(0, curVel);
             token._ssFlyTilt = frame.tiltAngle;
         }
-        else if (isWalk) {
+        else if (isGroundStride) {
             const continualNow = hasChain || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight));
             if (continualNow) {
                 wasContinual = true;
@@ -6493,7 +8423,7 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                 wasContinual = false;
                 if (u < 0.96) {
                     releaseU = u;
-                    releaseProgress = lastProgress > 0 ? lastProgress : _hermiteProgress(u, startSpeed, 1, segCells, walkRampCells);
+                    releaseProgress = lastProgress > 0 ? lastProgress : _hermiteProgress(u, startSpeed, 1, segCells, strideRampCells);
                     releaseVelocity = Math.max(0.25, lastVel);
                     releaseStepPhase = lastStepPhase;
                     const projectedEnd = stepPhaseOffset + (distXY / grid);
@@ -6503,24 +8433,45 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
             const endSpeed = (continualNow || (releaseU < 0 && lastVel > 0.35 && u >= 0.96)) ? 1 : 0;
             const curVel = releaseU >= 0
                 ? (releaseVelocity * (1 - _smootherstep(Math.min(1, (u - releaseU) / Math.max(1e-4, 1 - releaseU)))))
-                : _hermiteVelocity(u, startSpeed, endSpeed, segCells, walkRampCells);
-            frame = computeWalkFrame(u, {
-                dx,
-                dy,
-                gridSize: grid,
-                tokenSize,
-                startSpeed,
-                endSpeed,
-                stepParity,
-                stepPhaseOffset,
-                continuousPhase: isWalkContinuous,
-                releaseU,
-                releaseProgress,
-                releaseVelocity,
-                releaseStepPhase,
-                targetEndStepPhase,
-                startLean
-            });
+                : _hermiteVelocity(u, startSpeed, endSpeed, segCells, strideRampCells);
+            const endSwimNow = isSwim && isTokenInSwimMode(token) && Boolean(_getTicker()?.add) ? 1 : 0;
+            frame = isSwim
+                ? computeSwimFrame(u, {
+                    dx,
+                    dy,
+                    gridSize: grid,
+                    tokenSize,
+                    startSwim,
+                    endSwim: endSwimNow,
+                    startSpeed,
+                    endSpeed,
+                    stepParity,
+                    stepPhaseOffset,
+                    continuousPhase: isWalkContinuous,
+                    releaseU,
+                    releaseProgress,
+                    releaseVelocity,
+                    releaseStepPhase,
+                    targetEndStepPhase,
+                    startLean
+                })
+                : strideFrameFn(u, {
+                    dx,
+                    dy,
+                    gridSize: grid,
+                    tokenSize,
+                    startSpeed,
+                    endSpeed,
+                    stepParity,
+                    stepPhaseOffset,
+                    continuousPhase: isWalkContinuous,
+                    releaseU,
+                    releaseProgress,
+                    releaseVelocity,
+                    releaseStepPhase,
+                    targetEndStepPhase,
+                    startLean
+                });
             lastProgress = frame.flightProgress;
             lastVel = curVel;
             if (Number.isFinite(Number(frame.stepPhase)))
@@ -6528,6 +8479,26 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
             if (Number.isFinite(Number(frame.forwardLean)))
                 lastWalkLean = Number(frame.forwardLean);
             token._ssWalkCruiseSpeed = continualNow ? Math.max(0.35, Math.min(1, curVel)) : 0;
+            token._ssWalkMode = strideMode;
+            if (isBurrow && lastStepPhase >= burrowNextDebrisPhase) {
+                const strokeIdx = Math.floor(lastStepPhase);
+                const sideSign = ((strokeIdx % 2 === 0) ? 1 : -1) * stepParity;
+                burrowNextDebrisPhase += 0.5;
+                const curCenter = token.center ?? {
+                    x: fromCenterX + dx * u,
+                    y: fromCenterY + dy * u
+                };
+                _spawnBurrowDebris(token, {
+                    x: curCenter.x + (frame.paceOffsetX || 0),
+                    y: curCenter.y + (frame.paceOffsetY || 0),
+                    dirX: burrowDirX,
+                    dirY: burrowDirY,
+                    tokenSize,
+                    elevation: fromElev + (toElev - fromElev) * frame.flightProgress,
+                    mode: 'stroke',
+                    sideSign
+                });
+            }
         }
         else {
             frame = computeJumpFrame(u, {
@@ -6603,10 +8574,23 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
         // Foundry v14 calls `context.chain.shift()` BEFORE invoking `context.postAnimate` on a chained transition,
         // so combine live `context.chain.length > 0` with `sawChainedNext` observed during `onAnimate`.
         const hasNextChained = (Array.isArray(context.chain) && context.chain.length > 0) || sawChainedNext;
-        const stillContinuing = (isFly || isWalk) && (hasNextChained || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight)));
+        const stillContinuing = (isFly || isGroundStride) && (hasNextChained || (isKbMove && (isMoveKeyHeld() || _wasdMoveManyInFlight)));
+        if (isBurrow && !stillContinuing) {
+            _spawnBurrowDebris(token, {
+                x: toCenterX,
+                y: toCenterY,
+                dirX: burrowDirX,
+                dirY: burrowDirY,
+                tokenSize,
+                elevation: toElev,
+                mode: 'emerge',
+                sideSign: stepParity
+            });
+        }
         const ticker = _getTicker();
         const keepFalling = isTokenFalling(token) && Boolean(ticker && typeof ticker.add === 'function');
         const keepHovering = !keepFalling && isTokenInFlyMode(token, toElev, destLevel) && Boolean(ticker && typeof ticker.add === 'function');
+        const keepSwimming = !keepFalling && !keepHovering && isTokenInSwimMode(token) && Boolean(ticker && typeof ticker.add === 'function');
         if (keepFalling) {
             token._ssHoverBlend = 1;
             token._ssHoverTarget = 1;
@@ -6712,16 +8696,20 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                 syncTokenFlyHover(token);
             }
         }
-        else {
+        else if (keepSwimming) {
             const nowEndMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            if (isWalk && stillContinuing && token.mesh && !token.mesh.destroyed) {
-                // Hold the exact continuous walk frame across cell boundaries for EVERY style (including `standard`),
-                // carrying over `stepPhase`, `stepParity`, `cruiseSpeed`, and `forwardLean` with zero reset flicker.
-                const holdFrame = computeWalkFrame(1, {
+            token._ssSwimBlend = 1;
+            token._ssSwimTarget = 1;
+            token._ssLastElevation = toElev;
+            token._ssSwimPhase = 0;
+            if (isSwim && stillContinuing && token.mesh && !token.mesh.destroyed) {
+                const holdFrame = computeSwimFrame(1, {
                     dx,
                     dy,
                     gridSize: grid,
                     tokenSize,
+                    startSwim,
+                    endSwim: 1,
                     startSpeed,
                     endSpeed: 1,
                     stepParity,
@@ -6738,25 +8726,135 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                     baseScaleY: prevBaseY
                 };
                 applyJumpStateToToken(token);
+                token._ssWalkStepParity = stepParity;
+                token._ssWalkStepPhase = Number.isFinite(Number(holdFrame.stepPhase)) ? Number(holdFrame.stepPhase) : lastStepPhase;
+                token._ssWalkCruiseSpeed = Math.max(0.5, Math.min(1, lastVel || 1));
+                token._ssWalkLean = Number.isFinite(Number(holdFrame.forwardLean)) ? Number(holdFrame.forwardLean) : lastWalkLean;
+                token._ssWalkMode = 'swim';
+                token._ssWalkLastEndMs = nowEndMs;
+                token._ssSwimHoldUntil = nowEndMs + 85;
+                if (token._ssWalkHoldTimer)
+                    clearTimeout(token._ssWalkHoldTimer);
+                token._ssWalkHoldTimer = setTimeout(() => {
+                    token._ssWalkHoldTimer = null;
+                    token._ssSwimHoldUntil = 0;
+                    if (!token.destroyed && !token._ssActiveMoveAnim) {
+                        const st = token._ssJumpState;
+                        token._ssWalkCruiseSpeed = 0;
+                        token._ssWalkStepPhase = 0;
+                        token._ssWalkLean = 0;
+                        token._ssWalkLastEndMs = 0;
+                        token._ssWalkMode = undefined;
+                        if (st) {
+                            token._ssSwimDecel = {
+                                elapsed: 0,
+                                duration: 0.24,
+                                offsetX: Number(st.offsetX) || 0,
+                                offsetY: Number(st.offsetY) || 0,
+                                tilt: Number(st.tiltAngle) || 0,
+                                scaleX: Number(st.scaleX) || 1,
+                                scaleY: Number(st.scaleY) || 1
+                            };
+                        }
+                        syncTokenFlyHover(token);
+                    }
+                }, 85);
+            }
+            else {
+                token._ssWalkCruiseSpeed = 0;
+                token._ssWalkStepPhase = 0;
+                token._ssWalkLean = 0;
+                token._ssWalkLastEndMs = 0;
+                token._ssWalkMode = undefined;
+                token._ssSwimDecel = null;
+                const endFrame = computeIdleSwimFrame(1, token._ssSwimPhase, { gridSize: grid, tokenSize });
+                const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
+                const prevBaseY = token._ssJumpState?.baseScaleY ?? initBaseY;
+                token._ssJumpState = {
+                    ...endFrame,
+                    elevation: toElev,
+                    baseScaleX: prevBaseX,
+                    baseScaleY: prevBaseY
+                };
+                applyJumpStateToToken(token);
+                syncTokenFlyHover(token);
+            }
+        }
+        else {
+            const nowEndMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            if (isGroundStride && stillContinuing && token.mesh && !token.mesh.destroyed) {
+                // Hold the exact continuous walk/crawl/swim frame across cell boundaries,
+                // carrying over `stepPhase`, `stepParity`, `cruiseSpeed`, and `forwardLean` with zero reset flicker.
+                const holdFrame = isSwim
+                    ? computeSwimFrame(1, {
+                        dx,
+                        dy,
+                        gridSize: grid,
+                        tokenSize,
+                        startSwim,
+                        endSwim: 0,
+                        startSpeed,
+                        endSpeed: 1,
+                        stepParity,
+                        stepPhaseOffset,
+                        continuousPhase: true,
+                        startLean
+                    })
+                    : strideFrameFn(1, {
+                        dx,
+                        dy,
+                        gridSize: grid,
+                        tokenSize,
+                        startSpeed,
+                        endSpeed: 1,
+                        stepParity,
+                        stepPhaseOffset,
+                        continuousPhase: true,
+                        startLean
+                    });
+                const prevBaseX = token._ssJumpState?.baseScaleX ?? initBaseX;
+                const prevBaseY = token._ssJumpState?.baseScaleY ?? initBaseY;
+                token._ssJumpState = {
+                    ...holdFrame,
+                    elevation: toElev,
+                    baseScaleX: prevBaseX,
+                    baseScaleY: prevBaseY
+                };
+                applyJumpStateToToken(token);
                 token._ssLastElevation = toElev;
                 token._ssWalkStepParity = stepParity;
                 token._ssWalkStepPhase = Number.isFinite(Number(holdFrame.stepPhase)) ? Number(holdFrame.stepPhase) : lastStepPhase;
                 token._ssWalkCruiseSpeed = Math.max(0.5, Math.min(1, lastVel || 1));
                 token._ssWalkLean = Number.isFinite(Number(holdFrame.forwardLean)) ? Number(holdFrame.forwardLean) : lastWalkLean;
+                token._ssWalkMode = strideMode;
                 token._ssWalkLastEndMs = nowEndMs;
                 if (token._ssWalkHoldTimer)
                     clearTimeout(token._ssWalkHoldTimer);
                 token._ssWalkHoldTimer = setTimeout(() => {
                     token._ssWalkHoldTimer = null;
                     if (!token.destroyed && !token._ssActiveMoveAnim) {
+                        if (isBurrow) {
+                            const endCenter = token.center ?? { x: toCenterX, y: toCenterY };
+                            _spawnBurrowDebris(token, {
+                                x: endCenter.x,
+                                y: endCenter.y,
+                                dirX: burrowDirX,
+                                dirY: burrowDirY,
+                                tokenSize,
+                                elevation: toElev,
+                                mode: 'emerge',
+                                sideSign: stepParity
+                            });
+                        }
                         token._ssWalkCruiseSpeed = 0;
                         token._ssWalkStepPhase = 0;
                         token._ssWalkLean = 0;
                         token._ssWalkLastEndMs = 0;
+                        token._ssWalkMode = undefined;
                         if (token._ssJumpState && _getTicker()?.add) {
                             token._ssWalkSettle = {
                                 elapsed: 0,
-                                duration: 0.14,
+                                duration: isBurrow ? 0.22 : (isCrawl ? 0.18 : 0.14),
                                 startState: { ...token._ssJumpState }
                             };
                             _hoveringTokens.add(token);
@@ -6769,6 +8867,18 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
                 }, 85);
             }
             else {
+                if (isBurrow) {
+                    _spawnBurrowDebris(token, {
+                        x: toCenterX,
+                        y: toCenterY,
+                        dirX: burrowDirX,
+                        dirY: burrowDirY,
+                        tokenSize,
+                        elevation: toElev,
+                        mode: 'emerge',
+                        sideSign: stepParity
+                    });
+                }
                 const savedWalkParity = token._ssWalkStepParity;
                 clearJumpStateForToken(token);
                 token._ssLastElevation = toElev;
@@ -6800,7 +8910,7 @@ export function installJumpAnimationPatch(TokenClass) {
             const origGetAnimationMovementSpeed = proto._getAnimationMovementSpeed;
             if (typeof origGetAnimationMovementSpeed === 'function' || Cls === candidates[candidates.length - 1]) {
                 proto._getAnimationMovementSpeed = function (options = {}) {
-                    if (!getTokenMovementSetting('walk') && !_isLogicalTokenInFlyMode(this) && typeof origGetAnimationMovementSpeed === 'function') {
+                    if (!getTokenMovementSetting('walk') && !getTokenMovementSetting('crawl') && !getTokenMovementSetting('swim') && !getTokenMovementSetting('climb') && !getTokenMovementSetting('burrow') && !_isLogicalTokenInFlyMode(this) && typeof origGetAnimationMovementSpeed === 'function') {
                         return origGetAnimationMovementSpeed.call(this, options);
                     }
                     return computeTokenAnimationSpeed(this, options);
@@ -6835,7 +8945,13 @@ export function installJumpAnimationPatch(TokenClass) {
                         const toElev = Number(to?.elevation ?? fromElev) || 0;
                         const dropElev = Math.max(0, fromElev - toElev);
                         if (dropElev > 0.5) {
-                            return computeFallDurationMs(dropElev, gridDistance);
+                            const activePlunge = this._ssFallPlunge;
+                            if (activePlunge && Math.abs((Number(activePlunge.toElevation) || 0) - toElev) <= 0.05) {
+                                return Math.max(120, Math.round((Number(activePlunge.durationMs) || 0) - (Number(activePlunge.elapsed) || 0)));
+                            }
+                            const rollHeld = options?.landingRoll === true ||
+                                (options?.landingRoll !== false && Boolean(this.controlled && isLandingRollKeyHeld()));
+                            return computeFallDurationMs(dropElev, gridDistance, undefined, { landingRoll: rollHeld });
                         }
                         const kb = isKeyboardMovement(this, options);
                         return computeWalkDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
@@ -6872,6 +8988,46 @@ export function installJumpAnimationPatch(TokenClass) {
                         const kb = isKeyboardMovement(this, options);
                         return computeFlyDurationMs(effectiveDist, grid, undefined, { keyboard: kb, token: this });
                     }
+                    if (isBurrowAnimationSegment(this, from, to, options)) {
+                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+                        const distXY = Math.hypot(dx, dy);
+                        if (distXY >= 4) {
+                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                            const kb = isKeyboardMovement(this, options);
+                            return computeBurrowDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+                        }
+                    }
+                    if (isSwimAnimationSegment(this, from, to, options)) {
+                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+                        const distXY = Math.hypot(dx, dy);
+                        if (distXY >= 4) {
+                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                            const kb = isKeyboardMovement(this, options);
+                            return computeSwimDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+                        }
+                    }
+                    if (isClimbAnimationSegment(this, from, to, options)) {
+                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+                        const distXY = Math.hypot(dx, dy);
+                        if (distXY >= 4) {
+                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                            const kb = isKeyboardMovement(this, options);
+                            return computeClimbDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+                        }
+                    }
+                    if (isCrawlAnimationSegment(this, from, to, options)) {
+                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+                        const distXY = Math.hypot(dx, dy);
+                        if (distXY >= 4) {
+                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                            const kb = isKeyboardMovement(this, options);
+                            return computeCrawlDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+                        }
+                    }
                     if (isWalkAnimationSegment(this, from, to, options)) {
                         const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
                         const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
@@ -6892,11 +9048,26 @@ export function installJumpAnimationPatch(TokenClass) {
             const origPrepareAnimation = proto._prepareAnimation;
             if (typeof origPrepareAnimation === 'function') {
                 proto._prepareAnimation = function (from, changes, context, options = {}) {
+                    let prevAnimSetForCall = false;
                     if (changes && ('elevation' in changes) && from && Number.isFinite(Number(from.elevation))) {
-                        this._ssPrevAnimElevation = Number(from.elevation);
+                        const fromElevNum = Number(from.elevation);
+                        const toElevNum = Number(changes.elevation);
+                        const alreadyHandledBySync = Number.isFinite(toElevNum) && ((this._ssFallPlunge && Math.abs((Number(this._ssFallPlunge.toElevation) || 0) - toElevNum) <= 0.05) ||
+                            (this._ssAirJump && Math.abs((Number(this._ssAirJump.toElevation) || 0) - toElevNum) <= 0.05) ||
+                            (Number.isFinite(this._ssLastElevation) && Math.abs(Number(this._ssLastElevation) - toElevNum) <= 0.05 && Math.abs(fromElevNum - toElevNum) > 0.05));
+                        if (!alreadyHandledBySync) {
+                            this._ssPrevAnimElevation = fromElevNum;
+                            prevAnimSetForCall = true;
+                        }
                     }
                     const attrs = origPrepareAnimation.call(this, from, changes, context, options);
                     const attached = attachJumpAnimationToContext(this, from, changes, context, options);
+                    if (attached && prevAnimSetForCall) {
+                        this._ssPrevAnimElevation = undefined;
+                        if (changes && ('elevation' in changes) && Number.isFinite(Number(changes.elevation))) {
+                            this._ssLastElevation = Number(changes.elevation);
+                        }
+                    }
                     // Strip per-frame `this.#animationData.elevation` interpolation out of `CanvasAnimation`:
                     // in Foundry VTT v14 (`token.mjs` line 2640: `recur(changes, this.#animationData)`),
                     // the `elevation` entry in `attrs` has `a.parent === this.#animationData` (a private `Token` field),
@@ -7401,9 +9572,28 @@ export function installJumpAnimationPatch(TokenClass) {
                         const destElev = Number(movement.destination.elevation ?? origElev) || 0;
                         const riseElev = Math.max(0, destElev - origElev);
                         const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tMoveStart;
-                        if (getTokenMovementSetting('walk') && distPx > 2 && elapsedMs < 40) {
+                        const lastWpAct = movement?.passed?.waypoints?.at?.(-1)?.action;
+                        const isBurrowOffscreen = getTokenMovementSetting('burrow') && (isBurrowActionName(lastWpAct) ||
+                            (!lastWpAct && isBurrowActionName(this.movementAction)));
+                        const isSwimOffscreen = !isBurrowOffscreen && getTokenMovementSetting('swim') && (isSwimActionName(lastWpAct) ||
+                            (!lastWpAct && isSwimActionName(this.movementAction)) ||
+                            _hasSwimmingStatus(this.object ?? this));
+                        const isClimbOffscreen = !isBurrowOffscreen && !isSwimOffscreen && getTokenMovementSetting('climb') && (isClimbActionName(lastWpAct) ||
+                            (!lastWpAct && isClimbActionName(this.movementAction)));
+                        const isCrawlOffscreen = !isBurrowOffscreen && !isSwimOffscreen && !isClimbOffscreen && getTokenMovementSetting('crawl') && (isCrawlActionName(lastWpAct) ||
+                            (!lastWpAct && isCrawlActionName(this.movementAction)) ||
+                            isTokenProne(this.object ?? this));
+                        if ((getTokenMovementSetting('walk') || isBurrowOffscreen || isSwimOffscreen || isClimbOffscreen || isCrawlOffscreen) && distPx > 2 && elapsedMs < 40) {
                             const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const expectedMs = computeWalkDurationMs(distPx, grid, undefined, { token: this.object ?? this });
+                            const expectedMs = isBurrowOffscreen
+                                ? computeBurrowDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                : (isSwimOffscreen
+                                    ? computeSwimDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                    : (isClimbOffscreen
+                                        ? computeClimbDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                        : (isCrawlOffscreen
+                                            ? computeCrawlDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                            : computeWalkDurationMs(distPx, grid, undefined, { token: this.object ?? this }))));
                             const remainMs = Math.round(expectedMs - elapsedMs);
                             if (remainMs > 24) {
                                 await new Promise((r) => setTimeout(r, remainMs));
@@ -7465,7 +9655,8 @@ export function installJumpAnimationPatch(TokenClass) {
                     const gridDist = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
                     const fallbackDurMs = getTokenMovementSetting('fall') ? computeFallDurationMs(fallDist, gridDist) : 0;
                     const effDurMs = plunge ? (Number(plunge.durationMs) || fallbackDurMs) : fallbackDurMs;
-                    const impactDelayMs = effDurMs > 0 ? Math.max(0, Math.round(effDurMs * FALL_IMPACT_T)) : 0;
+                    const impactT = computeFallImpactT(fallDist, gridDist, { landingRoll: Boolean(plunge?.landingRoll) });
+                    const impactDelayMs = effDurMs > 0 ? Math.max(0, Math.round(effDurMs * impactT)) : 0;
                     const runLandingVfx = () => {
                         if (!this.parent || this.object?.destroyed)
                             return;
@@ -7750,6 +9941,54 @@ function _deferStatusEffectSync(token) {
     else
         Promise.resolve().then(flush);
 }
+/**
+ * Re-evaluate `falling` when a token toggles its movement action in place (`fly` ↔ ground action):
+ *  - selecting `fly` / `hover` mid-air catches a falling creature (status removed, unless `prone` without hover or `incapacitated`);
+ *  - dropping back to a ground action over open air without a sheet fly speed starts the fall (status applied via `_isFalling`).
+ * Every client anticipates the new state right away (`token._ssFallAnticipate`) so `Idle Hover` and the `Falling` loop
+ * cross-fade in real time instead of waiting for the ActiveEffect round-trip; only the designated user writes the status.
+ */
+function _onTokenMovementActionChanged(token) {
+    try {
+        const doc = token?.document;
+        if (!doc || token.destroyed || token.isPreview || doc.hidden)
+            return;
+        if (globalThis.dnd5e?.settings?.disableFalling)
+            return;
+        if (token._ssFallPlunge || token._ssAirJump)
+            return;
+        const actor = _getTokenActorSafe(token) ?? token.actor ?? doc.actor;
+        if (!actor || typeof actor.toggleStatusEffect !== 'function')
+            return;
+        const statuses = actor.statuses;
+        const hasFall = Boolean(statuses?.has?.('falling'));
+        const act = String(doc.movementAction ?? doc._source?.movementAction ?? '').trim();
+        const canHover = Boolean(actor.system?.attributes?.movement?.hover);
+        const canFlyByAction = isFlyActionName(act) && (!statuses?.has?.('prone') || canHover) && !statuses?.has?.('incapacitated');
+        let shouldFall = hasFall;
+        if (hasFall && canFlyByAction) {
+            shouldFall = false;
+        }
+        else if (!hasFall && !canFlyByAction && typeof doc._isFalling === 'function' && !isTokenInLevelChangeRegion(token)) {
+            shouldFall = Boolean(doc._isFalling());
+        }
+        if (shouldFall === hasFall)
+            return;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        token._ssFallAnticipate = { falling: shouldFall, until: now + FALL_ANTICIPATION_MS };
+        _hoveringTokens.add(token);
+        _ensureHoverTicker();
+        const g = globalThis.game;
+        const canUpdate = Boolean(g?.user?.isActiveGM
+            || (typeof g?.user?.isDesignated === 'function'
+                ? g.user.isDesignated((u) => u.active && actor.canUserModify?.(u, 'update'))
+                : g?.user?.isGM));
+        if (canUpdate) {
+            Promise.resolve(actor.toggleStatusEffect('falling', { active: shouldFall })).catch(() => { });
+        }
+    }
+    catch { /* ignore */ }
+}
 let _pendingSupportReevalTimer = null;
 let _pendingMovedTokenId = null;
 /* --------------------- Foundry Lifecycle & Document Hooks --------------------- */
@@ -7822,7 +10061,7 @@ function _scheduleSupportReeval(movedTokenId) {
                         }
                     }
                 }
-                if (!tok._ssActiveMoveAnim && !tok._ssFallPlunge) {
+                if (!tok._ssActiveMoveAnim && !tok._ssFallPlunge && !tok._ssAirJump) {
                     syncTokenFlyHover(tok);
                 }
             }
@@ -7856,7 +10095,11 @@ export function refreshTokenMovementSettings() {
                 tok._ssWasFalling = false;
                 clearJumpStateForToken(tok);
             }
-            if (!cfg.fly && !tok._ssActiveMoveAnim && (_hoveringTokens.has(tok) || (tok._ssHoverBlend ?? 0) > 0) && !isTokenFalling(tok)) {
+            if (!cfg.fly && !tok._ssActiveMoveAnim && (_hoveringTokens.has(tok) || (tok._ssHoverBlend ?? 0) > 0) && !isTokenFalling(tok) && !isTokenInSwimMode(tok)) {
+                clearJumpStateForToken(tok);
+                _hoveringTokens.delete(tok);
+            }
+            if (!cfg.swim && !tok._ssActiveMoveAnim && ((tok._ssSwimBlend ?? 0) > 0 || (tok._ssSwimTarget ?? 0) > 0)) {
                 clearJumpStateForToken(tok);
                 _hoveringTokens.delete(tok);
             }
@@ -7920,7 +10163,7 @@ class TokenMovementSettingsApp extends _BaseSettingsApp {
     static async _onSubmitForm(_event, form, formData) {
         const raw = formData?.object ?? {};
         const keys = [
-            'walk', 'jump', 'fly', 'fall',
+            'walk', 'crawl', 'swim', 'climb', 'burrow', 'jump', 'fly', 'fall',
             'vertical', 'verticalBlur', 'verticalCameraZoom'
         ];
         const gSettings = globalThis.game?.settings;
@@ -7939,7 +10182,7 @@ if (typeof Hooks !== 'undefined') {
         const gSettings = globalThis.game?.settings;
         if (typeof gSettings?.register === 'function') {
             const keys = [
-                'walk', 'jump', 'fly', 'fall',
+                'walk', 'crawl', 'swim', 'climb', 'burrow', 'jump', 'fly', 'fall',
                 'vertical', 'verticalBlur', 'verticalCameraZoom'
             ];
             for (const k of keys) {
@@ -7967,10 +10210,14 @@ if (typeof Hooks !== 'undefined') {
             isJumpActionName,
             isFlyActionName,
             isFallActionName,
+            isBurrowActionName,
+            isSwimActionName,
+            isCrawlActionName,
             isWalkActionName,
             isClimbActionName,
             isTokenInLevelChangeRegion,
             getViewedLevelBaseElevation,
+            getSceneMinLevelElevation,
             getActorSheetFlySpeedFt,
             hasActorSheetFlySpeed,
             getTokenVerticalHeightFt,
@@ -7978,10 +10225,16 @@ if (typeof Hooks !== 'undefined') {
             getTokenSupportElevation,
             invalidateSupportingSurfaces,
             isTokenFalling,
+            isTokenProne,
             isTokenInFlyMode,
+            isTokenInSwimMode,
             isFallAnimationSegment,
             isJumpAnimationSegment,
             isFlyAnimationSegment,
+            isBurrowAnimationSegment,
+            isSwimAnimationSegment,
+            isClimbAnimationSegment,
+            isCrawlAnimationSegment,
             isWalkAnimationSegment,
             isMoveKeyHeld,
             getActiveMoveDirectionVector,
@@ -7991,12 +10244,21 @@ if (typeof Hooks !== 'undefined') {
             computeTokenAnimationSpeed,
             computeJumpDurationMs,
             computeFlyDurationMs,
+            computeBurrowDurationMs,
+            computeSwimDurationMs,
+            computeClimbDurationMs,
+            computeCrawlDurationMs,
             computeWalkDurationMs,
             computeFallDurationMs,
             computeAirJumpDurationMs,
             computeJumpFrame,
             computeAirJumpFrame,
             computeFlyFrame,
+            computeBurrowFrame,
+            computeSwimFrame,
+            computeIdleSwimFrame,
+            computeClimbFrame,
+            computeCrawlFrame,
             computeWalkFrame,
             computeIdleHoverFrame,
             computeFallingLoopFrame,
@@ -8026,6 +10288,41 @@ if (typeof Hooks !== 'undefined') {
     Hooks.once('ready', () => {
         installJumpAnimationPatch();
         _patchCoreMoveKeybindings();
+        try {
+            registerRawHandler('tm-roll', (payload) => {
+                if (!payload || typeof payload !== 'object')
+                    return;
+                const sc = globalThis.canvas?.scene;
+                if (!sc || (payload.sceneId && payload.sceneId !== sc.id))
+                    return;
+                const tok = globalThis.canvas?.tokens?.get?.(payload.tokenId);
+                if (!tok || tok.destroyed)
+                    return;
+                const dir = Number(payload.rollDir) < 0 ? -1 : 1;
+                const pl = tok._ssFallPlunge;
+                if (pl && !pl.landingRoll) {
+                    const curDur = Math.max(120, Number(pl.durationMs) || 700);
+                    const u = Math.max(0, Math.min(1, (Number(pl.elapsed) || 0) / curDur));
+                    if (u < FALL_IMPACT_T + 0.12) {
+                        const tFall = Math.min(1, u / FALL_IMPACT_T);
+                        const dropSpan = pl.fromElevation - pl.toElevation;
+                        pl.landingRoll = true;
+                        pl.rollDir = dir;
+                        const nextDur = computeFallDurationMs(dropSpan, pl.gridDistance, undefined, { landingRoll: true });
+                        const nextImpactT = computeFallImpactT(dropSpan, pl.gridDistance, { landingRoll: true });
+                        pl.durationMs = nextDur;
+                        pl.elapsed = tFall * nextImpactT * nextDur;
+                    }
+                }
+                else {
+                    tok._ssRemoteLandingRoll = {
+                        rollDir: dir,
+                        at: typeof performance !== 'undefined' ? performance.now() : Date.now()
+                    };
+                }
+            });
+        }
+        catch { /* ignore */ }
     });
     Hooks.on('canvasReady', () => {
         invalidateSupportingSurfaces();
@@ -8135,7 +10432,15 @@ if (typeof Hooks !== 'undefined') {
                         const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
                         const fallbackStepDur = isTokenInFlyMode(token)
                             ? computeFlyDurationMs(grid, grid, undefined, { token, keyboard: true })
-                            : computeWalkDurationMs(grid, grid, undefined, { token, keyboard: true });
+                            : (isBurrowActionName(lastAction ?? doc?.movementAction)
+                                ? computeBurrowDurationMs(grid, grid, undefined, { token, keyboard: true })
+                                : ((isSwimActionName(lastAction ?? doc?.movementAction) || _hasSwimmingStatus(token))
+                                    ? computeSwimDurationMs(grid, grid, undefined, { token, keyboard: true })
+                                    : (isClimbActionName(lastAction ?? doc?.movementAction)
+                                        ? computeClimbDurationMs(grid, grid, undefined, { token, keyboard: true })
+                                        : ((isCrawlActionName(lastAction ?? doc?.movementAction) || isTokenProne(token))
+                                            ? computeCrawlDurationMs(grid, grid, undefined, { token, keyboard: true })
+                                            : computeWalkDurationMs(grid, grid, undefined, { token, keyboard: true })))));
                         const animDur = Math.max(Number(mov?.animation?.duration) || 0, fallbackStepDur, 240);
                         token._ssRegionTransitionUntil = Math.max(Number(token._ssRegionTransitionUntil) || 0, now + animDur + 320);
                         _stopWasdRepeatPump();
@@ -8143,6 +10448,8 @@ if (typeof Hooks !== 'undefined') {
                 }
             }
         }
+        if (token && changed && ('movementAction' in changed))
+            _onTokenMovementActionChanged(token);
         if (token)
             syncTokenFlyHover(token, changed, options);
         if (changed && ('elevation' in changed || 'level' in changed)) {

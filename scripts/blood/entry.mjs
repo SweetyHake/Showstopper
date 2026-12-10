@@ -15,9 +15,10 @@ import { BloodStore, readBloodFlag, STAIN, MATERIAL_MAX } from './stains.mjs';
 import { BloodRenderer } from './renderer.mjs';
 import { BloodAtlas } from './textures.mjs';
 import { BloodEventHooks, SYSTEM_HP_PATHS, DEFAULT_NO_BLOOD_TYPES, isBloodlessDamage, groundStainDefs } from './events.mjs';
-import { getSnowAdapter, hasSnowAdapter, onSnowAdapter, meltSnowAt, blastSnowAt, freezeSnowAt, sweepDoorSnow, burySnowTracksAt } from './snow-bridge.mjs';
+import { getSnowAdapter, hasSnowAdapter, onSnowAdapter, SNOW_LEVEL, snowLevelToFeet, snowLevelAt, meltSnowAt, blastSnowAt, freezeSnowAt, sweepDoorSnow, burySnowTracksAt } from './snow-bridge.mjs';
 import { registerBloodZoneBehavior } from './zones.mjs';
 import { registerBloodiedOverlay, teardownBloodied, syncBloodiedAll, getTokenBlood, getTokenBloodColor, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
+import { registerVideoMotionTrack, getVideoMotionStats } from './video-motion.mjs';
 import { RainWashEngine } from './rain-wash.mjs';
 import { clearCorpseImprints } from './corpse.mjs';
 import { BloodBrush } from './brush.mjs';
@@ -25,7 +26,7 @@ import { BloodSettingsApp } from './settings-app.mjs';
 import { wireBloodUndo, patchNativeUndo, resetBloodUndo, pushBloodOp, undoLastBloodOp } from './undo.mjs';
 import { initBloodParticles, stopAllBursts, playBurst, debugStats as particleDebugStats } from './particles.mjs';
 import { surfaceAt } from './elevation.mjs';
-import { registerTokenColorField, tokenBloodColor } from './token-color.mjs';
+import { registerTokenColorField, tokenBloodColor, registerCreatureBloodColor, unregisterCreatureBloodColor, getCreatureBloodColors } from './token-color.mjs';
 import { registerBlood3DSource, syncBlood3DFromStore } from '../integrations/levels-3d.mjs';
 const L = (key) => `${MODULE_ID}.blood.settings.${key}`;
 let _store = null;
@@ -338,7 +339,9 @@ function _boot() {
     _store.setRenderer(_renderer);
     _renderer.rebuildFrom(_store.stains);
     syncBlood3DFromStore({ immediate: true });
-    _brush = _brush ?? new BloodBrush(() => _store, () => _renderer);
+    _brush = _brush ?? new BloodBrush(() => _store, () => _renderer, {
+        onTokenWashed: (tokenId) => _events?.clearSoles?.(tokenId)
+    });
     wireBloodUndo(() => ({ store: _store, renderer: _renderer }));
 }
 function _onEnabledChange() {
@@ -564,7 +567,7 @@ function _buildAPI() {
                 _events?.clearSoles?.(id);
             return clearTokenBlood(token);
         },
-        /** Alias for `washToken` (GM only). */
+        /** Clear persisted blood off a token (alias for `washToken`, GM only). */
         clearTokenBlood: (token) => {
             if (!game.user.isGM) {
                 _gmGate();
@@ -575,6 +578,10 @@ function _buildAPI() {
                 _events?.clearSoles?.(id);
             return clearTokenBlood(token);
         },
+        /** Register an optional pre-baked 3×3 video motion warp track for an animated token URL. */
+        registerVideoMotionTrack: (videoUrl, track) => registerVideoMotionTrack(videoUrl, track),
+        /** Diagnostic snapshot of cached video motion tracks (complete / warming / tainted). */
+        videoMotionStats: () => getVideoMotionStats(),
         /** Add stains declaratively (GM only): `[{t,x,y,s,r,a,c,seed?,d?,f?,g?,m?,e?,tid?,w?,T?}]`.
          *  `m` is material (see `MATERIALS`); without `e`/`w` blood lands on the floor and ignores
          *  walls — use `groundStainDefs` to ground them first. `T` is creation `worldTime`
@@ -646,12 +653,18 @@ function _buildAPI() {
         },
         /** Resolve a token's blood color (token flag → creature-type palette → world default). */
         tokenColor: tokenBloodColor,
+        registerCreatureColor: registerCreatureBloodColor,
+        unregisterCreatureColor: unregisterCreatureBloodColor,
+        getCreatureColors: getCreatureBloodColors,
         /** Open the blood subsystem settings window (GM). */
         openSettings: () => BloodSettingsApp.show(),
         /** Snow engine (`showstopper-plus`): accumulation state and interactive operations (GM). */
         snow: {
+            LEVEL: SNOW_LEVEL,
+            levelToFeet: snowLevelToFeet,
             get available() { return hasSnowAdapter(); },
             stats: () => _snow?.stats() ?? null,
+            levelAt: (x, y, { surface = null, level = null } = {}) => _store ? snowLevelAt(_store, Number(x) || 0, Number(y) || 0, surface, null, level) : 0,
             clear: () => _clearSnow(),
             meltAt: (x, y, radius = 120, intensity = 1, opts = {}) => (_gmGate() && _store) ? meltSnowAt(_store, x, y, radius, intensity, opts) : 0,
             blastAt: (x, y, radius = 120, intensity = 1, dir = null, elev = 0, opts = {}) => (_gmGate() && _store) ? blastSnowAt(_store, x, y, radius, intensity, dir, elev, opts) : 0,
@@ -779,8 +792,11 @@ Hooks.once('ready', () => {
     });
     _rainWash.register();
     _ensureSnowExtension();
-    if (!_brush)
-        _brush = new BloodBrush(() => _store, () => _renderer);
+    if (!_brush) {
+        _brush = new BloodBrush(() => _store, () => _renderer, {
+            onTokenWashed: (tokenId) => _events?.clearSoles?.(tokenId)
+        });
+    }
     patchNativeUndo(); // empty native CTRL+Z falls back to undoing the last brush stroke
     registerTokenColorField();
     registerBloodiedOverlay();

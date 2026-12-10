@@ -3,12 +3,49 @@ const AudioContext = typeof window !== 'undefined'
   : null;
 
 let _ctx = null;
+let _usesFoundryInterface = false;
+
+/**
+ * Resolves Foundry VTT's interface AudioContext and its master GainNode.
+ * In Foundry v14 `game.audio.interface` IS the AudioContext itself with a `.gainNode`
+ * property attached directly (no `.context` wrapper); wrapper objects `{ context, gainNode }`
+ * are also supported as a fallback.
+ */
+function resolveFoundryInterface(): { ctx: any; gainNode: any } | null {
+  try {
+    const iface = globalThis.game?.audio?.interface;
+    if (!iface?.gainNode) return null;
+    const fCtx = typeof iface.createGain === 'function' ? iface : iface.context;
+    if (fCtx && fCtx.state !== 'closed') {
+      return { ctx: fCtx, gainNode: iface.gainNode };
+    }
+  } catch { /* fallback to standalone AudioContext */ }
+  return null;
+}
 
 function getAudioContext() {
+  const foundryIface = resolveFoundryInterface();
+  if (foundryIface) {
+    if (foundryIface.ctx.state === 'suspended') foundryIface.ctx.resume?.();
+    _usesFoundryInterface = true;
+    return foundryIface.ctx;
+  }
+  _usesFoundryInterface = false;
   if (!AudioContext) return null;
-  if (!_ctx) _ctx = new AudioContext();
-  if (_ctx.state === 'suspended') _ctx.resume();
+  if (!_ctx || _ctx.state === 'closed') _ctx = new AudioContext();
+  if (_ctx.state === 'suspended') _ctx.resume?.();
   return _ctx;
+}
+
+function connectMaster(ctx: any, master: any) {
+  const foundryIface = resolveFoundryInterface();
+  if (foundryIface && foundryIface.ctx === ctx) {
+    try {
+      master.connect(foundryIface.gainNode);
+      return;
+    } catch { /* fallback */ }
+  }
+  master.connect(ctx.destination);
 }
 
 function getInterfaceVolume() {
@@ -16,6 +53,19 @@ function getInterfaceVolume() {
     return game.settings.get("core", "globalInterfaceVolume") ?? 0.5;
   } catch {
     return 0.5;
+  }
+}
+
+function trackStoppable(stoppables: Set<any>, ...nodes: any[]) {
+  for (const node of nodes) {
+    if (!node) continue;
+    stoppables.add(node);
+    try {
+      node.onended = () => {
+        stoppables.delete(node);
+        try { node.disconnect?.(); } catch { /* ignore */ }
+      };
+    } catch { /* mock node without onended */ }
   }
 }
 
@@ -29,7 +79,10 @@ function _registerVoice(master, stoppables, hardEndTimeSec) {
     stoppables,
     timer: null
   };
-  voice.timer = setTimeout(() => _activeVoices.delete(voice), hardEndTimeSec * 1000 + 500);
+  voice.timer = setTimeout(() => {
+    _activeVoices.delete(voice);
+    try { master.disconnect(); } catch { /* ignore */ }
+  }, hardEndTimeSec * 1000 + 500);
   _activeVoices.add(voice);
 }
 
@@ -50,12 +103,18 @@ export function stopAllSynthSounds() {
       for (const node of voice.stoppables) {
         try { node.stop(t + 0.1); } catch (e) { /* already stopped */ }
       }
+      setTimeout(() => { try { voice.master.disconnect(); } catch { /* ignore */ } }, 150);
     } catch (e) { /* ignore */ }
   }
 }
 
-function getFinalVolume(volume) {
-  return Math.max(0, volume) * getInterfaceVolume();
+function getFinalVolume(volume, ctx?: any) {
+  const v = Math.max(0, Number(volume) || 0);
+  const foundryIface = resolveFoundryInterface();
+  if (_usesFoundryInterface && foundryIface && (!ctx || foundryIface.ctx === ctx)) {
+    return v;
+  }
+  return v * getInterfaceVolume();
 }
 
 // Reverb impulse cache: AudioBuffers are immutable and reusable across any number
@@ -86,10 +145,11 @@ function createReverb(ctx, duration = 2, decay = 3) {
 export function playDramaticImpact(volume = 0.6) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 3, 2);
   reverb.connect(master);
@@ -151,10 +211,11 @@ export function playDramaticImpact(volume = 0.6) {
 export function playMelodicChime(volume = 0.5) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.5, 2.5);
   reverb.connect(master);
@@ -230,10 +291,11 @@ export function playMelodicChime(volume = 0.5) {
 export function playOminousDrone(volume = 0.6) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const stoppables = [];
 
@@ -334,10 +396,11 @@ export function playOminousDrone(volume = 0.6) {
 export function playEnergeticSwipe(volume = 0.5) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 1, 4);
   reverb.connect(master);
@@ -433,10 +496,11 @@ export function playEnergeticSwipe(volume = 0.5) {
 export function playMenacingRumble(volume = 0.6) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.5, 2.2);
   reverb.connect(master);
@@ -487,10 +551,11 @@ export function playMenacingRumble(volume = 0.6) {
 export function playArcaneShimmer(volume = 0.5) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 3, 2);
   reverb.connect(master);
@@ -546,10 +611,11 @@ export function playArcaneShimmer(volume = 0.5) {
 export function playSynthwaveChord(volume = 0.5) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.2, 2.5);
   reverb.connect(master);
@@ -593,10 +659,11 @@ export function playSynthwaveChord(volume = 0.5) {
 export function playSakuraKoto(volume = 0.55) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.2, 2.5);
   reverb.connect(master);
@@ -656,10 +723,11 @@ export function playSakuraKoto(volume = 0.55) {
 export function playTerminalBeeps(volume = 0.45) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const stoppables = [];
 
@@ -711,10 +779,11 @@ export function playTerminalBeeps(volume = 0.45) {
 export function playNoirChord(volume = 0.5) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.8, 2.0);
   reverb.connect(master);
@@ -764,10 +833,11 @@ export function playNoirChord(volume = 0.5) {
 export function playWesternStinger(volume = 0.55, options: { stamp?: boolean } = {}) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
+  if (!ctx) return;
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.8, 2.1);
   reverb.connect(master);
@@ -994,31 +1064,67 @@ export function playWesternStinger(volume = 0.55, options: { stamp?: boolean } =
 
 export interface SynthSoundHandle {
   volume: number;
-  stop: () => void;
+  stop: (opts?: { fade?: number }) => void;
+  fadeOut: (durationMs?: number) => Promise<void>;
 }
 
 function createSynthSoundHandle(
   ctx: any,
   master: any,
-  stoppables: any[],
+  stoppables: Set<any> | any[],
   initialVol: number,
   hardEndSec: number,
   onStopExtra?: () => void
 ): SynthSoundHandle {
   let currentVol = Math.max(0, Number(initialVol) || 0.8);
   let stopped = false;
+  let fadeTimer: any = null;
+
+  const stopAllNodes = (atTime: number) => {
+    for (const n of stoppables) {
+      try { n.stop(atTime); } catch { /* already stopped */ }
+    }
+    if (stoppables instanceof Set) stoppables.clear();
+  };
 
   const voice: any = {
     master,
     stoppables,
     timer: null,
-    onStop: onStopExtra
+    onStop: () => {
+      if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+      onStopExtra?.();
+    }
   };
   voice.timer = setTimeout(() => {
+    stopped = true;
     _activeVoices.delete(voice);
+    if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
     try { onStopExtra?.(); } catch { /* ignore */ }
+    try { stopAllNodes(ctx.currentTime + 0.05); } catch { /* ignore */ }
+    try { master.disconnect(); } catch { /* ignore */ }
   }, hardEndSec * 1000 + 800);
   _activeVoices.add(voice);
+
+  const finalizeStop = (fadeSec: number) => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(voice.timer);
+    if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+    _activeVoices.delete(voice);
+    try { onStopExtra?.(); } catch { /* ignore */ }
+    try {
+      const t = ctx.currentTime;
+      master.gain.cancelScheduledValues(t);
+      master.gain.setValueAtTime(master.gain.value, t);
+      master.gain.linearRampToValueAtTime(0.0001, t + fadeSec);
+      stopAllNodes(t + fadeSec + 0.03);
+      fadeTimer = setTimeout(() => {
+        fadeTimer = null;
+        try { master.disconnect(); } catch { /* ignore */ }
+      }, Math.round((fadeSec + 0.08) * 1000));
+    } catch { /* ignore */ }
+  };
 
   return {
     get volume() {
@@ -1031,25 +1137,17 @@ function createSynthSoundHandle(
         const t = ctx.currentTime;
         master.gain.cancelScheduledValues(t);
         master.gain.setValueAtTime(master.gain.value, t);
-        master.gain.linearRampToValueAtTime(getFinalVolume(currentVol), t + 0.04);
+        master.gain.linearRampToValueAtTime(getFinalVolume(currentVol, ctx), t + 0.04);
       } catch { /* ignore */ }
     },
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      clearTimeout(voice.timer);
-      _activeVoices.delete(voice);
-      try { onStopExtra?.(); } catch { /* ignore */ }
-      try {
-        const t = ctx.currentTime;
-        master.gain.cancelScheduledValues(t);
-        master.gain.setValueAtTime(master.gain.value, t);
-        master.gain.linearRampToValueAtTime(0.0001, t + 0.06);
-        for (const n of stoppables) {
-          try { n.stop(t + 0.08); } catch { /* already stopped */ }
-        }
-        setTimeout(() => { try { master.disconnect(); } catch { /* ignore */ } }, 150);
-      } catch { /* ignore */ }
+    stop(opts?: { fade?: number }) {
+      const fadeMs = typeof opts?.fade === 'number' && opts.fade > 0 ? opts.fade : 60;
+      finalizeStop(Math.max(0.04, fadeMs / 1000));
+    },
+    fadeOut(durationMs = 800) {
+      const dur = Math.max(60, Number(durationMs) || 800);
+      finalizeStop(dur / 1000);
+      return new Promise<void>(resolve => setTimeout(resolve, dur + 40));
     }
   };
 }
@@ -1078,7 +1176,7 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 1.6, 2.8);
   const wet = ctx.createGain();
@@ -1090,8 +1188,9 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
   dry.gain.value = 0.82;
   dry.connect(master);
 
-  const stoppables: any[] = [];
-  const dropSec = Math.max(0.4, Math.min(12, (Number(dropDelayMs) || 3800) / 1000));
+  const stoppables = new Set<any>();
+  const rawDrop = Number(dropDelayMs);
+  const dropSec = Number.isFinite(rawDrop) ? Math.max(0, Math.min(12, rawDrop / 1000)) : 3.8;
 
   // Plucked acoustic harmonic for the intro build-up
   const pluckHarmonic = (t: number, freq: number, dur: number, amp: number) => {
@@ -1124,23 +1223,23 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
 
     o1.start(t); o1.stop(t + dur + 0.03);
     o2.start(t); o2.stop(t + dur + 0.03);
-    stoppables.push(o1, o2);
+    trackStoppable(stoppables, o1, o2);
   };
 
   // Original ascending harmonic figure in D Dorian (D4 - A4 - C5 - E5 - F5 - A5)
-  const buildMotif = [293.66, 440.0, 523.25, 659.25, 587.33, 440.0, 523.25, 698.46];
-  const introStep = Math.max(0.14, Math.min(0.28, (dropSec - 0.32) / 14));
-  let cursor = 0.04;
-  let idx = 0;
-  while (cursor < dropSec - 0.28) {
-    const progress = cursor / dropSec;
-    pluckHarmonic(now + cursor, buildMotif[idx % buildMotif.length], 0.42, 0.14 + 0.14 * progress);
-    cursor += introStep * (1 - 0.22 * progress);
-    idx++;
-  }
+  if (dropSec >= 0.35) {
+    const buildMotif = [293.66, 440.0, 523.25, 659.25, 587.33, 440.0, 523.25, 698.46];
+    const introStep = Math.max(0.14, Math.min(0.28, (dropSec - 0.32) / 14));
+    let cursor = 0.04;
+    let idx = 0;
+    while (cursor < dropSec - 0.28) {
+      const progress = cursor / dropSec;
+      pluckHarmonic(now + cursor, buildMotif[idx % buildMotif.length], 0.42, 0.14 + 0.14 * progress);
+      cursor += introStep * (1 - 0.22 * progress);
+      idx++;
+    }
 
-  // Sliding bass glissando pickup right before the freeze-frame
-  {
+    // Sliding bass glissando pickup right before the freeze-frame
     const slideT = now + Math.max(0.05, dropSec - 0.26);
     const sl = ctx.createOscillator();
     sl.type = 'sawtooth';
@@ -1155,7 +1254,7 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
     g.gain.exponentialRampToValueAtTime(0.01, now + dropSec + 0.03);
     sl.connect(flt); flt.connect(g); g.connect(dry);
     sl.start(slideT); sl.stop(now + dropSec + 0.05);
-    stoppables.push(sl);
+    trackStoppable(stoppables, sl);
   }
 
   // Post-freeze groove instruments
@@ -1187,7 +1286,7 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
 
     saw.start(t); saw.stop(t + dur + 0.02);
     sq.start(t); sq.stop(t + dur + 0.02);
-    stoppables.push(saw, sq);
+    trackStoppable(stoppables, saw, sq);
   };
 
   const playDrumHit = (t: number, kind: 'kick' | 'snare' | 'hat') => {
@@ -1201,7 +1300,7 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
       k.connect(g); g.connect(dry);
       k.start(t); k.stop(t + 0.20);
-      stoppables.push(k);
+      trackStoppable(stoppables, k);
       return;
     }
     const n = ctx.createBufferSource();
@@ -1217,7 +1316,7 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
     n.connect(f); f.connect(g); g.connect(dry);
     if (kind === 'snare') g.connect(wet);
     n.start(t); n.stop(t + dur + 0.02);
-    stoppables.push(n);
+    trackStoppable(stoppables, n);
   };
 
   // Original 16-step riff in D Dorian (124 BPM -> 16th = 0.121s)
@@ -1252,20 +1351,23 @@ export function playCliffhangerBassTheme(volume = 0.8, dropDelayMs = 3800): Synt
   };
 
   // Schedule 2 bars ahead via a lightweight interval so credits of any length stay scored
-  let nextBarTime = now + dropSec;
+  let nextBarTime = now + Math.max(0.02, dropSec);
   scheduleBar(nextBarTime);
   nextBarTime += barDur;
   scheduleBar(nextBarTime);
   nextBarTime += barDur;
 
   const loopTimer = setInterval(() => {
+    if (nextBarTime < ctx.currentTime) {
+      nextBarTime = ctx.currentTime + 0.05;
+    }
     if (ctx.currentTime + barDur * 1.5 >= nextBarTime) {
       scheduleBar(nextBarTime);
       nextBarTime += barDur;
     }
   }, 450);
 
-  return createSynthSoundHandle(ctx, master, stoppables, volume, 90, () => clearInterval(loopTimer));
+  return createSynthSoundHandle(ctx, master, stoppables, volume, 120, () => clearInterval(loopTimer));
 }
 
 /**
@@ -1280,7 +1382,7 @@ export function playSpaceCrawlFanfare(volume = 0.7, durationSec = 45): SynthSoun
   const totalSec = Math.max(8, Math.min(130, Number(durationSec) || 45));
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.8, 2.1);
   const wet = ctx.createGain();
@@ -1418,7 +1520,7 @@ export function playCreditsJauntTheme(volume = 0.8): SynthSoundHandle | null {
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 1.2, 3.2);
   const wet = ctx.createGain();
@@ -1430,7 +1532,7 @@ export function playCreditsJauntTheme(volume = 0.8): SynthSoundHandle | null {
   dry.gain.value = 0.84;
   dry.connect(master);
 
-  const stoppables: any[] = [];
+  const stoppables = new Set<any>();
 
   // Tuba / pizzicato bass ("oom-pah")
   const playOomPahBass = (t: number, freq: number, dur = 0.22) => {
@@ -1450,7 +1552,7 @@ export function playCreditsJauntTheme(volume = 0.8): SynthSoundHandle | null {
 
     osc.connect(lp); lp.connect(env); env.connect(dry);
     osc.start(t); osc.stop(t + dur + 0.03);
-    stoppables.push(osc);
+    trackStoppable(stoppables, osc);
   };
 
   // Staccato off-beat accompaniment chord ("pah")
@@ -1465,7 +1567,7 @@ export function playCreditsJauntTheme(volume = 0.8): SynthSoundHandle | null {
       env.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
       osc.connect(env); env.connect(dry); env.connect(wet);
       osc.start(t); osc.stop(t + 0.16);
-      stoppables.push(osc);
+      trackStoppable(stoppables, osc);
     }
   };
 
@@ -1488,7 +1590,7 @@ export function playCreditsJauntTheme(volume = 0.8): SynthSoundHandle | null {
 
     osc.connect(bp); bp.connect(env); env.connect(dry); env.connect(wet);
     osc.start(t); osc.stop(t + dur + 0.03);
-    stoppables.push(osc);
+    trackStoppable(stoppables, osc);
   };
 
   // Original 4-bar vaudeville phrase in F major (beat = 0.28s)
@@ -1528,6 +1630,9 @@ export function playCreditsJauntTheme(volume = 0.8): SynthSoundHandle | null {
   nextCycle += cycleDur;
 
   const loopTimer = setInterval(() => {
+    if (nextCycle < ctx.currentTime) {
+      nextCycle = ctx.currentTime + 0.05;
+    }
     if (ctx.currentTime + cycleDur * 1.2 >= nextCycle) {
       scheduleCycle(nextCycle);
       nextCycle += cycleDur;
@@ -1548,12 +1653,13 @@ export function playBlockbusterFinaleTheme(volume = 0.8, dropDelayMs = 6000): Sy
   if (!ctx) return null;
 
   const now = ctx.currentTime;
-  const dropSec = Math.max(0.3, Math.min(16, (Number(dropDelayMs) || 6000) / 1000));
+  const rawDrop = Number(dropDelayMs);
+  const dropSec = Number.isFinite(rawDrop) ? Math.max(0, Math.min(16, rawDrop / 1000)) : 6;
   const totalSec = dropSec + 10;
 
   const master = ctx.createGain();
   master.gain.value = getFinalVolume(volume);
-  master.connect(ctx.destination);
+  connectMaster(ctx, master);
 
   const reverb = createReverb(ctx, 2.6, 2.2);
   const wet = ctx.createGain();
@@ -1610,7 +1716,7 @@ export function playBlockbusterFinaleTheme(volume = 0.8, dropDelayMs = 6000): Sy
   }
 
   // 2. Explosive drop at dropSec: sub-impact + overdriven guitar power chords
-  const hitT = now + dropSec;
+  const hitT = now + Math.max(0.02, dropSec);
   const distCurve = new Float32Array(256);
   for (let i = 0; i < 256; i++) {
     const x = (i / 128) - 1;
@@ -1680,4 +1786,331 @@ export function playBlockbusterFinaleTheme(volume = 0.8, dropDelayMs = 6000): Sy
   }
 
   return createSynthSoundHandle(ctx, master, stoppables, volume, totalSec);
+}
+
+/**
+ * Warm chamber-theater theme for "Theater of Legends" (Imaginarium Ending):
+ * velvety string pad + harp/celesta arpeggios in D minor -> Bb -> F -> C.
+ */
+export function playImaginariumTheme(volume = 0.7): SynthSoundHandle | null {
+  if (volume <= 0) return null;
+  const ctx = getAudioContext();
+  if (!ctx) return null;
+
+  const now = ctx.currentTime;
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(0.0001, now);
+  master.gain.linearRampToValueAtTime(getFinalVolume(volume, ctx), now + 1.1);
+  connectMaster(ctx, master);
+
+  const reverb = createReverb(ctx, 2.8, 2.4);
+  const wet = ctx.createGain();
+  wet.gain.value = 0.48;
+  wet.connect(reverb);
+  reverb.connect(master);
+
+  const dry = ctx.createGain();
+  dry.gain.value = 0.65;
+  dry.connect(master);
+
+  const stoppables = new Set<any>();
+
+  const playPadChord = (t: number, freqs: number[], dur: number) => {
+    for (const f of freqs) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, t);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 900;
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.linearRampToValueAtTime(0.055, t + 0.65);
+      env.gain.setValueAtTime(0.048, t + Math.max(0.7, dur - 0.7));
+      env.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+      osc.connect(lp); lp.connect(env); env.connect(dry); env.connect(wet);
+      osc.start(t); osc.stop(t + dur + 0.06);
+      trackStoppable(stoppables, osc);
+    }
+  };
+
+  const playHarpNote = (t: number, freq: number, amp = 0.1) => {
+    const o1 = ctx.createOscillator();
+    const o2 = ctx.createOscillator();
+    o1.type = 'sine';
+    o2.type = 'triangle';
+    o1.frequency.setValueAtTime(freq, t);
+    o2.frequency.setValueAtTime(freq * 2, t);
+    const g2 = ctx.createGain();
+    g2.gain.value = 0.22;
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.linearRampToValueAtTime(amp, t + 0.015);
+    env.gain.exponentialRampToValueAtTime(0.0008, t + 1.15);
+    o1.connect(env);
+    o2.connect(g2); g2.connect(env);
+    env.connect(dry); env.connect(wet);
+    o1.start(t); o1.stop(t + 1.2);
+    o2.start(t); o2.stop(t + 1.2);
+    trackStoppable(stoppables, o1, o2);
+  };
+
+  const barDur = 3.2;
+  const cycleDur = barDur * 4;
+  // Dm9 -> Bbmaj7 -> Fadd9 -> Csus4
+  const chords: { pad: number[]; arp: number[] }[] = [
+    { pad: [146.83, 220.0, 261.63, 329.63], arp: [293.66, 349.23, 440.0, 523.25, 659.25, 523.25, 440.0, 349.23] },
+    { pad: [116.54, 174.61, 220.0, 293.66], arp: [233.08, 293.66, 349.23, 440.0, 587.33, 440.0, 349.23, 293.66] },
+    { pad: [174.61, 220.0, 261.63, 329.63], arp: [261.63, 349.23, 440.0, 523.25, 698.46, 523.25, 440.0, 349.23] },
+    { pad: [130.81, 196.0, 261.63, 329.63], arp: [261.63, 329.63, 392.0, 523.25, 659.25, 523.25, 392.0, 329.63] }
+  ];
+
+  const scheduleCycle = (startT: number) => {
+    chords.forEach((ch, bIdx) => {
+      const barT = startT + bIdx * barDur;
+      playPadChord(barT, ch.pad, barDur + 0.25);
+      ch.arp.forEach((hz, nIdx) => {
+        playHarpNote(barT + nIdx * (barDur / 8), hz, nIdx === 0 || nIdx === 4 ? 0.11 : 0.075);
+      });
+    });
+  };
+
+  let nextCycle = now + 0.05;
+  scheduleCycle(nextCycle);
+  nextCycle += cycleDur;
+
+  const loopTimer = setInterval(() => {
+    if (nextCycle < ctx.currentTime) {
+      nextCycle = ctx.currentTime + 0.05;
+    }
+    if (ctx.currentTime + cycleDur * 0.55 >= nextCycle) {
+      scheduleCycle(nextCycle);
+      nextCycle += cycleDur;
+    }
+  }, 800);
+
+  return createSynthSoundHandle(ctx, master, stoppables, volume, 180, () => clearInterval(loopTimer));
+}
+
+/**
+ * Heroic fanfare showcase theme for "Heroes' Titles" and "Champions Opening":
+ * noble brass-pad chords + triumphant rising motif in C -> G -> Am -> F.
+ */
+export function playHeroesFanfareTheme(volume = 0.75): SynthSoundHandle | null {
+  if (volume <= 0) return null;
+  const ctx = getAudioContext();
+  if (!ctx) return null;
+
+  const now = ctx.currentTime;
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(0.0001, now);
+  master.gain.linearRampToValueAtTime(getFinalVolume(volume, ctx), now + 0.65);
+  connectMaster(ctx, master);
+
+  const reverb = createReverb(ctx, 2.5, 2.2);
+  const wet = ctx.createGain();
+  wet.gain.value = 0.44;
+  wet.connect(reverb);
+  reverb.connect(master);
+
+  const dry = ctx.createGain();
+  dry.gain.value = 0.72;
+  dry.connect(master);
+
+  const stoppables = new Set<any>();
+
+  const playHorn = (t: number, freq: number, dur: number, amp = 0.075) => {
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(freq, t);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(420, t);
+    lp.frequency.linearRampToValueAtTime(1450, t + Math.min(0.45, dur * 0.35));
+    lp.frequency.exponentialRampToValueAtTime(680, t + dur);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.linearRampToValueAtTime(amp, t + 0.14);
+    env.gain.setValueAtTime(amp * 0.85, t + Math.max(0.2, dur - 0.35));
+    env.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+    osc.connect(lp); lp.connect(env); env.connect(dry); env.connect(wet);
+    osc.start(t); osc.stop(t + dur + 0.05);
+    trackStoppable(stoppables, osc);
+  };
+
+  const playTimpani = (t: number, freq: number, amp = 0.24) => {
+    const o = ctx.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(freq * 1.18, t);
+    o.frequency.exponentialRampToValueAtTime(freq, t + 0.09);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(amp, t);
+    env.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+    o.connect(env); env.connect(dry); env.connect(wet);
+    o.start(t); o.stop(t + 0.48);
+    trackStoppable(stoppables, o);
+  };
+
+  const playBell = (t: number, freq: number, amp = 0.08) => {
+    const o = ctx.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.linearRampToValueAtTime(amp, t + 0.01);
+    env.gain.exponentialRampToValueAtTime(0.0008, t + 0.9);
+    o.connect(env); env.connect(dry); env.connect(wet);
+    o.start(t); o.stop(t + 0.95);
+    trackStoppable(stoppables, o);
+  };
+
+  const barDur = 2.6;
+  const cycleDur = barDur * 4;
+  // C -> G -> Am -> F
+  const bars: { bass: number; chord: number[]; lead: [number, number, number][] }[] = [
+    { bass: 65.41, chord: [130.81, 196.0, 261.63, 329.63], lead: [[0, 523.25, 0.7], [0.65, 659.25, 0.55], [1.3, 783.99, 1.1]] },
+    { bass: 98.00, chord: [146.83, 196.0, 246.94, 293.66], lead: [[0, 783.99, 0.65], [0.65, 739.99, 0.55], [1.3, 587.33, 1.1]] },
+    { bass: 110.0, chord: [164.81, 220.0, 261.63, 329.63], lead: [[0, 659.25, 0.65], [0.65, 587.33, 0.55], [1.3, 523.25, 1.1]] },
+    { bass: 87.31, chord: [130.81, 174.61, 220.0, 261.63], lead: [[0, 523.25, 0.65], [0.65, 587.33, 0.65], [1.3, 659.25, 1.15]] }
+  ];
+
+  const scheduleCycle = (startT: number) => {
+    bars.forEach((b, idx) => {
+      const t = startT + idx * barDur;
+      for (const hz of b.chord) playHorn(t, hz, barDur + 0.15, 0.055);
+      playTimpani(t, b.bass, 0.22);
+      playTimpani(t + barDur * 0.5, b.bass, 0.14);
+      for (const [off, hz, dur] of b.lead) {
+        playBell(t + off, hz, 0.085);
+        playHorn(t + off, hz * 0.5, dur, 0.045);
+      }
+    });
+  };
+
+  let nextCycle = now + 0.05;
+  scheduleCycle(nextCycle);
+  nextCycle += cycleDur;
+
+  const loopTimer = setInterval(() => {
+    if (nextCycle < ctx.currentTime) {
+      nextCycle = ctx.currentTime + 0.05;
+    }
+    if (ctx.currentTime + cycleDur * 0.55 >= nextCycle) {
+      scheduleCycle(nextCycle);
+      nextCycle += cycleDur;
+    }
+  }, 750);
+
+  return createSynthSoundHandle(ctx, master, stoppables, volume, 180, () => clearInterval(loopTimer));
+}
+
+/**
+ * Procedural slide SFX accents for statistical endings & party showcases.
+ */
+export function playSlideSfx(
+  kind: 'transition' | 'mvp' | 'tier-common' | 'tier-rare' | 'tier-epic' | 'finale' = 'transition',
+  volume = 0.55
+) {
+  if (!(volume > 0)) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime;
+  const master = ctx.createGain();
+  master.gain.value = getFinalVolume(volume, ctx);
+  connectMaster(ctx, master);
+
+  const reverb = createReverb(ctx, 1.5, 2.8);
+  const wet = ctx.createGain();
+  wet.gain.value = 0.35;
+  wet.connect(reverb);
+  reverb.connect(master);
+
+  const dry = ctx.createGain();
+  dry.gain.value = 0.78;
+  dry.connect(master);
+
+  const stoppables: any[] = [];
+  const chime = (t: number, freq: number, dur: number, amp: number, type: 'sine' | 'triangle' = 'sine') => {
+    const o = ctx.createOscillator();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(amp, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+    o.connect(g); g.connect(dry); g.connect(wet);
+    o.start(t); o.stop(t + dur + 0.03);
+    stoppables.push(o);
+  };
+
+  if (kind === 'transition') {
+    const n = ctx.createBufferSource();
+    n.buffer = getSharedNoiseBuffer(ctx);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(420, now);
+    bp.frequency.exponentialRampToValueAtTime(1600, now + 0.16);
+    bp.Q.value = 1.8;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.08, now + 0.05);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.24);
+    n.connect(bp); bp.connect(g); g.connect(dry);
+    n.start(now); n.stop(now + 0.26);
+    stoppables.push(n);
+    chime(now + 0.03, 587.33, 0.35, 0.07);
+    _registerVoice(master, stoppables, 0.8);
+    return;
+  }
+
+  if (kind === 'mvp') {
+    // Golden fanfare triad + crown sparkle
+    chime(now + 0.02, 523.25, 0.55, 0.14, 'triangle');
+    chime(now + 0.12, 659.25, 0.65, 0.15, 'triangle');
+    chime(now + 0.22, 783.99, 0.85, 0.16, 'triangle');
+    chime(now + 0.34, 1046.5, 1.1, 0.16, 'sine');
+    chime(now + 0.42, 1318.5, 0.9, 0.09, 'sine');
+    _registerVoice(master, stoppables, 1.8);
+    return;
+  }
+
+  if (kind === 'tier-epic') {
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(98, now);
+    sub.frequency.exponentialRampToValueAtTime(49, now + 0.5);
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.24, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+    sub.connect(sg); sg.connect(dry);
+    sub.start(now); sub.stop(now + 0.62);
+    stoppables.push(sub);
+    [440, 554.37, 659.25, 880, 1108.73].forEach((hz, i) => {
+      chime(now + 0.04 + i * 0.075, hz, 0.95, 0.13 - i * 0.01, i < 3 ? 'triangle' : 'sine');
+    });
+    _registerVoice(master, stoppables, 1.8);
+    return;
+  }
+
+  if (kind === 'tier-rare') {
+    [523.25, 659.25, 783.99, 1046.5].forEach((hz, i) => {
+      chime(now + 0.02 + i * 0.065, hz, 0.7, 0.11, 'sine');
+    });
+    _registerVoice(master, stoppables, 1.3);
+    return;
+  }
+
+  if (kind === 'finale') {
+    [261.63, 329.63, 392.0, 523.25, 659.25].forEach((hz, i) => {
+      chime(now + i * 0.06, hz, 1.5, 0.11, i < 2 ? 'triangle' : 'sine');
+    });
+    _registerVoice(master, stoppables, 2.2);
+    return;
+  }
+
+  // tier-common
+  chime(now + 0.02, 440, 0.45, 0.09, 'sine');
+  chime(now + 0.09, 587.33, 0.55, 0.09, 'sine');
+  _registerVoice(master, stoppables, 1.0);
 }

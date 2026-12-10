@@ -77,6 +77,7 @@
     <h3>{{effectName}}</h3>
   </header>
 
+  <div class="effect-settings-body">
   <p class="hint-text"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> {{labels.defaultHint}}</p>
 
   {{#if commonFields.length}}
@@ -98,6 +99,7 @@
     {{/each}}
   </fieldset>
   {{/if}}
+  </div>
 
   <footer class="form-footer">
     <button type="button" class="form-btn btn-secondary" data-action="reset">

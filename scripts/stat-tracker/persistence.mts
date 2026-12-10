@@ -312,6 +312,23 @@ export class StatsRepository {
   }
 
   /**
+   * Discard pending entries for a single actor (and its items/weapons) so
+   * `purgeActorStats` / `purgeNonPartyStats` cannot resurrect purged flags on the next flush.
+   */
+  deletePendingForActor(actorUuid: string) {
+    if (!actorUuid) return;
+    this.#pendingActorData.delete(actorUuid);
+    const weaponPrefix = `${actorUuid}:`;
+    for (const key of [...this.#pendingWeapons.keys()]) {
+      if (key.startsWith(weaponPrefix)) this.#pendingWeapons.delete(key);
+    }
+    const itemPrefix = `${actorUuid}.Item.`;
+    for (const key of [...this.#pendingItems.keys()]) {
+      if (key.startsWith(itemPrefix)) this.#pendingItems.delete(key);
+    }
+  }
+
+  /**
    * Flush all pending writes, in order, and wait for completion.
    */
   async flushAll() {

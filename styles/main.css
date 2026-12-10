@@ -25,6 +25,7 @@
 @media (prefers-reduced-motion: reduce) {
   .dvp-portrait-wrapper.dvp-speaking:not(.dvp-muted):not(.dvp-deafened) .dvp-portrait-container,
   .dvp-portrait-wrapper.dvp-speaking:not(.dvp-muted):not(.dvp-deafened) .dvp-portrait-image,
+  .dvp-portrait-wrapper.dvp-req-urgent .dvp-portrait-container,
   .dvp-afk-text,
   .dvp-breaktime-indicator,
   .ss-status-bleeding::before,
@@ -50,6 +51,7 @@
   min-height: 0;
   overscroll-behavior: none;
   overflow: hidden;
+  z-index: 10050;
 }
 
 :where([class*="-intro-overlay"]) *,
@@ -60,10 +62,17 @@
   min-height: 0;
 }
 
+:where([class*="-intro-overlay"]) :where(h1, h2) {
+  border: none;
+  border-bottom: none;
+  padding: 0;
+}
+
 :where([class*="-click-hint"]) {
-  bottom: max(30px, env(safe-area-inset-bottom)) !important;
+  bottom: max(20px, env(safe-area-inset-bottom));
   max-width: calc(100vw - 32px);
   white-space: normal;
   text-align: center;
   overflow-wrap: anywhere;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.92), 0 0 18px rgba(0, 0, 0, 0.72);
 }

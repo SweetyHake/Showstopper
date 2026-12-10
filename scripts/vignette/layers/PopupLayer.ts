@@ -60,7 +60,7 @@ export class PopupLayer {
 
     this._isActive = true;
     this._renderer.setGradient("popup", hex, size);
-    this._renderer.setClass("popup", null);
+    this._renderer.setClass("popup", options.cssClass ?? null);
 
     await this._renderer.fadeTo("popup", intensity, fadeIn);
     if (gen !== this._triggerGen) return;
@@ -81,6 +81,7 @@ export class PopupLayer {
     if (gen !== this._triggerGen) return;
     await this._renderer.fadeTo("popup", 0, fadeOut);
     if (gen !== this._triggerGen) return;
+    this._renderer.setClass("popup", null);
     this._isActive = false;
     this._activeTimer = null;
   }
@@ -98,6 +99,7 @@ export class PopupLayer {
     // A newer trigger may have started during our fade-out (already setting
     // _isActive = true) — do not clear a newer popup's active flag.
     if (gen !== this._triggerGen) return;
+    this._renderer.setClass("popup", null);
     this._isActive = false;
   }
 }

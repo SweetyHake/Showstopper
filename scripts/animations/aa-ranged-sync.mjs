@@ -15,6 +15,7 @@
  *    on `canvasTearDown`.
  */
 import { emitRaw, registerRawHandler } from "../core/socket-manager.mjs";
+import { playLocalPsfx } from "../core/psfx-audio.mjs";
 const STORAGE_KEY = "showstopper.aaRangedTimings.v1";
 const MAX_CACHE_ENTRIES = 220;
 // 96×12 = 1152 pixels (~3.3× fewer pixels than 160×24) — sub-frame spatial resolution (~1% of flight)
@@ -240,8 +241,15 @@ function executeRemoteCueActionLocal(action) {
                 _remoteExecutors.sfx?.(action.payload);
                 break;
             case "seqSound":
-                if (action.file && typeof Sequence !== "undefined") {
-                    new Sequence({ softFail: true }).sound().file(action.file).volume(action.volume ?? 0.5).locally().play();
+                if (action.file) {
+                    playLocalPsfx(action.file, action.volume ?? 0.5, {
+                        startTimeMs: action.startTimeMs,
+                        maxDurationMs: action.maxDurationMs,
+                        gainMult: action.gainMult,
+                        fadeInMs: action.fadeInMs,
+                        fadeOutMs: action.fadeOutMs,
+                        tag: "attack"
+                    });
                 }
                 break;
         }
@@ -798,14 +806,16 @@ function getEffectsBySpotName(targetId) {
     }
 }
 function matchesAttackerSource(e, attackerId, pos, { isReverse = false, hasFakeSource = false } = {}) {
-    if (hasFakeSource || !e?.data?.stretchTo)
+    if (hasFakeSource)
         return true;
-    // Direct document/token id check when Sequencer keeps a live reference
-    const srcObj = e.source;
+    // Direct document/token id check when Sequencer keeps a live reference (works for both melee and ranged)
+    const srcObj = e?.source;
     const srcId = srcObj?.id ?? srcObj?.document?.id ?? null;
     if (srcId) {
         return isReverse ? true : srcId === attackerId;
     }
+    if (!e?.data?.stretchTo)
+        return true;
     // Spatial fallback when Sequencer cached `{x, y}` coordinates
     const sp = isReverse ? e.targetPosition : e.sourcePosition;
     if (sp && pos?.c1 && Number.isFinite(sp.x) && Number.isFinite(sp.y)) {
@@ -1269,7 +1279,7 @@ export class AARangedSyncSession {
                 opticalActive: false,
                 opticalMissCount: 0,
                 foundAtWallMs: nowMs,
-                missSide: this.attackState === "miss" ? computeDodgeSideFromEffect(e, this.pos) : null
+                missSide: (this.attackState === "miss" || this.attackState === "closeDodge") ? computeDodgeSideFromEffect(e, this.pos) : null
             };
             if (isPrimary) {
                 this._primary = state;
@@ -1283,7 +1293,8 @@ export class AARangedSyncSession {
     }
     _stepProjectile(st, isPrimary, rafTs, nowMs) {
         // Zero-cost early exit for already-finished projectiles
-        if (st.launched && st.impacted && (this.attackState !== "miss" || st.dodged))
+        const isMissDodge = this.attackState === "miss" || this.attackState === "closeDodge";
+        if (st.launched && st.impacted && (!isMissDodge || st.dodged))
             return;
         const e = st.effect;
         if (!e)
@@ -1292,7 +1303,7 @@ export class AARangedSyncSession {
             st.filePath = normalizeFileKey(e._currentFilePath);
             st.cached = getCachedByNormalizedKey(st.filePath);
         }
-        if (this.attackState === "miss" && st.missSide === null) {
+        if (isMissDodge && st.missSide === null) {
             st.missSide = computeDodgeSideFromEffect(e, this.pos);
         }
         const ended = Boolean(e._ended || e._isEnding || e.isDestroyed);
@@ -1309,13 +1320,14 @@ export class AARangedSyncSession {
         // 1. Hot-cache path: drive directly from Sequencer's live mediaCurrentTime (0ms draw cost)
         if (st.cached) {
             const c = st.cached;
-            const dodgeLeadMedia = (this.isFirearm ? 55 : 95) * rate;
+            const isCloseDodge = this.attackState === "closeDodge";
+            const dodgeLeadMedia = (this.isFirearm ? (isCloseDodge ? 95 : 55) : (isCloseDodge ? 145 : 95)) * rate;
             const dodgeTargetMs = Math.max(c.launchMs + 15, c.impactMs - dodgeLeadMedia);
             if (!st.launched && (curMs >= c.launchMs || ended)) {
                 st.launched = true;
                 this._emitLaunch(st, isPrimary, Math.max(80, Math.round((c.impactMs - c.launchMs) / rate)));
             }
-            if (this.attackState === "miss" && !st.dodged && (curMs >= dodgeTargetMs || ended)) {
+            if (isMissDodge && !st.dodged && (curMs >= dodgeTargetMs || ended)) {
                 st.dodged = true;
                 if (isPrimary)
                     this._resolveDodge({ matched: true, missSide: st.missSide, effect: e });
@@ -1342,8 +1354,9 @@ export class AARangedSyncSession {
                     st.opticalActive = true;
                     st.opticalMissCount = 0;
                     if (st.isStretched) {
+                        const isCloseDodge = this.attackState === "closeDodge";
                         const launchX = sm.xStart + Math.max(4, sm.span * 0.14);
-                        const dodgeX = sm.xStart + sm.span * 0.78;
+                        const dodgeX = sm.xStart + sm.span * (isCloseDodge ? 0.62 : 0.78);
                         const impactX = sm.xTarget - Math.max(2, Math.round(sm.span * 0.05));
                         if (!st.launched && sm.maxX >= launchX) {
                             st.launched = true;
@@ -1351,7 +1364,7 @@ export class AARangedSyncSession {
                             const estFlight = durMs > 0 ? Math.max(120, Math.round((durMs * 0.42 - curMs) / rate)) : 380;
                             this._emitLaunch(st, isPrimary, estFlight);
                         }
-                        if (this.attackState === "miss" && !st.dodged && sm.maxX >= dodgeX) {
+                        if (isMissDodge && !st.dodged && sm.maxX >= dodgeX) {
                             st.dodged = true;
                             if (isPrimary)
                                 this._resolveDodge({ matched: true, missSide: st.missSide, effect: e });
@@ -1416,7 +1429,7 @@ export class AARangedSyncSession {
             st.measuredLaunchMs = curMs;
             this._emitLaunch(st, isPrimary, Math.max(120, Math.round((fallbackImpactMs - fallbackLaunchMs) / rate)));
         }
-        if (this.attackState === "miss" && !st.dodged && (curMs >= Math.max(fallbackLaunchMs + 20, fallbackImpactMs - 90 * rate) || ended)) {
+        if (isMissDodge && !st.dodged && (curMs >= Math.max(fallbackLaunchMs + 20, fallbackImpactMs - 90 * rate) || ended)) {
             st.dodged = true;
             if (isPrimary)
                 this._resolveDodge({ matched: true, missSide: st.missSide, effect: e });
@@ -1509,6 +1522,475 @@ export class AARangedSyncSession {
     }
 }
 /**
+ * Live frame-accurate synchronization controller for AA melee weapon & melee spell attacks.
+ *
+ * Tracks the live Sequencer `spot ${targetId}` CanvasEffect spawned by Automated Animations,
+ * aligns the start of Showstopper's choreography (`waitForChoreoStart`) so `chosenFn.impactMs`
+ * lands right on the weapon swing's true impact frame (regardless of globalDelay, video load
+ * latency, playbackRate, or weapon animation length), and provides frame-locked triggers for
+ * close-dodge slow-mo entry (`waitForCloseDodgeWindow`) and exact strike peak (`waitForImpact`).
+ */
+export class AAMeleeSyncSession {
+    constructor({ attackerId, targetId, extraTargetIds = [], pos, attackState, aaData, isHeavy = false }) {
+        this.attackerId = attackerId;
+        this.targetId = targetId;
+        this.extraTargetIds = Array.isArray(extraTargetIds) ? extraTargetIds : [];
+        this.pos = pos;
+        this.attackState = attackState;
+        this.isHeavy = isHeavy;
+        this.aaData = aaData;
+        this.hasFakeSource = Boolean(aaData?.primary?.options?.animationSource);
+        this.cueId = `${game?.user?.id ?? "u"}-m${++_cueSeqCounter}`;
+        this._remoteBroadcastEnabled = false;
+        this._cueActionSeq = 0;
+        this._overrideCue = null;
+        const globalDelay = getAAGlobalDelayMs();
+        const playbackRate = Math.max(0.25, Math.min(4, Number(aaData?.primary?.options?.playbackRate ?? aaData?.data?.options?.playbackRate) || 1));
+        const repeat = Math.max(1, Math.min(12, Number(aaData?.primary?.options?.repeat) || 1));
+        const repeatDelay = Math.max(0, Number(aaData?.primary?.options?.repeatDelay) || 250);
+        const primaryDelayMs = !aaData?.primary?.options?.isWait
+            ? Math.max(0, Number(aaData?.primary?.options?.delay) || 0)
+            : 0;
+        const sourceWaitMs = estimateSourceWaitMs(aaData, pos?.distance ?? 150);
+        const { filePath } = resolveExpectedAAFile(aaData, pos?.distance ?? 150);
+        const cached = getCachedVideoTiming(filePath);
+        const fallbackImpactMedia = isHeavy ? 620 : 480;
+        const impactWallMs = Math.round((cached ? cached.impactMs : fallbackImpactMedia) / playbackRate);
+        const leadToImpactMs = globalDelay + sourceWaitMs + primaryDelayMs + impactWallMs;
+        this.estimate = {
+            filePath,
+            cached,
+            playbackRate,
+            repeat,
+            repeatDelay,
+            primaryDelayMs,
+            sourceWaitMs,
+            leadToImpactMs,
+            expectedSpanMs: leadToImpactMs + (attackState === "closeDodge" ? 1600 : 1050)
+        };
+        this.expectedRepeats = repeat;
+        this.playbackRate = playbackRate;
+        this.releaseWallTime = 0;
+        this.animationStartAt = null;
+        this.animationEnded = false;
+        this.disposed = false;
+        this._seenIds = new Set();
+        this._primary = null;
+        this._rafId = null;
+        this._lastAdoptScanAt = 0;
+        this._preStartConsumed = false;
+        this._preStartHookId = null;
+        this._animStartHookId = null;
+        this._animEndHookId = null;
+        this._choreoImpactMs = 280;
+        this._choreoStartDone = false;
+        this._choreoStartResolve = null;
+        this._choreoStartPromise = new Promise((resolve) => {
+            this._choreoStartResolve = resolve;
+        });
+        this._dodgeDone = false;
+        this._dodgeResolve = null;
+        this._dodgePromise = new Promise((resolve) => {
+            this._dodgeResolve = resolve;
+        });
+        this._impactDone = false;
+        this._impactResolve = null;
+        this._impactPromise = new Promise((resolve) => {
+            this._impactResolve = resolve;
+        });
+        _activeSessions.add(this);
+    }
+    markReleased() {
+        if (this.disposed || this.releaseWallTime > 0)
+            return;
+        this.releaseWallTime = Date.now();
+        if (hasOtherActiveUsers()) {
+            this._remoteBroadcastEnabled = true;
+            emitRaw(CUE_START_NS, {
+                cueId: this.cueId,
+                sceneId: canvas?.scene?.id ?? "",
+                attackerId: this.attackerId,
+                targetId: this.targetId,
+                extraTargetIds: this.extraTargetIds,
+                attackerCenter: this.pos?.c1 ?? null,
+                gridSize: this.pos?.gridSize ?? canvas?.grid?.size ?? 100,
+                r1: this.pos?.r1 ?? 50,
+                isReverse: false,
+                hasFakeSource: this.hasFakeSource,
+                isStretchedMenu: false,
+                expectedRepeats: 1
+            });
+        }
+        for (const existing of getEffectsBySpotName(this.targetId)) {
+            if (existing?.id)
+                this._seenIds.add(existing.id);
+        }
+        const expectedAnim = this.aaData?.primary?.video?.animation ?? null;
+        const expectedCustom = this.aaData?.primary?.video?.enableCustom
+            ? (this.aaData?.primary?.video?.customPath || null)
+            : null;
+        this._preStartHookId = Hooks.on("aa.preAnimationStart", (sanitizedData) => {
+            if (this.disposed || this._preStartConsumed || !sanitizedData)
+                return;
+            if (Date.now() - this.releaseWallTime > 2000)
+                return;
+            const sVideo = sanitizedData.primary?.video;
+            if (expectedCustom && sVideo?.customPath && sVideo.customPath !== expectedCustom)
+                return;
+            if (!expectedCustom && expectedAnim && sVideo?.animation && sVideo.animation !== expectedAnim)
+                return;
+            this._preStartConsumed = true;
+            const pOpts = sanitizedData.primary?.options;
+            if (pOpts) {
+                const rate = Number(pOpts.playbackRate);
+                if (Number.isFinite(rate) && rate > 0)
+                    this.playbackRate = Math.max(0.25, Math.min(4, rate));
+            }
+            const resolved = resolveSequencerEntryToFile(sanitizedData.primary?.path?.file, this.pos?.distance ?? 150);
+            if (resolved && !this.estimate.filePath) {
+                this.estimate.filePath = resolved;
+                this.estimate.cached = getCachedByNormalizedKey(resolved);
+            }
+        });
+        this._animStartHookId = Hooks.on("aa.animationStart", (srcToken, targets) => {
+            if (this.disposed)
+                return;
+            const srcId = srcToken?.id ?? srcToken?.document?.id;
+            if (srcId && srcId !== this.attackerId)
+                return;
+            if (Array.isArray(targets) && targets.length && !targets.some((t) => (t?.id ?? t?.document?.id) === this.targetId)) {
+                return;
+            }
+            if (this.animationStartAt === null)
+                this.animationStartAt = Date.now();
+        });
+        this._animEndHookId = Hooks.on("aa.animationEnd", (srcToken, targets) => {
+            if (this.disposed)
+                return;
+            const srcId = srcToken?.id ?? srcToken?.document?.id;
+            if (srcId && srcId !== this.attackerId)
+                return;
+            if (targets === "no-target")
+                this.animationEnded = true;
+        });
+        this._startLoop();
+    }
+    isRemoteCueActive() {
+        return this._remoteBroadcastEnabled && this._choreoStartDone && !this.disposed;
+    }
+    getLiveMediaMs() {
+        const e = this._primary?.effect;
+        if (e) {
+            const cur = Number(e.mediaCurrentTime);
+            if (Number.isFinite(cur) && cur >= 0)
+                return Math.round(cur * 1000);
+            const dur = Number(e.mediaDurationMs || e._totalDuration || 0);
+            if (e._ended && dur > 0)
+                return Math.round(dur);
+        }
+        return this.estimate.cached?.impactMs ?? (this.isHeavy ? 620 : 480);
+    }
+    broadcastCueAction(action, opts) {
+        if (!this._remoteBroadcastEnabled)
+            return;
+        const ov = this._overrideCue;
+        const targetId = opts?.targetId ?? ov?.targetId ?? this.targetId;
+        const repeatIndex = opts?.repeatIndex ?? ov?.repeatIndex ?? 0;
+        const mediaMs = opts?.mediaMs ?? ov?.mediaMs ?? this.getLiveMediaMs();
+        emitRaw(CUE_ACTION_NS, {
+            cueId: this.cueId,
+            sceneId: canvas?.scene?.id ?? "",
+            targetId,
+            repeatIndex,
+            mediaMs: Math.max(0, Math.round(mediaMs)),
+            seq: ++this._cueActionSeq,
+            afterCue: Boolean(opts?.afterCue),
+            action
+        });
+    }
+    /**
+     * Wait until the live AA melee video is ready and reaches `estImpactMs - choreoImpactMs`,
+     * so Showstopper's choreography reaches its impact peak at the exact frame the AA blade lands.
+     */
+    waitForChoreoStart(choreoImpactMs, fallbackMaxMs) {
+        this._choreoImpactMs = Math.max(0, Number(choreoImpactMs) || 0);
+        if (this._choreoStartDone)
+            return this._choreoStartPromise;
+        const capMs = fallbackMaxMs ?? Math.max(1200, this.estimate.leadToImpactMs + 1100);
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (ev) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(ev);
+            };
+            const timer = setTimeout(() => {
+                this._resolveChoreoStart({
+                    matched: Boolean(this._primary),
+                    effect: this._primary?.effect ?? null,
+                    estImpactMs: this.estimate.cached?.impactMs ?? (this.isHeavy ? 620 : 480)
+                });
+            }, capMs);
+            this._choreoStartPromise.then(finish);
+        });
+    }
+    /** Wait until right before the AA melee blade reaches the target (~115ms before impact) to enter close-dodge slow-mo. */
+    waitForCloseDodgeWindow(fallbackMaxMs) {
+        if (this._dodgeDone)
+            return this._dodgePromise;
+        const capMs = fallbackMaxMs ?? Math.max(1100, this.estimate.leadToImpactMs + 1200);
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (ev) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(ev);
+            };
+            const timer = setTimeout(() => {
+                this._resolveDodge({
+                    matched: Boolean(this._primary),
+                    missSide: null,
+                    effect: this._primary?.effect ?? null
+                });
+            }, capMs);
+            this._dodgePromise.then(finish);
+        });
+    }
+    /** Wait until the AA melee strike reaches its true impact frame on the target. */
+    waitForImpact(fallbackMaxMs) {
+        if (this._impactDone)
+            return this._impactPromise;
+        const capMs = fallbackMaxMs ?? Math.max(1400, this.estimate.leadToImpactMs + 1500);
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (ev) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(ev);
+            };
+            const timer = setTimeout(() => {
+                this._resolveImpact({
+                    matched: Boolean(this._primary),
+                    missSide: null,
+                    effect: this._primary?.effect ?? null
+                });
+            }, capMs);
+            this._impactPromise.then(finish);
+        });
+    }
+    dispose() {
+        if (this.disposed)
+            return;
+        this.disposed = true;
+        _activeSessions.delete(this);
+        if (this._rafId != null) {
+            cancelAnimationFrame(this._rafId);
+            this._rafId = null;
+        }
+        if (this._preStartHookId != null) {
+            Hooks.off("aa.preAnimationStart", this._preStartHookId);
+            this._preStartHookId = null;
+        }
+        if (this._animStartHookId != null) {
+            Hooks.off("aa.animationStart", this._animStartHookId);
+            this._animStartHookId = null;
+        }
+        if (this._animEndHookId != null) {
+            Hooks.off("aa.animationEnd", this._animEndHookId);
+            this._animEndHookId = null;
+        }
+        if (this._remoteBroadcastEnabled) {
+            this._remoteBroadcastEnabled = false;
+            emitRaw(CUE_END_NS, { cueId: this.cueId, sceneId: canvas?.scene?.id ?? "" });
+        }
+        if (!this._choreoStartDone) {
+            this._resolveChoreoStart({ matched: false, effect: null, estImpactMs: 480 });
+        }
+        if (!this._dodgeDone) {
+            this._resolveDodge({ matched: false, missSide: null, effect: null });
+        }
+        if (!this._impactDone) {
+            this._resolveImpact({ matched: false, missSide: null, effect: null });
+        }
+    }
+    _resolveChoreoStart(ev) {
+        if (this._choreoStartDone)
+            return;
+        this._choreoStartDone = true;
+        this._choreoStartResolve?.(ev);
+    }
+    _resolveDodge(ev) {
+        if (this._dodgeDone)
+            return;
+        this._dodgeDone = true;
+        this._dodgeResolve?.(ev);
+    }
+    _resolveImpact(ev) {
+        if (this._impactDone)
+            return;
+        this._impactDone = true;
+        this._impactResolve?.(ev);
+    }
+    _startLoop() {
+        if (this._rafId != null || this.disposed)
+            return;
+        const tick = (rafTs) => {
+            if (this.disposed)
+                return;
+            this._step(rafTs);
+            if (this._choreoStartDone && this._impactDone && (this.attackState !== "closeDodge" || this._dodgeDone)) {
+                this._rafId = null;
+                return;
+            }
+            this._rafId = requestAnimationFrame(tick);
+        };
+        this._rafId = requestAnimationFrame(tick);
+    }
+    _adoptPrimary(nowMs) {
+        if (this._primary)
+            return;
+        if (nowMs - this._lastAdoptScanAt < ADOPT_SCAN_INTERVAL_MS)
+            return;
+        this._lastAdoptScanAt = nowMs;
+        const candidates = getEffectsBySpotName(this.targetId);
+        if (!candidates.length)
+            return;
+        const srcOpts = { isReverse: false, hasFakeSource: this.hasFakeSource };
+        for (const e of candidates) {
+            if (!isFreshCandidateEffect(e, this.releaseWallTime, this._seenIds, false, this.attackerId, this.pos, srcOpts)) {
+                continue;
+            }
+            _claimedEffects.add(e);
+            if (e.id)
+                this._seenIds.add(e.id);
+            const filePath = normalizeFileKey(e._currentFilePath || this.estimate.filePath || "");
+            this._primary = {
+                effect: e,
+                index: 0,
+                filePath,
+                cached: getCachedByNormalizedKey(filePath),
+                isStretched: Boolean(e.data?.stretchTo),
+                launched: false,
+                dodged: false,
+                impacted: false,
+                measuredLaunchMs: null,
+                measuredImpactMs: null,
+                lastSampleCurMs: -999,
+                opticalActive: false,
+                opticalMissCount: 0,
+                foundAtWallMs: nowMs,
+                missSide: null
+            };
+            break;
+        }
+    }
+    _step(rafTs) {
+        const nowMs = Date.now();
+        this._adoptPrimary(nowMs);
+        if (this.animationEnded && !this._primary) {
+            this._resolveChoreoStart({ matched: false, effect: null, estImpactMs: 480 });
+            this._resolveDodge({ matched: false, missSide: null, effect: null });
+            this._resolveImpact({ matched: false, missSide: null, effect: null });
+            return;
+        }
+        const st = this._primary;
+        if (!st)
+            return;
+        const e = st.effect;
+        if (!e)
+            return;
+        if (!st.filePath && e._currentFilePath) {
+            st.filePath = normalizeFileKey(e._currentFilePath);
+            st.cached = getCachedByNormalizedKey(st.filePath);
+        }
+        const ended = Boolean(e._ended || e._isEnding || e.isDestroyed);
+        if (!e.ready && !ended)
+            return;
+        const rate = Math.max(0.25, Math.min(4, Number(e.mediaPlaybackRate) || this.playbackRate || 1));
+        const durMs = Math.max(0, Number(e.mediaDurationMs || e._totalDuration || 0));
+        const curMs = Math.max(0, (Number(e.mediaCurrentTime) || 0) * 1000);
+        const estImpactMs = st.cached
+            ? st.cached.impactMs
+            : (durMs > 120 ? Math.round(durMs * (this.isHeavy ? 0.44 : 0.38)) : (this.isHeavy ? 600 : 450));
+        // 1. Align choreography start so Showstopper's impact lands on AA's impact frame
+        const startTargetMs = Math.max(0, estImpactMs - this._choreoImpactMs * rate);
+        if (!this._choreoStartDone && (curMs >= startTargetMs || ended)) {
+            this._resolveChoreoStart({ matched: true, effect: e, estImpactMs });
+        }
+        // 2. Hot-cache path: zero-draw direct mediaCurrentTime triggers
+        if (st.cached) {
+            const c = st.cached;
+            const dodgeTargetMs = Math.max(20, c.impactMs - 115 * rate);
+            if (this.attackState === "closeDodge" && !st.dodged && (curMs >= dodgeTargetMs || ended)) {
+                st.dodged = true;
+                this._resolveDodge({ matched: true, missSide: null, effect: e });
+            }
+            if (!st.impacted && (curMs >= c.impactMs || ended)) {
+                st.impacted = true;
+                this._resolveImpact({ matched: true, missSide: null, effect: e });
+            }
+            return;
+        }
+        // 3. Cold-cache path: optical scan to learn the exact blade-contact frame for this JB2A melee file
+        if (!ended) {
+            if (curMs - st.lastSampleCurMs < COLD_SAMPLE_INTERVAL_MS) {
+                if (st.opticalActive || st.opticalMissCount < 6)
+                    return;
+            }
+            else if (canSpendOpticalBudget(rafTs)) {
+                st.lastSampleCurMs = curMs;
+                const sm = sampleLiveFrame(e);
+                if (sm) {
+                    st.opticalActive = true;
+                    st.opticalMissCount = 0;
+                    if (st.measuredLaunchMs === null && sm.totalEnergy >= 1.5) {
+                        st.measuredLaunchMs = curMs;
+                    }
+                    const dodgeX = sm.xStart + sm.span * 0.52;
+                    const impactX = sm.xTarget - Math.max(2, Math.round(sm.span * 0.06));
+                    if (this.attackState === "closeDodge" && !st.dodged && (sm.maxX >= dodgeX || curMs >= Math.max(20, estImpactMs - 115 * rate))) {
+                        st.dodged = true;
+                        this._resolveDodge({ matched: true, missSide: null, effect: e });
+                    }
+                    if (!st.impacted && curMs >= 90 && (sm.maxX >= impactX || sm.targetEnergy >= 2.0 || curMs >= estImpactMs)) {
+                        st.impacted = true;
+                        st.measuredImpactMs = curMs;
+                        if (st.filePath && durMs > 80) {
+                            saveVideoTiming(st.filePath, {
+                                durMs,
+                                launchMs: st.measuredLaunchMs ?? Math.max(0, curMs - 180),
+                                impactMs: st.measuredImpactMs,
+                                isStretched: false
+                            });
+                            st.cached = getCachedByNormalizedKey(st.filePath);
+                        }
+                        this._resolveImpact({ matched: true, missSide: null, effect: e });
+                    }
+                    return;
+                }
+                st.opticalMissCount++;
+                if (st.opticalActive || st.opticalMissCount < 6)
+                    return;
+            }
+        }
+        // 4. Fallback when media cannot be sampled or ended early
+        if (this.attackState === "closeDodge" && !st.dodged && (curMs >= Math.max(20, estImpactMs - 115 * rate) || ended)) {
+            st.dodged = true;
+            this._resolveDodge({ matched: true, missSide: null, effect: e });
+        }
+        if (!st.impacted && (curMs >= estImpactMs || ended)) {
+            st.impacted = true;
+            this._resolveImpact({ matched: true, missSide: null, effect: e });
+        }
+    }
+}
+/**
  * Lightweight secondary-target watcher for multi-target ranged volleys (`extraTargets`),
  * tracking AA's `"spot <extraTargetId>"` CanvasEffect created after `releaseWallTime`.
  */
@@ -1567,17 +2049,18 @@ export function waitForExtraTargetAAImpact({ attackerId, targetId, pos, attackSt
                         opticalActive: false,
                         opticalMissCount: 0,
                         foundAtWallMs: nowMs,
-                        missSide: attackState === "miss" ? computeDodgeSideFromEffect(match, pos) : null
+                        missSide: (attackState === "miss" || attackState === "closeDodge") ? computeDodgeSideFromEffect(match, pos) : null
                     };
                 }
             }
             if (tracked) {
                 const e = tracked.effect;
+                const isMissDodge = attackState === "miss" || attackState === "closeDodge";
                 if (!tracked.filePath && e._currentFilePath) {
                     tracked.filePath = normalizeFileKey(e._currentFilePath);
                     tracked.cached = getCachedByNormalizedKey(tracked.filePath);
                 }
-                if (attackState === "miss" && tracked.missSide === null) {
+                if (isMissDodge && tracked.missSide === null) {
                     tracked.missSide = computeDodgeSideFromEffect(e, pos);
                 }
                 const ended = Boolean(e._ended || e._isEnding || e.isDestroyed);
@@ -1589,7 +2072,7 @@ export function waitForExtraTargetAAImpact({ attackerId, targetId, pos, attackSt
                         tracked.cached = getCachedByNormalizedKey(tracked.filePath);
                     }
                     if (tracked.cached) {
-                        const targetMs = attackState === "miss"
+                        const targetMs = isMissDodge
                             ? Math.max(tracked.cached.launchMs + 15, tracked.cached.impactMs - (isFirearm ? 55 : 95) * rate)
                             : tracked.cached.impactMs;
                         if (curMs >= targetMs || ended) {
@@ -1605,10 +2088,10 @@ export function waitForExtraTargetAAImpact({ attackerId, targetId, pos, attackSt
                                 tracked.opticalActive = true;
                                 tracked.opticalMissCount = 0;
                                 if (tracked.isStretched) {
-                                    const threshX = attackState === "miss"
+                                    const threshX = isMissDodge
                                         ? sm.xStart + sm.span * 0.78
                                         : sm.xTarget - Math.max(2, Math.round(sm.span * 0.05));
-                                    if (sm.maxX >= threshX || (attackState !== "miss" && sm.targetEnergy >= 2.2)) {
+                                    if (sm.maxX >= threshX || (!isMissDodge && sm.targetEnergy >= 2.2)) {
                                         finish(true, tracked.missSide);
                                         return;
                                     }

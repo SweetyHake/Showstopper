@@ -67,7 +67,7 @@ export function createIntroOverlay({ html, clickDelay = 1500, autoCloseDelay = 0
         clearTimeout(clickTimer);
         clearTimeout(autoCloseTimer);
         clearTimeout(fadeTimer);
-        document.removeEventListener('keydown', escHandler);
+        window.removeEventListener('keydown', escHandler, true);
         overlay.remove();
         activeOverlays.delete(close);
         // Overlay is closing — stop any playing intro sound so it doesn't keep playing
@@ -100,8 +100,20 @@ export function createIntroOverlay({ html, clickDelay = 1500, autoCloseDelay = 0
             return;
         closing = true;
         clearTimeout(autoCloseTimer);
+        const reducedMotion = Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+        const effectiveFadeMs = reducedMotion ? Math.min(fadeMs, 100) : fadeMs;
+        overlay.style.pointerEvents = 'none';
         overlay.classList.add(closeClass);
-        fadeTimer = setTimeout(finish, fadeMs);
+        // Fade out audio smoothly alongside the visual exit instead of cutting it abruptly in finish()
+        try {
+            BaseEffect.fadeOutIntroSound(Math.min(effectiveFadeMs, 420));
+        }
+        catch (e) { /* noop */ }
+        try {
+            stopAllSynthSounds();
+        }
+        catch (e) { /* noop */ }
+        fadeTimer = setTimeout(finish, effectiveFadeMs);
     };
     const clickHandler = (e) => {
         if (!canClick) {
@@ -109,14 +121,32 @@ export function createIntroOverlay({ html, clickDelay = 1500, autoCloseDelay = 0
             e.stopPropagation();
             return;
         }
+        // Allow selecting text or dragging a scrollable description's scrollbar without dismissing
+        try {
+            const sel = globalThis.getSelection?.();
+            if (sel && sel.type === 'Range' && sel.toString().trim().length > 0)
+                return;
+        }
+        catch { /* ignore */ }
+        const target = e.target;
+        if (target && target !== overlay && target.scrollHeight > target.clientHeight + 2) {
+            const rect = target.getBoundingClientRect?.();
+            if (rect && e.clientX >= rect.left + target.clientWidth) {
+                return;
+            }
+        }
         close();
     };
     const escHandler = (e) => {
-        if (e.key === 'Escape')
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
             close();
+        }
     };
     overlay.addEventListener('click', clickHandler);
-    document.addEventListener('keydown', escHandler);
+    window.addEventListener('keydown', escHandler, true);
     clickTimer = setTimeout(() => {
         canClick = true;
     }, clickDelay);

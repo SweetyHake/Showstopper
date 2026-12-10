@@ -72,6 +72,8 @@ export class StatsWidget {
       </span>
       <span class="dvp-stat-sep dvp-voice-controls-sep">·</span>
       <span class="dvp-stat-item dvp-voice-controls"></span>
+      <span class="dvp-stat-sep dvp-request-controls-sep">·</span>
+      <span class="dvp-stat-item dvp-request-controls"></span>
     `;
         // Lives inside the native left UI zone (like portraits): inherits --ui-scale
         // and coordinates; positioned absolute at bottom-left via CSS.

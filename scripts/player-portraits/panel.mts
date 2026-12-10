@@ -3,6 +3,7 @@ import { VoiceModeController } from './voice-mode.mjs';
 import { dragPreview } from '../general/drag-preview.mjs';
 import { StatsWidget } from './stats-widget.mjs';
 import { PortraitContextMenu } from './context-menu.mjs';
+import { PlayerRequestsController } from './requests.mjs';
 import { getHp, getHpMax, hpPaths } from '../blood/vitals.mjs';
 import { is3DCanvasActive, pan3DCameraToToken } from '../integrations/levels-3d.mjs';
 
@@ -16,7 +17,7 @@ const QUALITY_LABEL_KEYS = {
 };
 
 export class DiscordVoicePortraits {
-  declare container; declare portraits; declare userData; declare mutedUsers; declare deafenedUsers; declare speakingUsers; declare nativeSpeaking; declare nativeMuted; declare nativeDeafened; declare nativeQuality; declare voiceMode; declare drag; declare stats; declare menu; declare discordToFoundryMap; declare displayModeOverrides; declare discordUserData; declare _hookRegistrations; declare _portraitAbortControllers; declare _discordRelayAvailable; declare _discordVoiceEnabled; declare _boundOnSpeakingStart; declare _boundOnSpeakingStop; declare _boundOnUserUpdated; declare _boundOnUpdateUser; declare _boundOnUpdateActor; declare _boundOnUserConnected; declare _boundOnCanvasReady; declare _boundOnCombatChange; declare _boundOnRenderPlayers; declare _boundOnResize; declare _hotbarResizeObserver; declare _discordProfiles; declare _portraitPx;
+  declare container; declare portraits; declare userData; declare mutedUsers; declare deafenedUsers; declare speakingUsers; declare nativeSpeaking; declare nativeMuted; declare nativeDeafened; declare nativeQuality; declare voiceMode; declare drag; declare stats; declare menu; declare requests; declare discordToFoundryMap; declare displayModeOverrides; declare discordUserData; declare _hookRegistrations; declare _portraitAbortControllers; declare _discordRelayAvailable; declare _discordVoiceEnabled; declare _boundOnSpeakingStart; declare _boundOnSpeakingStop; declare _boundOnUserUpdated; declare _boundOnUpdateUser; declare _boundOnUpdateActor; declare _boundOnUserConnected; declare _boundOnCanvasReady; declare _boundOnCombatChange; declare _boundOnRenderPlayers; declare _boundOnResize; declare _hotbarResizeObserver; declare _discordProfiles; declare _portraitPx;
   constructor() {
     this.container = null;
     this.portraits = new Map();
@@ -36,6 +37,7 @@ export class DiscordVoicePortraits {
     this.drag = null;
     this.stats = null;
     this.menu = null;
+    this.requests = null;
     this.discordToFoundryMap = new Map();
     this.displayModeOverrides = new Map();
     this.discordUserData = new Map();
@@ -77,6 +79,9 @@ export class DiscordVoicePortraits {
     // Stats widget (ping/FPS/breaktime) + AFK/voice-state intervals.
     this.stats = new StatsWidget(this);
     this.stats.start();
+    // Player requests queue (raise hand / urgent) mounted on portraits + stats bar.
+    this.requests = new PlayerRequestsController(this);
+    this.requests.init();
     this._boundOnResize = foundry.utils.debounce(() => this.applyPortraitSize(), 200);
     window.addEventListener("resize", this._boundOnResize);
 
@@ -357,7 +362,10 @@ _loadInitialDiscordState() {
     }
   }
 
-  _onUserConnected() {
+  _onUserConnected(user, connected) {
+    if (connected === false && user?.id) {
+      this.requests?.onUserDisconnected(user.id);
+    }
     this.renderPortraits();
   }
 
@@ -759,6 +767,7 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
     this._updateHealthBar(data.foundryUserId);
     this._updateAFKDisplay(el, data.foundryUserId);
     this._updateBreaktimeDisplay(el, data.foundryUserId);
+    this.requests?.syncPortrait(data.foundryUserId);
   }
 
   _removePortrait(id) {
@@ -1075,6 +1084,7 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
     // Migrate native AV controls into the fresh host next to ping (if voice
     // mode is active and they were living in the standalone pill).
     this.voiceMode?.syncControls();
+    this.requests?.syncControls();
   }
 
   /** Compat helper (apps.mjs): update stats widget values. */
@@ -1143,6 +1153,8 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
     // _releaseControls would miss the host and leave the dock without mic/camera buttons
     this.voiceMode?.destroy();
     this.voiceMode = null;
+    this.requests?.destroy();
+    this.requests = null;
     // Stats widget: intervals + DOM (hosts AV controls inside).
     this.stats?.stop();
     this.stats = null;

@@ -9,10 +9,12 @@ import { STAIN } from '../blood/stains.mjs';
 import { BaseEffect, normalizeExecOptions, resolveLocalizableText } from './base-effect.mjs';
 import { defineEffect } from './define-effect.mjs';
 import { finisherEffects, defineFinisher, registerFinisher, unregisterFinisher, buildFinishersAPI } from './finishers/index.mjs';
+import { clearCorpse, syncTokenCorpseHoles, detachTokenCorpseHoles, getTokenCorpseDimensions, getCorpseHolesFilterClass } from './finishers/corpse-holes.mjs';
 import { FinisherEffect } from './finishers/finisher-effect.mjs';
 import { FinisherRunner, Ease, lerpColor, ParticleTextures } from './finishers/finisher-engine.mjs';
 import { jb2aReady, playSequencerEffects, hasSequencer, hasJB2A, sequencerShake, showstopperBlood, splatterSplash } from './finishers/finisher-integrations.mjs';
-import { playFinisherSound, FINISHER_SOUND_FLAVORS, stopAllFinisherSounds } from './finishers/finisher-audio.mjs';
+import { playFinisherSound, playFinisherBeat, FINISHER_SOUND_FLAVORS, stopAllFinisherSounds, getActiveSynthVoiceCount } from './finishers/finisher-audio.mjs';
+import { PSFX_AUDIO_PROFILES, getPsfxAudioProfile, resolvePsfxKey, resolvePsfxFileUrl, playLocalPsfx, stopLocalPsfxByTag, preloadPsfxKeys, getActiveLocalPsfxCount } from '../core/psfx-audio.mjs';
 import { introQueue } from './intro-queue.mjs';
 import { effectRegistry } from './registry.mjs';
 import { getActorIntroData, buildPortraitInlineStyle, resolveIntroTarget, getActorPreferredIntroId, getLocalizedCreatureType, stripBracketTranslation } from './utils/actor-intro-data.mjs';
@@ -205,6 +207,11 @@ export function buildSDKAPI() {
         BaseEffect,
         FinisherEffect,
         FinisherRunner,
+        clearCorpse,
+        syncTokenCorpseHoles,
+        detachTokenCorpseHoles,
+        getTokenCorpseDimensions,
+        getCorpseHolesFilterClass,
         Ease,
         lerpColor,
         ParticleTextures,
@@ -216,8 +223,18 @@ export function buildSDKAPI() {
         showstopperBlood,
         splatterSplash,
         playFinisherSound,
+        playFinisherBeat,
         FINISHER_SOUND_FLAVORS,
         stopAllFinisherSounds,
+        getActiveSynthVoiceCount,
+        PSFX_AUDIO_PROFILES,
+        getPsfxAudioProfile,
+        resolvePsfxKey,
+        resolvePsfxFileUrl,
+        playLocalPsfx,
+        stopLocalPsfxByTag,
+        preloadPsfxKeys,
+        getActiveLocalPsfxCount,
         STAIN,
         groundStainDefs: _groundStainDefsProxy,
         CanvasEffect,

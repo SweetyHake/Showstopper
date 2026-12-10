@@ -4,7 +4,14 @@ import { resizeImageTo1024, isAnimatedImage } from '../../utils/image-utils.mjs'
 export function getActorDisplayName(actor, token = null) {
   const flagName = actor.getFlag(MODULE_ID, 'introDisplayName');
   if (flagName) return flagName;
-  
+
+  try {
+    const fameCustom = globalThis.game?.modules?.get?.('fameosity')?.api?.getCustomName?.(actor?.id);
+    if (typeof fameCustom === 'string' && fameCustom.trim()) {
+      return fameCustom.trim();
+    }
+  } catch { /* ignore if fameosity is unavailable */ }
+
   let name = token?.name || actor.name;
   name = name.replace(/\s*\[[^\]]*\]/g, '');
   name = name.split('/')[0].trim();
@@ -20,13 +27,13 @@ export function getActorDisplayPortrait(actor, token = null) {
     if (game.system?.id === 'dnd5e') {
       const showTokenPortrait = actor.getFlag('dnd5e', 'showTokenPortrait');
       if (showTokenPortrait) {
-        return token?.texture?.src || actor.prototypeToken?.texture?.src || actor.img;
+        return token?.texture?.src || actor.prototypeToken?.texture?.src || actor.img || 'icons/svg/mystery-man.svg';
       }
     }
   } catch (e) {
   }
   
-  return actor.img;
+  return actor.img || token?.texture?.src || actor.prototypeToken?.texture?.src || 'icons/svg/mystery-man.svg';
 }
 
 export async function getActorDisplayPortraitProcessed(actor, token = null) {
