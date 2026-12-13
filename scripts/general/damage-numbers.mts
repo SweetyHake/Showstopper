@@ -719,23 +719,29 @@ function triggerTokenRingFlash(actor: any, changes: any): void {
   }
 }
 
-function patchSystemDisplayTokenEffect(): void {
-  const ActorDoc = CONFIG?.Actor?.documentClass;
-  const proto = ActorDoc?.prototype;
-  if (!proto || typeof proto._displayTokenEffect !== "function") return;
-  if (proto.__ssCombatNumbersPatched) return;
-  proto.__ssCombatNumbersPatched = true;
+let _displayTokenEffectWrapped = false;
 
-  const nativeDisplay = proto._displayTokenEffect;
-  proto._displayTokenEffect = function (changes: any, ...rest: any[]) {
-    try {
-      if (isFeatureActive() && isActorMuted(this)) {
-        triggerTokenRingFlash(this, changes);
-        return;
-      }
-    } catch { /* fall back to system implementation on error */ }
-    return nativeDisplay.call(this, changes, ...rest);
-  };
+function patchSystemDisplayTokenEffect(): void {
+  if (_displayTokenEffectWrapped) return;
+  if (typeof (globalThis as any).libWrapper?.register !== "function") return;
+  const ActorDoc = CONFIG?.Actor?.documentClass;
+  if (typeof ActorDoc?.prototype?._displayTokenEffect !== "function") return;
+  _displayTokenEffectWrapped = true;
+
+  (globalThis as any).libWrapper.register(
+    MODULE_ID,
+    "CONFIG.Actor.documentClass.prototype._displayTokenEffect",
+    function (this: any, wrapped: Function, changes: any, ...rest: any[]) {
+      try {
+        if (isFeatureActive() && isActorMuted(this)) {
+          triggerTokenRingFlash(this, changes);
+          return;
+        }
+      } catch { /* fall back to system implementation on error */ }
+      return wrapped.call(this, changes, ...rest);
+    },
+    "MIXED"
+  );
 }
 
 function recordPreUpdateHp(actor: any, hpPatch: any): void {
@@ -976,36 +982,16 @@ function handleScrollingTextIntercept(
 
 function installScrollingTextInterceptor(): void {
   if (_scrollingTextLibWrapped) return;
+  if (typeof (globalThis as any).libWrapper?.register !== "function") return;
+  if (typeof foundry?.canvas?.groups?.InterfaceCanvasGroup?.prototype?.createScrollingText !== "function") return;
 
-  const hasLibWrapper =
-    typeof (globalThis as any).libWrapper?.register === "function" &&
-    Boolean(game?.modules?.get?.("lib-wrapper")?.active);
-  if (hasLibWrapper) {
-    try {
-      (globalThis as any).libWrapper.register(
-        MODULE_ID,
-        "foundry.canvas.groups.InterfaceCanvasGroup.prototype.createScrollingText",
-        handleScrollingTextIntercept,
-        "MIXED"
-      );
-      _scrollingTextLibWrapped = true;
-      return;
-    } catch (err) {
-      console.warn(`${MODULE_ID} | libWrapper registration failed for createScrollingText, falling back to direct wrap:`, err);
-    }
-  }
-
-  const proto = foundry?.canvas?.groups?.InterfaceCanvasGroup?.prototype
-    ?? canvas?.interface?.constructor?.prototype;
-  if (!proto || typeof proto.createScrollingText !== "function") return;
-  if ((proto.createScrollingText as any).__ssCombatNumbersFn) return;
-
-  const nativeScrollingText = proto.createScrollingText;
-  const wrappedScrollingText: any = function (this: any, origin: any, content: any, options: any, ...rest: any[]) {
-    return handleScrollingTextIntercept.call(this, nativeScrollingText, origin, content, options, ...rest);
-  };
-  wrappedScrollingText.__ssCombatNumbersFn = true;
-  proto.createScrollingText = wrappedScrollingText;
+  (globalThis as any).libWrapper.register(
+    MODULE_ID,
+    "foundry.canvas.groups.InterfaceCanvasGroup.prototype.createScrollingText",
+    handleScrollingTextIntercept,
+    "MIXED"
+  );
+  _scrollingTextLibWrapped = true;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

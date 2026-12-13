@@ -897,7 +897,6 @@ export function stopAllFlashes3D() {
 }
 let _bloodSource = null;
 let _bloodGroup = null;
-let _bloodAtlasCanvas = null;
 let _bloodAtlasTex = null;
 let _bloodFallbackGeo = null;
 const _bloodDecals = new Map(); // stainId -> ProjectedDecal | THREE.Mesh
@@ -971,7 +970,6 @@ function _ensureBloodAtlasTexture(THREE) {
         ctx.drawImage(atlases.detail, 0, 0, atlases.detail.width, atlases.detail.height, 0, 0, w, h);
         ctx.restore();
     }
-    _bloodAtlasCanvas = cv;
     const tex = new THREE.CanvasTexture(cv);
     // Keep top-left origin matching Canvas2D so `(local.xz + 0.5)` maps directly without vertical inversion
     tex.flipY = false;
@@ -1524,7 +1522,6 @@ export function teardown3DIntegration({ disposeAtlas = false } = {}) {
         }
         catch { /* ignore */ }
         _bloodAtlasTex = null;
-        _bloodAtlasCanvas = null;
     }
     if (disposeAtlas && _pDropTex) {
         try {

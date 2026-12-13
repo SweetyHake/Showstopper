@@ -1,4 +1,6 @@
 import { registerAPI } from "../core/runtime.mjs";
+import { registerBaseLightUniformsHook } from "../core/light-uniforms-hook.mjs";
+import { registerLightingShaderUniformsHook, registerLightingShaderCreateHook } from "../core/lighting-shader-hook.mjs";
 
 /* ─── Constants & Defaults ─── */
 
@@ -267,18 +269,10 @@ function patchAdaptiveLightingShaders() {
   _shadersPatched = true;
 
   // 1) Inject uniform declarations into AdaptiveLightingShader.FRAGMENT_UNIFORMS (inherited by ALL light/vision shaders)
-  const desc = Object.getOwnPropertyDescriptor(ALS, "FRAGMENT_UNIFORMS");
-  if (desc?.get) {
-    const origGet = desc.get;
-    Object.defineProperty(ALS, "FRAGMENT_UNIFORMS", {
-      configurable: true,
-      get() {
-        const base = origGet.call(this);
-        if (base.includes("ssSoftEdge")) return base;
-        return `${base}\n  uniform float ssSoftEdge;\n  uniform float ssPhotoStrength;\n`;
-      }
-    });
-  }
+  registerLightingShaderUniformsHook((base: string) => {
+    if (base.includes("ssSoftEdge")) return base;
+    return `${base}\n  uniform float ssSoftEdge;\n  uniform float ssPhotoStrength;\n`;
+  });
 
   // 2) Smooth bright-to-dim transition without harsh concentric rings
   ALS.SWITCH_COLOR = `
@@ -318,16 +312,15 @@ function patchAdaptiveLightingShaders() {
     }
   `;
 
-  // 4) Ensure defaultUniforms always carry 0.0 fallback for ssSoftEdge/ssPhotoStrength on every shader instance
-  const origCreate = ALS.create;
-  if (typeof origCreate === "function" && !origCreate.__showstopperImmersive) {
-    const wrappedCreate = function (this: any, defaultUniforms?: any) {
-      const merged = Object.assign({ ssSoftEdge: 0.0, ssPhotoStrength: 0.0 }, defaultUniforms);
-      return origCreate.call(this, merged);
-    };
-    wrappedCreate.__showstopperImmersive = true;
-    ALS.create = wrappedCreate;
-  }
+  // 4) Ensure every created shader instance carries 0.0 fallback for ssSoftEdge/ssPhotoStrength
+  // (AbstractBaseShader.create strips unknown keys via insertKeys: false before constructing the shader).
+  registerLightingShaderCreateHook((shader: any, defaultUniforms?: any) => {
+    const u = shader?.uniforms;
+    if (u) {
+      if (u.ssSoftEdge === undefined) u.ssSoftEdge = defaultUniforms?.ssSoftEdge ?? 0.0;
+      if (u.ssPhotoStrength === undefined) u.ssPhotoStrength = defaultUniforms?.ssPhotoStrength ?? 0.0;
+    }
+  });
 }
 
 function resolveLightCurveForSource(source: any): { softEdge: number; photo: number } {
@@ -369,33 +362,17 @@ function patchLightAndVisionSources() {
   if (_sourcesPatched) return;
   _sourcesPatched = true;
 
-  const hasLibWrapper = typeof libWrapper !== "undefined" && Boolean(game.modules?.get("lib-wrapper")?.active);
-
-  // BaseLightSource#_updateCommonUniforms
-  const BaseLightCls = foundry.canvas?.sources?.BaseLightSource;
-  if (BaseLightCls?.prototype?._updateCommonUniforms) {
-    const wrapLightUniforms = function (this: any, wrapped: Function, shader: any) {
-      wrapped.call(this, shader);
-      const u = shader?.uniforms;
-      if (!u) return;
-      const { softEdge, photo } = resolveLightCurveForSource(this);
-      u.ssSoftEdge = softEdge;
-      u.ssPhotoStrength = photo;
-    };
-
-    if (hasLibWrapper) {
-      libWrapper.register(MODULE_ID, "foundry.canvas.sources.BaseLightSource.prototype._updateCommonUniforms", wrapLightUniforms, "WRAPPER");
-    } else if (!BaseLightCls.prototype._updateCommonUniforms.__showstopperImmersive) {
-      const orig = BaseLightCls.prototype._updateCommonUniforms;
-      const patched = function (this: any, shader: any) {
-        return wrapLightUniforms.call(this, orig, shader);
-      };
-      patched.__showstopperImmersive = true;
-      BaseLightCls.prototype._updateCommonUniforms = patched;
-    }
-  }
+  // BaseLightSource#_updateCommonUniforms (shared hook with door-lighting)
+  registerBaseLightUniformsHook((source: any, shader: any) => {
+    const u = shader?.uniforms;
+    if (!u) return;
+    const { softEdge, photo } = resolveLightCurveForSource(source);
+    u.ssSoftEdge = softEdge;
+    u.ssPhotoStrength = photo;
+  });
 
   // PointVisionSource#_updateCommonUniforms
+  if (typeof libWrapper?.register !== "function") return;
   const VisionCls = foundry.canvas?.sources?.PointVisionSource;
   if (VisionCls?.prototype?._updateCommonUniforms) {
     const wrapVisionUniforms = function (this: any, wrapped: Function, shader: any) {
@@ -410,17 +387,7 @@ function patchLightAndVisionSources() {
         u.ssPhotoStrength = 0.0;
       }
     };
-
-    if (hasLibWrapper) {
-      libWrapper.register(MODULE_ID, "foundry.canvas.sources.PointVisionSource.prototype._updateCommonUniforms", wrapVisionUniforms, "WRAPPER");
-    } else if (!VisionCls.prototype._updateCommonUniforms.__showstopperImmersive) {
-      const orig = VisionCls.prototype._updateCommonUniforms;
-      const patched = function (this: any, shader: any) {
-        return wrapVisionUniforms.call(this, orig, shader);
-      };
-      patched.__showstopperImmersive = true;
-      VisionCls.prototype._updateCommonUniforms = patched;
-    }
+    libWrapper.register(MODULE_ID, "foundry.canvas.sources.PointVisionSource.prototype._updateCommonUniforms", wrapVisionUniforms, "WRAPPER");
   }
 }
 

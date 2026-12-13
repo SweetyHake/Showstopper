@@ -15,6 +15,7 @@
  *      tinting driven by the portrait's luminance relief.
  */
 import { MODULE_ID } from '../config.mjs';
+import { registerTokenPrepareAnimationMiddleware } from '../core/token-prepare-animation-hook.mjs';
 import { hashStr, mintSeed, Rng } from './rng.mjs';
 import { parseColor, toHex8, mixHex } from './colors.mjs';
 import { sceneWeatherInfo } from './util.mjs';
@@ -1293,7 +1294,6 @@ function updateAllSceneCoats() {
     }
 }
 /* ------------------- texture-transition blood preservation ------------------- */
-const _patchedTransitionProtos = new WeakSet();
 function isTextureTransitionFilter(f) {
     if (!f || typeof f !== 'object')
         return false;
@@ -1314,154 +1314,134 @@ function isTextureTransitionFilter(f) {
  * `renderTexture` (preserving Foundry's precomputed bounds), blood transitions smoothly
  * from the old silhouette onto the new silhouette without disappearing.
  */
-export function installTransitionBloodPatch(TokenClass) {
-    const candidates = [
-        TokenClass,
-        globalThis.CONFIG?.Token?.objectClass,
-        globalThis.foundry?.canvas?.placeables?.Token
-    ].filter(c => c?.prototype);
-    let patchedAny = false;
-    for (const Cls of candidates) {
-        const proto = Cls.prototype;
-        if (_patchedTransitionProtos.has(proto))
-            continue;
-        if (!Object.prototype.hasOwnProperty.call(proto, '_prepareAnimation') && Cls !== candidates[candidates.length - 1]) {
-            continue;
-        }
-        const origPrepare = proto._prepareAnimation;
-        if (typeof origPrepare !== 'function')
-            continue;
-        _patchedTransitionProtos.add(proto);
-        patchedAny = true;
-        proto._prepareAnimation = function (from, changes, context, options = {}) {
-            const preList = Array.isArray(context?.preAnimate) ? context.preAnimate : null;
-            const preLenBefore = preList ? preList.length : 0;
-            const prevFilters = Array.isArray(this?.mesh?.filters) ? new Set(this.mesh.filters) : null;
-            const attrs = origPrepare.call(this, from, changes, context, options);
-            if (!preList || preList.length <= preLenBefore || !this?.mesh || this.destroyed) {
-                return attrs;
-            }
-            const textureChanged = Boolean(changes && ('texture' in changes) && changes.texture && ('src' in changes.texture));
-            const ringEnabled = Boolean(this.document?.ring?.enabled);
-            const subjectChanged = Boolean(ringEnabled && changes && ('ring' in changes) && changes.ring?.subject && ('texture' in changes.ring.subject));
-            if (!textureChanged && !subjectChanged)
-                return attrs;
-            const allowed = isOverlaySettingEnabled()
-                && !this.document?.hidden
-                && !hasExternalTokenBlood();
-            const severity = allowed ? getTokenBlood(this) : 0;
-            if (!(severity > 0.002))
-                return attrs;
-            const meshFilters = Array.isArray(this.mesh.filters) ? this.mesh.filters : [];
-            const transitionFilter = meshFilters.find((f) => (!prevFilters || !prevFilters.has(f)) && isTextureTransitionFilter(f));
-            if (!transitionFilter)
-                return attrs;
-            const sourceToken = this;
-            const sourceDoc = sourceToken.document;
-            const docId = sourceDoc?.id;
-            const sourceSeed = getTokenBloodSeed(sourceToken);
-            const sourcePigment = resolvePigmentForToken(sourceToken);
-            const addedPre = preList.splice(preLenBefore);
-            let cancelled = false;
-            let targetCoat = null;
-            preList.push(async (ctx) => {
-                let capturedTargetToken = null;
-                // `Token.#prepareTargetToken` uses `this.document.clone()` (no `keepId`), so the
-                // temporary clone has `document.id === null` while preserving `actorId`/`name`.
-                const onCreateTokenMesh = (tok) => {
-                    if (!tok || tok === sourceToken)
-                        return;
-                    const td = tok.document;
-                    if (td && td.id !== null && td.id !== undefined && docId !== undefined && td.id !== docId)
-                        return;
-                    if (td && sourceDoc) {
-                        if (sourceDoc.actorId !== undefined && td.actorId !== sourceDoc.actorId)
-                            return;
-                        if (sourceDoc.name !== undefined && td.name !== sourceDoc.name)
-                            return;
-                    }
-                    capturedTargetToken = tok;
-                };
-                const hookId = typeof Hooks?.on === 'function'
-                    ? Hooks.on('createTokenMesh', onCreateTokenMesh)
-                    : null;
-                try {
-                    await Promise.all(addedPre.map((fn) => fn(ctx)));
-                }
-                finally {
-                    if (hookId !== null && typeof Hooks?.off === 'function') {
-                        Hooks.off('createTokenMesh', hookId);
-                    }
-                }
-                if (cancelled || sourceToken.destroyed)
+function handleBloodiedTransitionPrepareAnimation(sourceToken, from, changes, context, options = {}, next) {
+    const preList = Array.isArray(context?.preAnimate) ? context.preAnimate : null;
+    const preLenBefore = preList ? preList.length : 0;
+    const prevFilters = Array.isArray(sourceToken?.mesh?.filters) ? new Set(sourceToken.mesh.filters) : null;
+    const attrs = next(from, changes, context, options);
+    if (!preList || preList.length <= preLenBefore || !sourceToken?.mesh || sourceToken.destroyed) {
+        return attrs;
+    }
+    const textureChanged = Boolean(changes && ('texture' in changes) && changes.texture && ('src' in changes.texture));
+    const ringEnabled = Boolean(sourceToken.document?.ring?.enabled);
+    const subjectChanged = Boolean(ringEnabled && changes && ('ring' in changes) && changes.ring?.subject && ('texture' in changes.ring.subject));
+    if (!textureChanged && !subjectChanged)
+        return attrs;
+    const allowed = isOverlaySettingEnabled()
+        && !sourceToken.document?.hidden
+        && !hasExternalTokenBlood();
+    const severity = allowed ? getTokenBlood(sourceToken) : 0;
+    if (!(severity > 0.002))
+        return attrs;
+    const meshFilters = Array.isArray(sourceToken.mesh.filters) ? sourceToken.mesh.filters : [];
+    const transitionFilter = meshFilters.find((f) => (!prevFilters || !prevFilters.has(f)) && isTextureTransitionFilter(f));
+    if (!transitionFilter)
+        return attrs;
+    const sourceDoc = sourceToken.document;
+    const docId = sourceDoc?.id;
+    const sourceSeed = getTokenBloodSeed(sourceToken);
+    const sourcePigment = resolvePigmentForToken(sourceToken);
+    const addedPre = preList.splice(preLenBefore);
+    let cancelled = false;
+    let targetCoat = null;
+    preList.push(async (ctx) => {
+        let capturedTargetToken = null;
+        // `Token.#prepareTargetToken` uses `this.document.clone()` (no `keepId`), so the
+        // temporary clone has `document.id === null` while preserving `actorId`/`name`.
+        const onCreateTokenMesh = (tok) => {
+            if (!tok || tok === sourceToken)
+                return;
+            const td = tok.document;
+            if (td && td.id !== null && td.id !== undefined && docId !== undefined && td.id !== docId)
+                return;
+            if (td && sourceDoc) {
+                if (sourceDoc.actorId !== undefined && td.actorId !== sourceDoc.actorId)
                     return;
-                // Re-align source coat in case `Token.#updatePadding` adjusted `sourceToken.mesh.paddingX/Y`
+                if (sourceDoc.name !== undefined && td.name !== sourceDoc.name)
+                    return;
+            }
+            capturedTargetToken = tok;
+        };
+        const hookId = typeof Hooks?.on === 'function'
+            ? Hooks.on('createTokenMesh', onCreateTokenMesh)
+            : null;
+        try {
+            await Promise.all(addedPre.map((fn) => fn(ctx)));
+        }
+        finally {
+            if (hookId !== null && typeof Hooks?.off === 'function') {
+                Hooks.off('createTokenMesh', hookId);
+            }
+        }
+        if (cancelled || sourceToken.destroyed)
+            return;
+        // Re-align source coat in case `Token.#updatePadding` adjusted `sourceToken.mesh.paddingX/Y`
+        try {
+            _activeCoats.get(sourceToken)?.alignWithHostMesh();
+        }
+        catch { /* noop */ }
+        const targetToken = capturedTargetToken;
+        const targetMesh = targetToken?.mesh;
+        const renderTexture = transitionFilter.uniforms?.targetTexture;
+        const renderer = canvas?.app?.renderer;
+        if (!targetToken || !targetMesh || targetMesh.destroyed || !renderTexture || renderTexture.valid === false || !renderer) {
+            return;
+        }
+        try {
+            const liveSeverity = isOverlaySettingEnabled() && !sourceToken.document?.hidden && !hasExternalTokenBlood()
+                ? getTokenBlood(sourceToken)
+                : 0;
+            if (!(liveSeverity > 0.002))
+                return;
+            const coat = new WoundCoatSprite(targetToken, sourceSeed);
+            if (coat.coatFilter && Number.isFinite(Number(renderTexture.resolution)) && Number(renderTexture.resolution) > 0) {
+                coat.coatFilter.resolution = Number(renderTexture.resolution);
+            }
+            coat.updatePigment(sourcePigment);
+            coat.alignWithHostMesh({ isTransitionTarget: true, seedOverride: sourceSeed });
+            coat.driveSeverity(liveSeverity, false);
+            if (!coat.visible) {
+                coat.destroy({ children: true });
+                return;
+            }
+            targetCoat = coat;
+            // Re-render `targetMesh` (with `targetCoat` attached) into the EXISTING `renderTexture`
+            // so its dimensions/framing remain byte-identical to what Foundry computed before adding
+            // children; any `context.onAnimate` ring-effect re-renders will also include `targetCoat`.
+            renderer.render(targetMesh, { renderTexture, clear: true });
+        }
+        catch {
+            if (targetCoat && !targetCoat.destroyed) {
                 try {
-                    _activeCoats.get(sourceToken)?.alignWithHostMesh();
+                    targetCoat.destroy({ children: true });
                 }
                 catch { /* noop */ }
-                const targetToken = capturedTargetToken;
-                const targetMesh = targetToken?.mesh;
-                const renderTexture = transitionFilter.uniforms?.targetTexture;
-                const renderer = canvas?.app?.renderer;
-                if (!targetToken || !targetMesh || targetMesh.destroyed || !renderTexture || renderTexture.valid === false || !renderer) {
-                    return;
-                }
-                try {
-                    const liveSeverity = isOverlaySettingEnabled() && !sourceToken.document?.hidden && !hasExternalTokenBlood()
-                        ? getTokenBlood(sourceToken)
-                        : 0;
-                    if (!(liveSeverity > 0.002))
-                        return;
-                    const coat = new WoundCoatSprite(targetToken, sourceSeed);
-                    if (coat.coatFilter && Number.isFinite(Number(renderTexture.resolution)) && Number(renderTexture.resolution) > 0) {
-                        coat.coatFilter.resolution = Number(renderTexture.resolution);
-                    }
-                    coat.updatePigment(sourcePigment);
-                    coat.alignWithHostMesh({ isTransitionTarget: true, seedOverride: sourceSeed });
-                    coat.driveSeverity(liveSeverity, false);
-                    if (!coat.visible) {
-                        coat.destroy({ children: true });
-                        return;
-                    }
-                    targetCoat = coat;
-                    // Re-render `targetMesh` (with `targetCoat` attached) into the EXISTING `renderTexture`
-                    // so its dimensions/framing remain byte-identical to what Foundry computed before adding
-                    // children; any `context.onAnimate` ring-effect re-renders will also include `targetCoat`.
-                    renderer.render(targetMesh, { renderTexture, clear: true });
-                }
-                catch {
-                    if (targetCoat && !targetCoat.destroyed) {
-                        try {
-                            targetCoat.destroy({ children: true });
-                        }
-                        catch { /* noop */ }
-                    }
-                    targetCoat = null;
-                }
-            });
-            if (Array.isArray(context?.postAnimate)) {
-                context.postAnimate.push(async () => {
-                    cancelled = true;
-                    await Promise.resolve();
-                    if (targetCoat && !targetCoat.destroyed) {
-                        try {
-                            targetCoat.destroy({ children: true });
-                        }
-                        catch { /* noop */ }
-                    }
-                    targetCoat = null;
-                    // Foundry resets `this.mesh.padding = 0` in its own `postAnimate`; re-sync `uClipRect`.
-                    try {
-                        _activeCoats.get(sourceToken)?.alignWithHostMesh();
-                    }
-                    catch { /* noop */ }
-                });
             }
-            return attrs;
-        };
+            targetCoat = null;
+        }
+    });
+    if (Array.isArray(context?.postAnimate)) {
+        context.postAnimate.push(async () => {
+            cancelled = true;
+            await Promise.resolve();
+            if (targetCoat && !targetCoat.destroyed) {
+                try {
+                    targetCoat.destroy({ children: true });
+                }
+                catch { /* noop */ }
+            }
+            targetCoat = null;
+            // Foundry resets `this.mesh.padding = 0` in its own `postAnimate`; re-sync `uClipRect`.
+            try {
+                _activeCoats.get(sourceToken)?.alignWithHostMesh();
+            }
+            catch { /* noop */ }
+        });
     }
-    return patchedAny;
+    return attrs;
+}
+export function installTransitionBloodPatch(TokenClass) {
+    return registerTokenPrepareAnimationMiddleware(handleBloodiedTransitionPrepareAnimation, TokenClass);
 }
 /* -------------------------------- public contract -------------------------------- */
 export function syncBloodiedAll() {

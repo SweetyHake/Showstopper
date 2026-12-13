@@ -9,6 +9,7 @@
 import { registerAPI } from "../core/runtime.mjs";
 import { getCameraDeltaSec } from "../core/time-dilation.mjs";
 import { is3DCanvasActive } from "../integrations/levels-3d.mjs";
+import { registerCanvasAnimatePanMiddleware } from "../core/canvas-pan-hook.mjs";
 
 const MODULE_ID = "showstopper";
 const SETTING_NS = "smoothCamera";
@@ -37,7 +38,7 @@ const SETTING_TYPES: Record<keyof SmoothCameraSettings, any> = {
   followSpeed: Number
 };
 
-const PATCH_ORIG = Symbol("showstopper.smoothCamera.orig");
+
 const POS_EPSILON = 0.5;
 const VEL_EPSILON = 2.0;
 const LOG_SCALE_EPSILON = 0.002;
@@ -56,16 +57,6 @@ function readSetting<K extends keyof SmoothCameraSettings>(key: K): SmoothCamera
     if (val !== undefined) return val as SmoothCameraSettings[K];
   } catch { /* fallback before init / headless tests */ }
   return DEFAULTS[key];
-}
-
-function unwrapOriginal<T extends Function>(fn: any): T {
-  let cur = fn;
-  const seen = new Set();
-  while (cur && typeof cur === "function" && cur[PATCH_ORIG] && !seen.has(cur)) {
-    seen.add(cur);
-    cur = cur[PATCH_ORIG];
-  }
-  return cur;
 }
 
 function resolveClientToWorld(clientX: number, clientY: number): { x: number; y: number } | null {
@@ -118,15 +109,8 @@ class SmoothCameraController {
   declare _velY: number;
   declare _manualImmuneUntil: number;
   declare _panResolvers: Array<() => void>;
-  declare _hadOwnPan: boolean;
-  declare _hadOwnAnimatePan: boolean;
-  declare _origPan: any;
-  declare _origAnimatePan: any;
-  declare _origWheel: any;
-  declare _origDragStart: any;
-  declare _origDragMove: any;
-  declare _origDragDrop: any;
-  declare _origDragCancel: any;
+  declare _wrapperIds: number[];
+  declare _unregisterAnimatePan: (() => void) | null;
   declare _onWindowEndDrag: (() => void) | null;
   declare _boundTick: () => void;
 
@@ -150,13 +134,8 @@ class SmoothCameraController {
     this._velY = 0;
     this._manualImmuneUntil = 0;
     this._panResolvers = [];
-    this._origPan = null;
-    this._origAnimatePan = null;
-    this._origWheel = null;
-    this._origDragStart = null;
-    this._origDragMove = null;
-    this._origDragDrop = null;
-    this._origDragCancel = null;
+    this._wrapperIds = [];
+    this._unregisterAnimatePan = null;
     this._onWindowEndDrag = null;
     this._boundTick = () => this._tick();
   }
@@ -216,15 +195,18 @@ class SmoothCameraController {
     const js = tok._ssJumpState;
     const paceX = Number(js?.paceOffsetX) || 0;
     const paceY = Number(js?.paceOffsetY) || 0;
-    // Include steady airborne hover lift (free of sinusoidal bob and free of camera-dependent parallax)
+    // Include steady airborne hover lift and elevation lift (free of sinusoidal bob and free of camera-dependent parallax)
     const hoverBlend = Number(tok._ssHoverBlend) || 0;
     const steadyLiftY = (hoverBlend > 0.02 && Number.isFinite(Number(js?.steadyLiftY)))
       ? ((Number(js.steadyLiftY) - paceY) * 0.55)
       : 0;
+    const perspLiftY = Number.isFinite(Number(tok._ssPerspLiftY))
+      ? (Number(tok._ssPerspLiftY) * 0.55)
+      : 0;
 
     return {
       x: cx + paceX,
-      y: cy + paceY + steadyLiftY
+      y: cy + paceY + steadyLiftY + perspLiftY
     };
   }
 
@@ -355,84 +337,52 @@ class SmoothCameraController {
   resetForCanvasInit(): void {
     this.cancelAll();
     this._manualImmuneUntil = 0;
-    this._detachWindowListeners();
-    this._origPan = null;
-    this._origAnimatePan = null;
-    this._origWheel = null;
-    this._origDragStart = null;
-    this._origDragMove = null;
-    this._origDragDrop = null;
-    this._origDragCancel = null;
-    this._attached = false;
   }
 
   attach(): void {
-    if (this._attached || !canvas) return;
+    if (this._attached) return;
+    if (typeof libWrapper?.register !== "function") return;
+    const CanvasProto = foundry?.canvas?.Canvas?.prototype;
+    if (!CanvasProto) return;
     this._attached = true;
 
-    this._hadOwnPan = Object.prototype.hasOwnProperty.call(canvas, "pan");
-    this._hadOwnAnimatePan = Object.prototype.hasOwnProperty.call(canvas, "animatePan");
-    const origPan = unwrapOriginal<any>(canvas.pan);
-    const origAnimatePan = unwrapOriginal<any>(canvas.animatePan);
-    const origWheel = unwrapOriginal<any>(canvas._onMouseWheel);
-    const origDragStart = unwrapOriginal<any>(canvas._onDragRightStart);
-    const origDragMove = unwrapOriginal<any>(canvas._onDragRightMove);
-    const origDragDrop = unwrapOriginal<any>(canvas._onDragRightDrop);
-    const origDragCancel = unwrapOriginal<any>(canvas._onDragRightCancel);
-
-    this._origPan = origPan.bind(canvas);
-    this._origAnimatePan = origAnimatePan.bind(canvas);
-    this._origWheel = origWheel;
-    this._origDragStart = origDragStart;
-    this._origDragMove = origDragMove;
-    this._origDragDrop = origDragDrop;
-    this._origDragCancel = origDragCancel;
-
     const self = this;
-
-    const panWrapper: any = function (opts: any) {
-      return self._handlePan(this, opts);
+    const reg = (method: string, fn: Function, type: "WRAPPER" | "MIXED") => {
+      if (typeof CanvasProto[method] !== "function") return;
+      const id = libWrapper.register(MODULE_ID, `foundry.canvas.Canvas.prototype.${method}`, fn, type);
+      if (typeof id === "number") this._wrapperIds.push(id);
     };
-    panWrapper[PATCH_ORIG] = origPan;
-    canvas.pan = panWrapper;
 
-    const animatePanWrapper: any = function (target: any, options: any = {}) {
-      return self._handleAnimatePan(target, options);
-    };
-    animatePanWrapper[PATCH_ORIG] = origAnimatePan;
-    canvas.animatePan = animatePanWrapper;
+    reg("pan", function (this: any, wrapped: Function, opts: any) {
+      return self._handlePan(this, wrapped, opts);
+    }, "MIXED");
 
-    const wheelWrapper: any = function (event: any) {
-      return self._handleWheel(this, event);
-    };
-    wheelWrapper[PATCH_ORIG] = origWheel;
-    canvas._onMouseWheel = wheelWrapper;
+    this._unregisterAnimatePan = registerCanvasAnimatePanMiddleware(
+      (_cv, target, options, next) => self._handleAnimatePan(target, options, next),
+      0
+    );
 
-    const dragStartWrapper: any = function (event: any) {
-      return self._handleDragStart(this, event);
-    };
-    dragStartWrapper[PATCH_ORIG] = origDragStart;
-    canvas._onDragRightStart = dragStartWrapper;
+    reg("_onMouseWheel", function (this: any, wrapped: Function, event: any) {
+      return self._handleWheel(this, wrapped, event);
+    }, "MIXED");
 
-    const dragMoveWrapper: any = function (event: any) {
-      return self._handleDragMove(this, event);
-    };
-    dragMoveWrapper[PATCH_ORIG] = origDragMove;
-    canvas._onDragRightMove = dragMoveWrapper;
+    reg("_onDragRightStart", function (this: any, wrapped: Function, event: any) {
+      return self._handleDragStart(this, wrapped, event);
+    }, "WRAPPER");
 
-    const dragDropWrapper: any = function (event: any) {
+    reg("_onDragRightMove", function (this: any, wrapped: Function, event: any) {
+      return self._handleDragMove(this, wrapped, event);
+    }, "MIXED");
+
+    reg("_onDragRightDrop", function (this: any, wrapped: Function, event: any) {
       self._endDrag();
-      return origDragDrop?.call(this, event);
-    };
-    dragDropWrapper[PATCH_ORIG] = origDragDrop;
-    canvas._onDragRightDrop = dragDropWrapper;
+      return wrapped.call(this, event);
+    }, "WRAPPER");
 
-    const dragCancelWrapper: any = function (event: any) {
+    reg("_onDragRightCancel", function (this: any, wrapped: Function, event: any) {
       self._endDrag();
-      return origDragCancel?.call(this, event);
-    };
-    dragCancelWrapper[PATCH_ORIG] = origDragCancel;
-    canvas._onDragRightCancel = dragCancelWrapper;
+      return wrapped.call(this, event);
+    }, "WRAPPER");
 
     this._attachWindowListeners();
   }
@@ -441,28 +391,16 @@ class SmoothCameraController {
     if (!this._attached) return;
     this.cancelAll();
     this._detachWindowListeners();
-    if (canvas) {
-      if (this._origPan) {
-        if (this._hadOwnPan) canvas.pan = unwrapOriginal(canvas.pan);
-        else delete (canvas as any).pan;
+    if (typeof libWrapper?.unregister === "function") {
+      for (const id of this._wrapperIds) {
+        try { libWrapper.unregister(MODULE_ID, id); } catch { /* noop */ }
       }
-      if (this._origAnimatePan) {
-        if (this._hadOwnAnimatePan) canvas.animatePan = unwrapOriginal(canvas.animatePan);
-        else delete (canvas as any).animatePan;
-      }
-      if (this._origWheel) canvas._onMouseWheel = this._origWheel;
-      if (this._origDragStart) canvas._onDragRightStart = this._origDragStart;
-      if (this._origDragMove) canvas._onDragRightMove = this._origDragMove;
-      if (this._origDragDrop) canvas._onDragRightDrop = this._origDragDrop;
-      if (this._origDragCancel) canvas._onDragRightCancel = this._origDragCancel;
     }
-    this._origPan = null;
-    this._origAnimatePan = null;
-    this._origWheel = null;
-    this._origDragStart = null;
-    this._origDragMove = null;
-    this._origDragDrop = null;
-    this._origDragCancel = null;
+    this._wrapperIds = [];
+    if (this._unregisterAnimatePan) {
+      this._unregisterAnimatePan();
+      this._unregisterAnimatePan = null;
+    }
     this._attached = false;
   }
 
@@ -554,7 +492,7 @@ class SmoothCameraController {
   _invokeRawPan(opts: any): any {
     this._applyingPan = true;
     try {
-      return this._origPan(opts);
+      return canvas?.pan?.(opts);
     } finally {
       this._applyingPan = false;
     }
@@ -562,9 +500,9 @@ class SmoothCameraController {
 
   /* ─── Canvas Handler Wrappers ─── */
 
-  _handlePan(ctx: any, opts: any): any {
+  _handlePan(ctx: any, wrapped: Function, opts: any): any {
     if (is3DCanvasActive()) {
-      return this._origPan.call(ctx, opts);
+      return wrapped.call(ctx, opts);
     }
     const isInternal = this._applyingPan || Boolean(opts?.__sstInternal);
     let cleanOpts = opts;
@@ -574,14 +512,14 @@ class SmoothCameraController {
     }
 
     if (isInternal) {
-      return this._origPan.call(ctx, cleanOpts);
+      return wrapped.call(ctx, cleanOpts);
     }
 
     // Preserve active right-click drag target if an external system shifts the pivot
     if (this._dragging && this._goalPos && canvas?.stage) {
       const prevX = canvas.stage.pivot.x;
       const prevY = canvas.stage.pivot.y;
-      const res = this._origPan.call(ctx, cleanOpts);
+      const res = wrapped.call(ctx, cleanOpts);
       this._goalPos.x += canvas.stage.pivot.x - prevX;
       this._goalPos.y += canvas.stage.pivot.y - prevY;
       if (cleanOpts?.scale !== undefined) {
@@ -627,7 +565,7 @@ class SmoothCameraController {
     }
     this._flushPanResolvers();
     this._stopTickerIfIdle();
-    const res = this._origPan.call(ctx, cleanOpts);
+    const res = wrapped.call(ctx, cleanOpts);
     const nextPivotX = Number(canvas?.stage?.pivot?.x);
     const nextPivotY = Number(canvas?.stage?.pivot?.y);
     if (
@@ -641,9 +579,9 @@ class SmoothCameraController {
     return res;
   }
 
-  _handleDragStart(ctx: any, event: any): any {
+  _handleDragStart(ctx: any, wrapped: Function, event: any): any {
     if (is3DCanvasActive() || !canvas?.app || !canvas?.stage || !readSetting("enabled")) {
-      return this._origDragStart?.call(ctx, event);
+      return wrapped.call(ctx, event);
     }
     // A bare right-click (e.g. opening TokenHUD without moving the mouse) must NOT grant immunity yet
     this._dragging = true;
@@ -654,12 +592,12 @@ class SmoothCameraController {
     const gx = Number(event?.global?.x ?? event?.globalX);
     const gy = Number(event?.global?.y ?? event?.globalY);
     this._lastDragScreen = Number.isFinite(gx) && Number.isFinite(gy) ? { x: gx, y: gy } : null;
-    return this._origDragStart?.call(ctx, event);
+    return wrapped.call(ctx, event);
   }
 
-  _handleDragMove(ctx: any, event: any): any {
+  _handleDragMove(ctx: any, wrapped: Function, event: any): any {
     if (is3DCanvasActive() || !canvas?.app || !canvas?.stage || !readSetting("enabled")) {
-      return this._origDragMove?.call(ctx, event);
+      return wrapped.call(ctx, event);
     }
 
     const gx = Number(event?.global?.x ?? event?.globalX);
@@ -725,9 +663,9 @@ class SmoothCameraController {
     this._ensureTicker();
   }
 
-  _handleWheel(ctx: any, event: any): any {
+  _handleWheel(ctx: any, wrapped: Function, event: any): any {
     if (is3DCanvasActive() || !canvas?.app || !canvas?.stage || !readSetting("enabled")) {
-      return this._origWheel?.call(ctx, event);
+      return wrapped.call(ctx, event);
     }
 
     const notches = normalizeWheelNotches(event);
@@ -788,19 +726,13 @@ class SmoothCameraController {
     return false;
   }
 
-  _handleAnimatePan(target: any, options: any = {}): Promise<any> {
+  _handleAnimatePan(target: any, options: any = {}, next: (t?: any, o?: any) => any): Promise<any> {
     if (is3DCanvasActive()) {
       this.cancelAll();
-      // Invoke the prototype method rather than `_origAnimatePan` so `levels-3d-preview`'s
-      // libWrapper MIXED wrapper on `Canvas.prototype.animatePan` is never shadowed.
-      const protoPan = foundry?.canvas?.Canvas?.prototype?.animatePan;
-      if (typeof protoPan === "function" && protoPan !== canvas?.animatePan) {
-        return protoPan.call(canvas, target, options);
-      }
-      return this._origAnimatePan(target, options);
+      return next(target, options);
     }
     if (!readSetting("enabled") || !canvas?.app || !canvas?.stage) {
-      return this._origAnimatePan(target, options);
+      return next(target, options);
     }
 
     // Exact-duration choreographies (e.g. attack camera sweeps) bypass exponential damping
@@ -808,7 +740,7 @@ class SmoothCameraController {
       const cleanTarget = { ...target };
       delete cleanTarget.__sstTimed;
       this.cancelAll();
-      return this._origAnimatePan(cleanTarget, options);
+      return next(cleanTarget, options);
     }
 
     const hasX = target && target.x !== undefined;
@@ -817,7 +749,7 @@ class SmoothCameraController {
 
     if ((hasX && !Number.isFinite(target.x)) || (hasY && !Number.isFinite(target.y))
       || (hasScale && (!Number.isFinite(target.scale) || !(target.scale > 0)))) {
-      return this._origAnimatePan(target, options);
+      return next(target, options);
     }
 
     // Absorb redundant native Foundry edge-pans targeting the token we are already smoothly following

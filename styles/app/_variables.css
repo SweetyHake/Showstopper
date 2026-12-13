@@ -62,10 +62,19 @@
   --ss-snow-ring: #7ec8ff;                         /* icy snow cursor ring — readable on both white and dark */
   --ss-snow-ring-halo: rgba(11, 14, 24, 0.72);     /* high-contrast snow ring halo over bright snowdrifts */
 
-  /* ====== player requests (portrait panel) ====== */
+  /* ====== player requests (portrait panel & cut-ins) ====== */
   --ss-req-normal: var(--ss-color-gold);
   --ss-req-urgent: var(--ss-color-error);
   --ss-req-urgent-glow: rgba(233, 58, 58, 0.45);
+  --ss-req-hand: #f0c674;                          /* raised hand fill over portraits */
+  --ss-req-hand-ink: #2a1d0e;                      /* icon on the raised hand fill */
+  --ss-req-hand-bg: rgba(240, 198, 116, 0.14);     /* soft warm pill tint for normal requests */
+  --ss-req-normal-glow: rgba(240, 198, 116, 0.45); /* breathing ring of a normal request */
+  --ss-req-badge-ring: #1a1a1a;                    /* dark rim separating badges from art */
+  --ss-req-p5-crimson: #e0121d;
+  --ss-req-p5-crimson-deep: #b50b14;
+  --ss-req-p5-ink: #050507;
+  --ss-req-p5-paper: #ffffff;
 
   /* ====== scrollbars ====== */
   --ss-scrollbar-track: #1a1a1a;
@@ -112,6 +121,15 @@
   --ss-req-normal: var(--ss-color-gold);
   --ss-req-urgent: var(--ss-color-error);
   --ss-req-urgent-glow: rgba(204, 34, 34, 0.32);
+  --ss-req-hand: #e0a93e;
+  --ss-req-hand-ink: #2a1d0e;
+  --ss-req-hand-bg: rgba(224, 169, 62, 0.16);
+  --ss-req-normal-glow: rgba(200, 140, 40, 0.4);
+  --ss-req-badge-ring: #1a1a1a;
+  --ss-req-p5-crimson: #dc121d;
+  --ss-req-p5-crimson-deep: #ad0a13;
+  --ss-req-p5-ink: #050507;
+  --ss-req-p5-paper: #ffffff;
   /* elevated: light-theme counterpart with lower alpha for a softer shadow */
   --ss-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
   --ss-shadow-elevated: 0 4px 12px rgba(0, 0, 0, 0.12), 0 2px 4px rgba(0, 0, 0, 0.08);

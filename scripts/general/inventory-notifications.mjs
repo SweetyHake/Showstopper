@@ -277,8 +277,11 @@ function syncIconBackdropStyle() {
 class InventoryNotificationFeed {
     static DISPLAY_MS = 4000;
     static MAX_VISIBLE = 10;
+    /** Changes to the same item within this window are netted (splits and stack merges cancel out). */
+    static SETTLE_MS = 450;
     constructor() {
         this._snapshots = new Map();
+        this._pending = new Map();
         this._initialized = false;
     }
     init() {
@@ -319,29 +322,60 @@ class InventoryNotificationFeed {
         }
         this._snapshots.set(actor.id, snap);
     }
+    /** Snapshot entry for an item, capturing the whole actor first if it was never tracked. */
+    _setSnapshot(actor, item, quantity) {
+        let snap = this._snapshots.get(actor.id);
+        if (!snap) {
+            this.captureActor(actor);
+            snap = this._snapshots.get(actor.id);
+        }
+        snap?.set(item.id, {
+            name: readItemDisplayName(item),
+            img: readItemDisplayImg(item),
+            quantity,
+            rarities: readItemRarities(item)
+        });
+    }
+    /**
+     * Accumulate a quantity change per item name and show only the net result once things settle.
+     * Splitting 3 torches into 3 stacks, merging stacks or moving between containers nets to zero and stays silent.
+     */
+    _queueDelta(item, delta) {
+        if (!Number.isFinite(delta) || delta === 0)
+            return;
+        const name = readItemDisplayName(item);
+        const key = name.replace(/\s*\[[^\]]*\]/g, "").trim();
+        let entry = this._pending.get(key);
+        if (!entry) {
+            entry = { name, img: readItemDisplayImg(item), rarities: readItemRarities(item), delta: 0, timer: 0 };
+            this._pending.set(key, entry);
+        }
+        entry.delta += delta;
+        clearTimeout(entry.timer);
+        entry.timer = window.setTimeout(() => this._flushDelta(key), InventoryNotificationFeed.SETTLE_MS);
+    }
+    _flushDelta(key) {
+        const entry = this._pending.get(key);
+        this._pending.delete(key);
+        if (!entry || entry.delta === 0 || !isNotificationsOn())
+            return;
+        this.pushToast({
+            action: entry.delta > 0 ? "gained" : "lost",
+            name: entry.name,
+            img: entry.img,
+            quantity: Math.abs(entry.delta),
+            rarities: entry.rarities
+        });
+    }
     onCreateItem(item) {
         if (!isNotificationsOn())
             return;
         const actor = this._assignedActor();
         if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item))
             return;
-        // Defer briefly so system / item-pile quantity adjustments settle before displaying
-        setTimeout(() => {
-            const live = actor.items?.get?.(item.id) ?? item;
-            const qty = readItemQuantity(live);
-            if (qty <= 0) {
-                this.captureActor(actor);
-                return;
-            }
-            this.pushToast({
-                action: "gained",
-                name: readItemDisplayName(live),
-                img: readItemDisplayImg(live),
-                quantity: qty,
-                rarities: readItemRarities(live)
-            });
-            this.captureActor(actor);
-        }, 500);
+        const qty = Math.max(0, readItemQuantity(item));
+        this._setSnapshot(actor, item, qty);
+        this._queueDelta(item, qty);
     }
     onDeleteItem(item) {
         if (!isNotificationsOn())
@@ -349,19 +383,12 @@ class InventoryNotificationFeed {
         const actor = this._assignedActor();
         if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item))
             return;
-        const prevSnap = this._snapshots.get(actor.id)?.get(item.id);
-        const qty = readItemQuantity(item);
-        const displayQty = qty > 0 ? qty : (prevSnap?.quantity ?? 0);
-        if (displayQty > 0) {
-            this.pushToast({
-                action: "lost",
-                name: readItemDisplayName(item),
-                img: readItemDisplayImg(item),
-                quantity: displayQty,
-                rarities: readItemRarities(item)
-            });
-        }
-        this.captureActor(actor);
+        const snap = this._snapshots.get(actor.id);
+        const prevQty = snap?.get(item.id)?.quantity;
+        const qty = typeof prevQty === "number" ? prevQty : readItemQuantity(item);
+        snap?.delete(item.id);
+        if (qty > 0)
+            this._queueDelta(item, -qty);
     }
     onUpdateItem(item, changes) {
         if (!isNotificationsOn())
@@ -378,17 +405,11 @@ class InventoryNotificationFeed {
             return;
         }
         const oldQty = prevMap.get(item.id)?.quantity ?? 0;
-        const delta = Number(nextQty) - oldQty;
-        if (!Number.isFinite(delta) || delta === 0)
+        const next = Number(nextQty);
+        if (!Number.isFinite(next))
             return;
-        this.pushToast({
-            action: delta > 0 ? "gained" : "lost",
-            name: readItemDisplayName(item),
-            img: readItemDisplayImg(item),
-            quantity: Math.abs(delta),
-            rarities: readItemRarities(item)
-        });
-        this.captureActor(actor);
+        this._setSnapshot(actor, item, next);
+        this._queueDelta(item, next - oldQty);
     }
     pushToast({ action, name, img, quantity, rarities }) {
         if (!isNotificationsOn())

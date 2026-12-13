@@ -435,7 +435,6 @@ export function recolorFrameTexture(tex, colorHex, bandRange = null) {
     }
     const norm = bandRange && maxLum > 0 ? 255 / maxLum : 1;
     for (let y = 0, i = 0; y < ch; y++) {
-        const dy = y - cys;
         for (let x = 0; x < cw; x++, i += 4) {
             if (d[i + 3] === 0)
                 continue;

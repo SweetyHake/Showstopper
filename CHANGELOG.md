@@ -1,5 +1,14 @@
 # Changelog
 
+## 14.8.0
+
+- Add Drag-to-Attack (`drag-attack`): dragging a token onto an enemy triggers an attack with equipped weapons or an unarmed strike, with wheel and `A`/`D` weapon cycling and a combat-only option
+- Switch Time Dilation to a 1-100% slowdown percentage scale (`timeDilationPercent`) and add per-token time-stop immunity (`ignoreToken` / `setIgnoredTokens`)
+- Upgrade Player Requests with interactive chat status cards, request cut-ins, and distinct GM sound cues for normal and urgent requests
+- Add smart Auto-Finisher modes (`off`, `smart`, `always`) and background finisher asset pre-warming (`finisher-warmup`)
+- Migrate all core canvas, lighting, camera, and token animation patches to centralized `libWrapper` hooks and declare `lib-wrapper` as a required dependency
+- Refine 2.5D token movement transform guards, animated door lighting, door peek, blood system, smooth camera, and smooth UI scroll
+
 ## 14.7.0
 
 - Add global real-time Time Dilation (`showstopper.time`) with slow-motion, freeze, speed-up, live video playback sync, Sequencer lifecycle scaling, and audio warp

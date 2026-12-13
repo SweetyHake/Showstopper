@@ -50,7 +50,6 @@ const STREAM_SAMPLE_INTERVAL_MS = 66;
 
 /* ------------------------ reusable scratch buffers ------------------------ */
 
-let _probeCanvas: any = null;
 let _probeCtx: any = null;
 
 const _blurTmpSig = new Float32Array(FINE_PIXELS);
@@ -106,7 +105,6 @@ function _ensureProbeCtx(): any | null {
     const cv = document.createElement('canvas');
     cv.width = FINE_DIM;
     cv.height = FINE_DIM;
-    _probeCanvas = cv;
     _probeCtx = cv.getContext('2d', { willReadFrequently: true }) || cv.getContext('2d');
     return _probeCtx;
   } catch {

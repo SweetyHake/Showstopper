@@ -1,0 +1,213 @@
+/* Drag-to-Attack floating weapon HUD — native Foundry v14 + dnd5e 2024 gold/filigree aesthetic */
+
+.ss-drag-attack-hud {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 10020;
+  pointer-events: none;
+  user-select: none;
+  will-change: transform;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--dnd5e-font-roboto, var(--font-primary, "Signika", sans-serif));
+}
+
+.ss-drag-attack-card {
+  display: flex;
+  align-items: center;
+  gap: var(--ss-space-sm, 0.5rem);
+  min-width: 156px;
+  max-width: 310px;
+  padding: 6px 10px 6px 7px;
+  background: var(--ss-bg-primary, rgba(16, 14, 15, 0.94));
+  border: 1px solid var(--dnd5e-color-gold, #9f9275);
+  border-radius: var(--ss-radius-md, 4px);
+  box-shadow:
+    inset 0 0 0 1px rgba(216, 186, 126, 0.16),
+    0 8px 20px rgba(0, 0, 0, 0.56),
+    0 1px 0 rgba(0, 0, 0, 0.4);
+  backdrop-filter: blur(8px);
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.ss-drag-attack-hud[data-range-status="long-range"] .ss-drag-attack-card {
+  border-color: var(--ss-color-warning, #d99036);
+}
+
+.ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-card {
+  border-color: var(--ss-color-error, #c93b3b);
+}
+
+.ss-drag-attack-hud.is-switching .ss-drag-attack-card {
+  animation: ss-drag-attack-pop 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ss-drag-attack-pop {
+  0% {
+    transform: scale(0.95);
+  }
+  55% {
+    transform: scale(1.035);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.ss-drag-attack-icon-wrap {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--ss-radius-sm, 3px);
+  overflow: hidden;
+  background: var(--ss-color-surface, #25201e);
+  border: 1px solid var(--dnd5e-color-gold, #9f9275);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+.ss-drag-attack-hud[data-range-status="long-range"] .ss-drag-attack-icon-wrap {
+  border-color: var(--ss-color-warning, #d99036);
+}
+
+.ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-icon-wrap {
+  border-color: var(--ss-color-error, #c93b3b);
+}
+
+.ss-drag-attack-icon {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ss-drag-attack-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.ss-drag-attack-name {
+  font-family: var(--dnd5e-font-roboto-slab, var(--font-primary, "Signika", sans-serif));
+  color: var(--ss-color-text-emphatic, #e6d6bc);
+  font-size: var(--ss-font-size-md, 0.85rem);
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ss-drag-attack-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ss-font-size-2xs, 0.7rem);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.ss-drag-attack-dist {
+  color: var(--ss-color-text-secondary, #b5a38e);
+  font-variant-numeric: tabular-nums;
+}
+
+.ss-drag-attack-tag,
+.ss-drag-attack-status {
+  padding: 1px 6px;
+  border-radius: var(--ss-radius-sm, 3px);
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.ss-drag-attack-tag {
+  background: rgba(216, 186, 126, 0.16);
+  border-color: rgba(216, 186, 126, 0.34);
+  color: #e6cb94;
+}
+
+.ss-drag-attack-status {
+  background: rgba(217, 144, 54, 0.18);
+  border-color: rgba(217, 144, 54, 0.38);
+  color: #f0b25c;
+}
+
+.ss-drag-attack-hud[data-range-status="long-range"] .ss-drag-attack-tag {
+  background: rgba(217, 144, 54, 0.18);
+  border-color: rgba(217, 144, 54, 0.38);
+  color: #f0b25c;
+}
+
+.ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-tag,
+.ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-status {
+  background: rgba(201, 59, 59, 0.18);
+  border-color: rgba(201, 59, 59, 0.42);
+  color: #f28484;
+}
+
+.ss-drag-attack-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: var(--ss-radius-sm, 3px);
+  background: var(--ss-bg-primary, rgba(16, 14, 15, 0.9));
+  border: 1px solid rgba(159, 146, 117, 0.5);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+
+.ss-drag-attack-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  transform: rotate(45deg);
+  background: var(--dnd5e-color-gold, #9f9275);
+  opacity: 0.38;
+  transition: transform 0.14s ease, opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.ss-drag-attack-dot.is-active {
+  background: #ebd099;
+  opacity: 1;
+  transform: rotate(45deg) scale(1.25);
+}
+
+[data-theme="light"] .ss-drag-attack-tag,
+.theme-light .ss-drag-attack-tag {
+  background: rgba(159, 146, 117, 0.2);
+  border-color: rgba(159, 146, 117, 0.45);
+  color: #5a4728;
+}
+
+[data-theme="light"] .ss-drag-attack-status,
+.theme-light .ss-drag-attack-status,
+[data-theme="light"] .ss-drag-attack-hud[data-range-status="long-range"] .ss-drag-attack-tag,
+.theme-light .ss-drag-attack-hud[data-range-status="long-range"] .ss-drag-attack-tag {
+  color: #8c520d;
+}
+
+[data-theme="light"] .ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-tag,
+.theme-light .ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-tag,
+[data-theme="light"] .ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-status,
+.theme-light .ss-drag-attack-hud[data-range-status="out-of-range"] .ss-drag-attack-status {
+  color: #9b1f1f;
+}
+
+[data-theme="light"] .ss-drag-attack-dot.is-active,
+.theme-light .ss-drag-attack-dot.is-active {
+  background: #8a6d3b;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ss-drag-attack-hud.is-switching .ss-drag-attack-card {
+    animation: none !important;
+  }
+  .ss-drag-attack-card,
+  .ss-drag-attack-dot {
+    transition: none !important;
+  }
+}

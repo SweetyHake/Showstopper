@@ -34,9 +34,10 @@
  */
 import { registerAPI } from '../core/runtime.mjs';
 import { emitRaw, registerRawHandler } from '../core/socket-manager.mjs';
-import { getTimeScale } from '../core/time-dilation.mjs';
+import { getRawDeltaMS, getTokenTimeScale, isTokenTimeIgnored } from '../core/time-dilation.mjs';
 import { triggerWildCanvasSplash } from '../integrations/wild-canvas.mjs';
 import { is3DCanvasActive, setToken3DJumpLift } from '../integrations/levels-3d.mjs';
+import { registerTokenPrepareAnimationMiddleware } from '../core/token-prepare-animation-hook.mjs';
 const MODULE_ID = 'showstopper';
 const SETTING_NS = 'tokenMovement';
 export const TOKEN_MOVEMENT_DEFAULTS = {
@@ -537,7 +538,6 @@ export function hasActorSheetFlySpeed(token) {
     }
 }
 let _surfaceWorldVersion = 1;
-let _origFindSupportingSurface = null;
 let _inSupportingSurfaceLookup = false;
 const _tmpCanvasPt = { x: 0, y: 0 };
 /* --------------------- Supporting Surface Resolution --------------------- */
@@ -750,9 +750,7 @@ export function resolveSupportingSurface(tokenOrDoc, positionOverride, origScene
     let bestSurface = null;
     let bestElev = -Infinity;
     const sceneSurfaceFn = origSceneFn
-        ?? ((typeof doc._findSupportingSurface === 'function' && !doc._findSupportingSurface._ssWrapped)
-            ? doc._findSupportingSurface
-            : _origFindSupportingSurface);
+        ?? (typeof doc._findSupportingSurface === 'function' ? doc._findSupportingSurface : null);
     if (typeof sceneSurfaceFn === 'function' && doc.parent && !_inSupportingSurfaceLookup) {
         _inSupportingSurfaceLookup = true;
         try {
@@ -914,6 +912,13 @@ export function resolveSupportingSurface(tokenOrDoc, positionOverride, origScene
             const tileElev = Number(tileDoc._source?.elevation ?? tileDoc.elevation ?? 0);
             if (!Number.isFinite(tileElev) || tileElev > elev + 0.05 || tileElev <= bestElev + 0.001)
                 continue;
+            // Skip low 1-ft decorative props (chairs, rugs, clutter) unless explicitly marked solid/walkable
+            if (surfMode !== 'solid' && explicitWalkable !== true) {
+                const rawFloor = level?.elevation?.base ?? level?.elevation?.bottom;
+                const floorElev = Number.isFinite(Number(rawFloor)) ? Number(rawFloor) : 0;
+                if (tileElev > floorElev + 0.01 && tileElev <= floorElev + 1.05)
+                    continue;
+            }
             if (level && typeof tileDoc.includedInLevel === 'function') {
                 try {
                     if (!tileDoc.includedInLevel(level))
@@ -2934,8 +2939,9 @@ export function computeAirJumpFrame(uRaw, { fromElevation = 0, toElevation = 10,
     }
     else {
         const tSettle = _smootherstep((u - AIR_JUMP_APEX_T) / (1 - AIR_JUMP_APEX_T));
-        const targetShScale = endInFalling ? 0.76 : 0.86;
-        const targetShAlpha = endInFalling ? 0.26 : 0;
+        const targetShScale = endInFalling ? 0.76 : 0.72;
+        const staysElevated = elev1 > elev0 + 0.05;
+        const targetShAlpha = endInFalling ? 0.26 : (staysElevated ? 0.22 : 0);
         shadowScale = apexShadowScale + (targetShScale - apexShadowScale) * tSettle;
         shadowAlpha = apexShadowAlpha + (targetShAlpha - apexShadowAlpha) * tSettle;
     }
@@ -4431,7 +4437,7 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
     const groundCells = options.isGroundedOnSurface ? 0 : (Math.max(0, relTokElev) / gridDist);
     const belowCells = Math.max(0, minElev - tokElev) / gridDist;
     const shadowCells = options.isGroundedOnSurface ? 0 : (Math.max(0, tokElev - surfElev) / gridDist);
-    const obsCells = Math.max(0, relObsElev) / gridDist;
+    const obsCells = options.observerGroundedOnSurface ? 0 : (Math.max(0, relObsElev) / gridDist);
     // 1) Virtual camera lens altitude (`cameraAltitudeFt`) and normalized token-to-lens proximity (`rho`)
     const rawCamScale = Number(options.cameraScale) || Number(globalThis.canvas?.stage?.scale?.x) || 1;
     const clampedCamScale = Math.max(0.22, Math.min(4.0, rawCamScale));
@@ -4445,17 +4451,26 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
         const tOcc = _smootherstep(Math.min(1, (rho - 0.80) / (1.06 - 0.80)));
         cameraOcclusionAlpha = 1 - tOcc * occHeightGate;
     }
-    // 2) `worldScale` with dynamic 3D camera looming (or subtle depth shrink below `baseElev`), lift above the shadow, and ground-shadow perspective
+    // 2) `worldScale` with dynamic 3D camera looming (or subtle depth shrink below `minElev`), lift above the shadow, and ground-shadow perspective
     const groundHighNorm = _altitudeNorm(groundCells);
     const shadowHighNorm = shadowCells === groundCells ? groundHighNorm : _altitudeNorm(shadowCells);
+    const belowNorm = belowCells > 0 ? Math.tanh(belowCells / 10) : 0;
     const { worldScale: aboveWorldScale, loomCurve, loomGate } = _computeWorldScaleAtAltitude(groundCells, relTokElev, cameraAltitudeFt);
     const worldScale = groundCells > 0
         ? aboveWorldScale
-        : (belowCells > 0 ? (1 / (1 + 0.22 * Math.tanh(belowCells / 10))) : 1);
+        : (belowCells > 0 ? (1 / (1 + 0.22 * belowNorm)) : 1);
     const shadowScaleMult = 1 - 0.48 * shadowHighNorm;
     const shadowAlphaMult = 1 - 0.54 * shadowHighNorm;
+    // Gentle early lift onset on 5..20 ft so low airborne tokens clearly detach from their ground shadow
+    const lowLiftNorm = groundCells > 0 ? (0.24 * Math.tanh(groundCells / 3.8)) : 0;
+    const liftNorm = Math.max(groundHighNorm, lowLiftNorm);
     const liftFactor = (0.55 + 0.45 * hoverBlend) * (1 + 0.16 * loomCurve * loomGate);
-    const perspectiveOffsetY = -Math.min(g * 0.60, tsize * 0.56) * groundHighNorm * liftFactor;
+    const perspectiveOffsetY = groundCells > 0
+        ? (-Math.min(g * 0.60, tsize * 0.56) * liftNorm * liftFactor)
+        : (belowCells > 0 ? (Math.min(g * 0.26, tsize * 0.24) * belowNorm) : 0);
+    // Stable ground-shadow downward offset anchored strictly to token clearance above its supporting surface
+    // (never drifts when switching camera focus between grounded and airborne tokens)
+    const shadowOffsetY = Math.min(g * 0.38, tsize * 0.34) * shadowHighNorm;
     // 3) Scene camera zoom from observer altitude (`obsCells`, evaluated at reference `cameraScale = 1.0` to avoid feedback loops)
     const refObsCamAltFt = _computeCameraAltitudeFt(1.0, relObsElev, gridDist);
     const { worldScale: observerWorldScale } = _computeWorldScaleAtAltitude(obsCells, relObsElev, refObsCamAltFt);
@@ -4492,7 +4507,7 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
         ? _smootherstep(Math.max(0, Math.min(1, (effCamScale - 0.10) / 0.12)))
         : 1;
     const dofBlurPx = Math.max(bgDofBlurPx, fgPlaneBlurPx + nearLensBlurPx) * macroDofFade;
-    // 5) Live radial 3D parallax relative to `cameraCenter` with linear onset at low flight altitudes
+    // 5) Live radial 3D parallax relative to `cameraCenter` (outward above ground, subtle inward depth pull below min floor)
     let parallaxOffsetX = 0;
     let parallaxOffsetY = 0;
     if (groundCells > 0 && options.tokenCenter && options.cameraCenter) {
@@ -4509,13 +4524,30 @@ export function computeElevationPerspective(tokenElevation, observerElevation = 
             const clampedShift = maxShift * Math.tanh(rawShift / Math.max(1, maxShift));
             parallaxOffsetX = (relX / relDist) * clampedShift;
             const rawPy = (relY / relDist) * clampedShift;
-            parallaxOffsetY = rawPy <= 0 ? rawPy : rawPy * 0.88;
+            if (rawPy <= 0) {
+                parallaxOffsetY = rawPy;
+            }
+            else {
+                // Keep downward parallax in the lower half of the viewport smoothly above the ground shadow
+                const groundClearancePx = Math.max(12, tsize * 0.25 + shadowOffsetY - perspectiveOffsetY);
+                const maxDownPy = groundClearancePx * 0.72;
+                parallaxOffsetY = maxDownPy * Math.tanh((rawPy * 0.84) / maxDownPy);
+            }
         }
     }
-    // 6) Extra downward Y shift for the ground shadow when the observer is high in the air
-    const sharedHighCells = Math.min(shadowCells, obsCells);
-    const shadowDepthNorm = _altitudeNorm(sharedHighCells);
-    const shadowOffsetY = Math.min(g * 0.38, tsize * 0.34) * shadowDepthNorm;
+    else if (belowCells > 0 && options.tokenCenter && options.cameraCenter) {
+        const relX = (Number(options.tokenCenter.x) || 0) - (Number(options.cameraCenter.x) || 0);
+        const relY = (Number(options.tokenCenter.y) || 0) - (Number(options.cameraCenter.y) || 0);
+        const relDist = Math.hypot(relX, relY);
+        if (relDist > 0.5) {
+            const depthNorm = Math.tanh(belowCells / 9.0);
+            const pStrength = 0.16 * depthNorm;
+            const maxShift = g * (0.12 + 0.55 * depthNorm);
+            const clampedShift = maxShift * Math.tanh((relDist * pStrength) / Math.max(1, maxShift));
+            parallaxOffsetX = -(relX / relDist) * clampedShift;
+            parallaxOffsetY = -(relY / relDist) * clampedShift * 0.85;
+        }
+    }
     return {
         deltaElevation,
         deltaCells,
@@ -4655,15 +4687,15 @@ function _ensureJumpShadow(token) {
     if (tex && typeof PIXI.Sprite === 'function') {
         shadow = new PIXI.Sprite(tex);
         shadow.anchor?.set?.(0.5, 0.5);
-        shadow._ssBaseW = w * 0.86;
-        shadow._ssBaseH = h * 0.46;
+        shadow._ssBaseW = w * 0.84;
+        shadow._ssBaseH = h * 0.60;
         shadow.width = shadow._ssBaseW;
         shadow.height = shadow._ssBaseH;
     }
     else {
         shadow = new PIXI.Graphics();
         const rx = w * 0.38;
-        const ry = h * 0.21;
+        const ry = h * 0.27;
         shadow.beginFill(0x000000, 0.45);
         if (typeof shadow.drawEllipse === 'function')
             shadow.drawEllipse(0, 0, rx * 1.18, ry * 1.18);
@@ -4677,6 +4709,7 @@ function _ensureJumpShadow(token) {
             shadow.drawRect?.(-rx * 0.82, -ry * 0.82, rx * 1.64, ry * 1.64);
         shadow.endFill();
     }
+    shadow.name = 'showstopperShadow';
     shadow.eventMode = 'none';
     shadow.interactiveChildren = false;
     try {
@@ -4838,12 +4871,14 @@ function _tickBurrowParticles() {
         }
         return;
     }
-    // `ticker.deltaMS` is already scaled by Showstopper's global time-dilation (`ticker.speed`)
-    const dtSec = Math.min(0.05, Math.max(0, (Number(ticker.deltaMS) || 0) * 0.001));
-    if (dtSec <= 0)
-        return;
+    // `ticker.deltaMS` is scaled by global time-dilation; ignored tokens step on raw `getRawDeltaMS`
+    const scaledDtSec = Math.min(0.05, Math.max(0, (Number(ticker.deltaMS) || 0) * 0.001));
+    const rawDtSec = Math.min(0.05, Math.max(0, getRawDeltaMS(16.67) * 0.001));
     for (let i = _burrowParticles.length - 1; i >= 0; i--) {
         const p = _burrowParticles[i];
+        const dtSec = p.tokenId && isTokenTimeIgnored(p.tokenId) ? rawDtSec : scaledDtSec;
+        if (dtSec <= 0)
+            continue;
         p.age += dtSec;
         if (p.age >= p.life || !p.sprite || p.sprite.destroyed) {
             _burrowParticles.splice(i, 1);
@@ -4936,6 +4971,7 @@ function _spawnBurrowDebris(token, { x, y, dirX = 1, dirY = 0, tokenSize = 100, 
         s.alpha = 0;
         _burrowParticles.push({
             kind: 'clod',
+            tokenId: token?.id ?? token?.document?.id ?? null,
             sprite: s,
             age: 0,
             life: 0.36 + Math.random() * 0.22,
@@ -4974,6 +5010,7 @@ function _spawnBurrowDebris(token, { x, y, dirX = 1, dirY = 0, tokenSize = 100, 
         s.alpha = 0;
         _burrowParticles.push({
             kind: 'dust',
+            tokenId: token?.id ?? token?.document?.id ?? null,
             sprite: s,
             age: 0,
             life: 0.44 + Math.random() * 0.24,
@@ -5036,11 +5073,10 @@ const _dofProxyTarget = {
     filterArea: null,
     getBounds() { return this.filterArea; }
 };
-function _resolveDofFilterResolution(nativeRes, blurPx = 1) {
+function _resolveDofFilterResolution(nativeRes) {
     const r = Number(nativeRes) || 1;
-    return blurPx < 1.2
-        ? Math.min(1.5, Math.max(0.75, r))
-        : Math.min(1, Math.max(0.5, r));
+    // Constant resolution across all blur radii prevents crispness pops when crossing blur thresholds on HiDPI
+    return Math.min(1.25, Math.max(0.75, r));
 }
 function _isFullScreenDofLayer(obj, primary) {
     if (!obj)
@@ -5049,6 +5085,13 @@ function _isFullScreenDofLayer(obj, primary) {
         return true;
     const name = String(obj.name || '');
     return name.startsWith('Level.');
+}
+function _isEmptyPassthroughContainer(obj) {
+    if (!obj)
+        return true;
+    if (obj.texture || obj._texture || obj.geometry || obj._geometry)
+        return false;
+    return Array.isArray(obj.children) && obj.children.length === 0;
 }
 function _canUseGroupedPrimaryDof(obj) {
     const primary = globalThis.canvas?.primary;
@@ -5080,17 +5123,20 @@ function _getPooledDofBlurFilter(poolIdx, blurPx, nativeRes) {
         try {
             filter = new BlurCls();
             filter.quality = 2;
+            filter.repeatEdgePixels = true;
             _dofBlurFilterPool[poolIdx] = filter;
         }
         catch {
             return null;
         }
     }
-    const targetRes = _resolveDofFilterResolution(nativeRes, blurPx);
+    const targetRes = _resolveDofFilterResolution(nativeRes);
     if (filter.resolution !== targetRes)
         filter.resolution = targetRes;
     if (filter.quality !== 2)
         filter.quality = 2;
+    if (filter.repeatEdgePixels !== true)
+        filter.repeatEdgePixels = true;
     if (Math.abs((Number(filter.blur) || 0) - blurPx) > 0.02) {
         filter.blur = blurPx;
     }
@@ -5122,7 +5168,7 @@ function _renderPrimaryChildrenWithGroupedDof(primary, renderer) {
         let j = i + 1;
         while (j < len) {
             const nch = children[j];
-            if (!nch || !nch.visible || !nch.renderable || nch.worldAlpha <= 0) {
+            if (!nch || !nch.visible || !nch.renderable || nch.worldAlpha <= 0 || _isEmptyPassthroughContainer(nch)) {
                 j++;
                 continue;
             }
@@ -5199,13 +5245,14 @@ function _setObjectDofBlur(obj, blurPx, useScreenFilterArea = false) {
         return;
     }
     const nativeRes = Number(globalThis.canvas?.app?.renderer?.resolution) || 1;
-    const targetRes = _resolveDofFilterResolution(nativeRes, blurPx);
+    const targetRes = _resolveDofFilterResolution(nativeRes);
     let filter = obj._ssDofBlurFilter;
     if (!filter) {
         try {
             filter = new BlurCls();
             filter.quality = 2;
             filter.resolution = targetRes;
+            filter.repeatEdgePixels = true;
             obj._ssDofBlurFilter = filter;
         }
         catch {
@@ -5217,6 +5264,8 @@ function _setObjectDofBlur(obj, blurPx, useScreenFilterArea = false) {
             filter.resolution = targetRes;
         if (filter.quality !== 2)
             filter.quality = 2;
+        if (filter.repeatEdgePixels !== true)
+            filter.repeatEdgePixels = true;
     }
     if (Math.abs((Number(filter.blur) || 0) - blurPx) > 0.02) {
         filter.blur = blurPx;
@@ -5460,16 +5509,28 @@ export function getTokenVisualBounds(token) {
         occluded: Boolean(hb.occluded)
     };
 }
+function _isTokenHiddenFromViewer(token) {
+    if (!token?.document?.hidden)
+        return false;
+    return !Boolean(globalThis.game?.user?.isGM);
+}
+function _getHiddenTokenAlphaMult(token) {
+    if (!token?.document?.hidden)
+        return 1;
+    return globalThis.game?.user?.isGM ? 0.5 : 0;
+}
 function _applyTokenOcclusionAlpha(token, occlusionAlpha, centerOffX = 0, centerOffY = 0, boxScale = 1) {
     if (!token || token.destroyed)
         return;
     const clamped = Math.max(0, Math.min(1, Number.isFinite(occlusionAlpha) ? occlusionAlpha : 1));
     token._ssOcclusionAlpha = clamped;
     const docAlpha = Number.isFinite(Number(token.document?.alpha)) ? Number(token.document.alpha) : 1;
+    const hiddenFromViewer = _isTokenHiddenFromViewer(token);
+    const hiddenAlphaMult = _getHiddenTokenAlphaMult(token);
     const mesh = token.mesh;
     if (mesh && !mesh.destroyed) {
-        mesh.alpha = docAlpha * clamped;
-        mesh.visible = clamped > 0.01 && (token.visible ?? true) && !token.document?.hidden;
+        mesh.alpha = docAlpha * hiddenAlphaMult * clamped;
+        mesh.visible = clamped > 0.01 && (token.visible ?? true) && !hiddenFromViewer;
     }
     const cv = globalThis.canvas;
     const grid = cv?.grid?.size ?? 100;
@@ -5544,6 +5605,22 @@ function _applyTokenOcclusionAlpha(token, occlusionAlpha, centerOffX = 0, center
 }
 let _inInternalAltitudePan = false;
 let _pendingFinalAltitudePanSync = false;
+function _markCanvasMasksDirty(cv) {
+    const masks = cv?.masks;
+    if (masks) {
+        if (masks.vision)
+            masks.vision.renderDirty = true;
+        if (masks.occlusion)
+            masks.occlusion.renderDirty = true;
+        if (masks.depth)
+            masks.depth.renderDirty = true;
+        if (masks.darknessLevel)
+            masks.darknessLevel.renderDirty = true;
+    }
+    if (cv?.primary && 'renderDirty' in cv.primary) {
+        cv.primary.renderDirty = true;
+    }
+}
 function _flushFinalAltitudePanSync() {
     if (!_pendingFinalAltitudePanSync)
         return;
@@ -5551,6 +5628,7 @@ function _flushFinalAltitudePanSync() {
     const cv = globalThis.canvas;
     if (!canZoomZoomStage(cv))
         return;
+    _markCanvasMasksDirty(cv);
     _inInternalAltitudePan = true;
     try {
         cv.pan({
@@ -5937,6 +6015,7 @@ function _stepAirborneCameraTarget(dtSec, obsStillMoving) {
             cv.scene._viewPosition.y = appliedY;
             cv.scene._viewPosition.scale = appliedS;
         }
+        _markCanvasMasksDirty(cv);
         if (cv.hud?.rendered) {
             try {
                 cv.hud.align?.();
@@ -6011,6 +6090,17 @@ function _neutralElevationPerspective(tokElev, obsElev, gridDistance) {
         cameraOcclusionAlpha: 1
     };
 }
+function _isObserverGroundedOnSurface(observerElevation, baseElev) {
+    if (observerElevation <= baseElev + 0.05)
+        return false;
+    const obsTok = _observerElevationOverride === null ? _getActiveObserverToken() : null;
+    if (!obsTok || obsTok.destroyed || obsTok.isPreview)
+        return false;
+    if ((Number(obsTok._ssHoverBlend) || 0) > 0.01 || obsTok._ssAirJump || obsTok._ssFallPlunge)
+        return false;
+    const surfElev = _resolveTokenFloorSurfaceElev(obsTok, observerElevation, baseElev);
+    return (observerElevation - surfElev) <= 0.05;
+}
 /**
  * Update elevation-driven camera zoom (`canvas.stage.scale`) and scene background `Depth of Field`.
  * Selecting a high-altitude token (`60..135 ft`) smoothly zooms the camera out (`cameraZoom < 1`)
@@ -6030,14 +6120,16 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
     const bgElev = Number.isFinite(Number(primary?.background?.elevation))
         ? Number(primary.background.elevation)
         : baseElev;
+    const obsGrounded = _isObserverGroundedOnSurface(observerElevation, baseElev);
     const groundPersp = computeElevationPerspective(bgElev, observerElevation, {
         gridSize: grid,
         gridDistance: sceneDist,
         tokenSize: grid,
         hoverBlend: 0,
-        baseElevation: baseElev
+        baseElevation: baseElev,
+        observerGroundedOnSurface: obsGrounded
     });
-    const observerPersp = observerElevation > baseElev + 0.05
+    const observerPersp = observerElevation > baseElev + 0.05 && !obsGrounded
         ? computeElevationPerspective(observerElevation, observerElevation, {
             gridSize: grid,
             gridDistance: sceneDist,
@@ -6057,7 +6149,6 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
             if (Math.abs(ratio - 1) > 0.0004) {
                 const curScale = Number(cv.stage.scale.x) || 1;
                 const nextScale = curScale * ratio;
-                globalThis.showstopper?.smoothCamera?.scaleGoalBy?.(ratio);
                 if (transientTick && typeof cv._constrainView === 'function') {
                     const constrained = cv._constrainView({
                         x: cv.stage.pivot.x,
@@ -6076,6 +6167,7 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
                             cv.scene._viewPosition.y = constrained.y;
                         cv.scene._viewPosition.scale = targetScale;
                     }
+                    _markCanvasMasksDirty(cv);
                     if (cv.hud?.rendered) {
                         try {
                             cv.hud.align?.();
@@ -6105,7 +6197,11 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
                     }
                 }
                 const actualScale = Number(cv.stage.scale.x) || curScale;
-                _appliedAltitudeCameraZoom = prevApplied * (actualScale / curScale);
+                const actualRatio = actualScale / curScale;
+                if (Math.abs(actualRatio - 1) > 1e-5) {
+                    globalThis.showstopper?.smoothCamera?.scaleGoalBy?.(actualRatio);
+                }
+                _appliedAltitudeCameraZoom = prevApplied * actualRatio;
             }
             else if (!transientTick && _pendingFinalAltitudePanSync) {
                 _flushFinalAltitudePanSync();
@@ -6113,13 +6209,15 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
         }
         else {
             _appliedAltitudeCameraZoom = 1;
-            _pendingFinalAltitudePanSync = false;
+            if (_pendingFinalAltitudePanSync) {
+                _flushFinalAltitudePanSync();
+            }
         }
     }
     else if (!transientTick && _pendingFinalAltitudePanSync) {
         _flushFinalAltitudePanSync();
     }
-    // 2) `Depth of Field` blur for the scene background (`canvas.primary.background`), level backgrounds/foregrounds, doors, and tiles
+    // 2) `Depth of Field` blur for the scene background (`canvas.primary.background`), level backgrounds/foregrounds, doors, shadows, and tiles
     if (!blurEnabled) {
         if (_dofFilteredObjects.size > 0)
             _clearAllDofFilters();
@@ -6137,16 +6235,17 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
             gridDistance: sceneDist,
             tokenSize: grid,
             hoverBlend: 0,
-            baseElevation: baseElev
+            baseElevation: baseElev,
+            observerGroundedOnSurface: obsGrounded
         });
         _setObjectDofBlur(primary.foreground, fgPersp.dofBlurPx * dofAttenuation, true);
     }
     else if (primary.foreground && (primary.foreground._ssDofBlurFilter || primary.foreground._ssDofBlurPx)) {
         _setObjectDofBlur(primary.foreground, 0, false);
     }
-    if (Math.abs(observerElevation - baseElev) <= 0.05 && _dofFilteredObjects.size === 0)
-        return;
     const children = primary.children;
+    const obsAtBase = Math.abs(observerElevation - baseElev) <= 0.05;
+    const fgBlurMinElev = observerElevation + sceneDist * 8.0;
     if (Array.isArray(children)) {
         for (let i = 0; i < children.length; i++) {
             const ch = children[i];
@@ -6163,8 +6262,13 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
             if (chName.startsWith('Tile.') ||
                 chName.startsWith('Level.') ||
                 chName.startsWith('Door.') ||
-                chName.startsWith('showstopperBlood')) {
+                chName.startsWith('showstopperBlood') ||
+                chName === 'showstopperShadow') {
                 const chElev = Number.isFinite(Number(ch.elevation)) ? Number(ch.elevation) : baseElev;
+                // Fast skip when observer sits at base elevation and this object is below the overhead DoF threshold
+                if (obsAtBase && chElev <= fgBlurMinElev && !(Number(ch._ssDofBlurPx) > 0.01) && !ch._ssDofBlurFilter) {
+                    continue;
+                }
                 const chPersp = Math.abs(chElev - bgElev) < 0.01
                     ? groundPersp
                     : computeElevationPerspective(chElev, observerElevation, {
@@ -6172,9 +6276,13 @@ function _updateSceneCameraAndDepthOfField(observerElevation, applyCameraZoom = 
                         gridDistance: sceneDist,
                         tokenSize: grid,
                         hoverBlend: 0,
-                        baseElevation: baseElev
+                        baseElevation: baseElev,
+                        observerGroundedOnSurface: obsGrounded
                     });
-                _setObjectDofBlur(ch, chPersp.dofBlurPx * dofAttenuation, _isFullScreenDofLayer(ch, primary));
+                const effBlur = chPersp.deltaElevation > 0
+                    ? chPersp.dofBlurPx
+                    : chPersp.dofBlurPx * dofAttenuation;
+                _setObjectDofBlur(ch, effBlur, _isFullScreenDofLayer(ch, primary));
             }
         }
     }
@@ -6309,6 +6417,7 @@ function _applyStationaryPerspectiveToToken(token, persp, batchCtx) {
     };
     token._ssPerspScale = effectiveMeshScale;
     token._ssPerspOffset = { x: totalOffX, y: totalOffY };
+    token._ssPerspLiftY = p.perspectiveOffsetY;
     _perspectiveTokens.add(token);
     const meshAnimOffX = Number(token._ssMeshAnimOffset?.x) || 0;
     const meshAnimOffY = Number(token._ssMeshAnimOffset?.y) || 0;
@@ -6341,9 +6450,11 @@ function _applyStationaryPerspectiveToToken(token, persp, batchCtx) {
             }
             const shadowCells = Math.max(0, clearance) / Math.max(0.5, sceneDist);
             const lowAltShadowFade = Math.min(1, Math.max(0, shadowCells / 1.5));
-            const shAlpha = 0.25 * p.shadowAlphaMult * lowAltShadowFade;
+            const occShadowBoost = 1 + (1 - p.cameraOcclusionAlpha) * 0.45;
+            const hiddenShadowMult = _getHiddenTokenAlphaMult(token);
+            const shAlpha = Math.min(0.45, 0.27 * p.shadowAlphaMult * lowAltShadowFade * occShadowBoost) * hiddenShadowMult;
             shadow.alpha = shAlpha;
-            shadow.visible = shAlpha > 0.01 && (token.visible ?? true) && !token.document?.hidden;
+            shadow.visible = shAlpha > 0.01 && (token.visible ?? true) && !_isTokenHiddenFromViewer(token);
         }
     }
     else {
@@ -6363,6 +6474,7 @@ function _clearStationaryPerspectiveForToken(token) {
     if (!token._ssJumpState) {
         token._ssPerspScale = undefined;
         token._ssPerspOffset = undefined;
+        token._ssPerspLiftY = undefined;
     }
     _perspectiveTokens.delete(token);
     if (token.mesh)
@@ -6391,8 +6503,25 @@ function _clearStationaryPerspectiveForToken(token) {
     }
     catch { /* ignore */ }
 }
-function _updateSceneTokensPerspective(applyCameraZoom = true, transientTick = false) {
-    _updateSceneCameraAndDepthOfField(_currentObserverElevation, applyCameraZoom, transientTick);
+let _lastViewedLevelId = null;
+let _lastViewedLevelBase = 0;
+function _syncViewedLevelIfChanged() {
+    const cv = globalThis.canvas;
+    const lvlId = cv?.level?.id ?? null;
+    const lvlBase = getViewedLevelBaseElevation();
+    if (lvlId === _lastViewedLevelId && Math.abs(lvlBase - _lastViewedLevelBase) <= 1e-4) {
+        return false;
+    }
+    _lastViewedLevelId = lvlId;
+    _lastViewedLevelBase = lvlBase;
+    invalidateSupportingSurfaces();
+    syncElevationPerspective();
+    return true;
+}
+function _updateSceneTokensPerspective(applyCameraZoom = true, transientTick = false, skipCameraDof = false) {
+    if (!skipCameraDof) {
+        _updateSceneCameraAndDepthOfField(_currentObserverElevation, applyCameraZoom, transientTick);
+    }
     const cv = globalThis.canvas;
     const placeables = cv?.tokens?.placeables;
     const vertEnabled = getTokenMovementSetting('vertical');
@@ -6454,6 +6583,8 @@ function _hasNonTokenSceneDof() {
 /** On camera pan/zoom (`canvasPan`), refresh 3D looming (`worldScale`), bokeh, altitude fade (`cameraOcclusionAlpha`), and 3D parallax. */
 function _onCanvasPanPerspective() {
     if (_inInternalAltitudePan)
+        return;
+    if (_syncViewedLevelIfChanged())
         return;
     if (_airborneCameraTarget) {
         const cv = globalThis.canvas;
@@ -6591,6 +6722,7 @@ export function applyJumpStateToToken(token) {
         x: persp.parallaxOffsetX,
         y: persp.perspectiveOffsetY + persp.parallaxOffsetY
     };
+    token._ssPerspLiftY = persp.perspectiveOffsetY;
     const meshAnimOffX = Number(token._ssMeshAnimOffset?.x) || 0;
     const meshAnimOffY = Number(token._ssMeshAnimOffset?.y) || 0;
     const meshScaleX = Math.max(0.15, 1 + (Number(token._ssMeshAnimOffset?.scaleX) || 0));
@@ -6635,9 +6767,11 @@ export function applyJumpStateToToken(token) {
         else {
             shadow.scale.set(sc, sc);
         }
-        const shAlpha = (state.shadowAlpha ?? 0) * persp.shadowAlphaMult;
+        const occShadowBoost = 1 + (1 - persp.cameraOcclusionAlpha) * 0.45;
+        const hiddenShadowMult = _getHiddenTokenAlphaMult(token);
+        const shAlpha = Math.min(0.48, (state.shadowAlpha ?? 0) * persp.shadowAlphaMult * occShadowBoost) * hiddenShadowMult;
         shadow.alpha = shAlpha;
-        shadow.visible = shAlpha > 0.01 && (token.visible ?? true) && !token.document?.hidden;
+        shadow.visible = shAlpha > 0.01 && (token.visible ?? true) && !_isTokenHiddenFromViewer(token);
     }
     try {
         globalThis.showstopper?.dynamicItems?.manager?._updateTokenDisplayPositions?.(token);
@@ -6776,6 +6910,7 @@ export function clearJumpStateForToken(token, { destroyShadow = false } = {}) {
     _elevAnimatingTokens.delete(token);
     token._ssPerspScale = undefined;
     token._ssPerspOffset = undefined;
+    token._ssPerspLiftY = undefined;
     _applyTokenOcclusionAlpha(token, 1, 0, 0, 1);
     token._ssOcclusionAlpha = undefined;
     if (is3DCanvasActive() && token.id) {
@@ -6818,13 +6953,15 @@ function _tokenPhaseOffset(token) {
         h = ((h << 5) - h + id.charCodeAt(i)) | 0;
     return (Math.abs(h) % 628) * 0.01;
 }
-function _stepElevationValue(current, target, dtSec) {
+function _stepElevationValue(current, target, dtSec, gridDist = 5) {
+    const unitScale = Math.max(0.1, (Number(gridDist) || 5) / 5);
+    const eps = 0.2 * unitScale;
     const diff = target - current;
-    if (Math.abs(diff) <= 0.2) {
+    if (Math.abs(diff) <= eps) {
         return { value: target, moving: false };
     }
-    const step = diff * Math.min(1, dtSec * 11.5) + (diff > 0 ? 1 : -1) * Math.min(Math.abs(diff), dtSec * 18.0);
-    if (Math.abs(step) >= Math.abs(diff) || Math.abs(target - (current + step)) <= 0.2) {
+    const step = diff * Math.min(1, dtSec * 11.5) + (diff > 0 ? 1 : -1) * Math.min(Math.abs(diff), dtSec * 18.0 * unitScale);
+    if (Math.abs(step) >= Math.abs(diff) || Math.abs(target - (current + step)) <= eps) {
         return { value: target, moving: false };
     }
     return { value: current + step, moving: true };
@@ -6900,11 +7037,13 @@ function _tickHoverTokens() {
     const rawElapsedMs = _lastHoverTickMs ? (now - _lastHoverTickMs) : 16.67;
     const effectiveElapsedMs = rawElapsedMs < 2.0 ? 16.67 : rawElapsedMs;
     const realDtSec = Math.min(0.025, Math.max(0.004, effectiveElapsedMs * 0.001));
-    // Token visuals (altitude glide, hover bob, jumps, falls) follow global time dilation;
+    // Token visuals (altitude glide, hover bob, jumps, falls) follow per-token time dilation
+    // (`getTokenTimeScale(token)` is 1.0 for ignored tokens even during a 100% time stop);
     // the observer/camera pass below keeps `realDtSec` so the view stays responsive in slow-mo.
-    const dtSec = realDtSec * getTimeScale();
     _lastHoverTickMs = now;
-    const grid = globalThis.canvas?.grid?.size ?? 100;
+    const cvTick = globalThis.canvas;
+    const grid = cvTick?.grid?.size ?? 100;
+    const sceneDistTick = Number(cvTick?.scene?.grid?.distance ?? cvTick?.grid?.distance) || 5;
     // 1) Smoothly interpolate visual elevation across all tokens changing altitude (`_elevAnimatingTokens`),
     //    covering both `'fly'` and `'walk'` movement modes
     for (const token of Array.from(_elevAnimatingTokens)) {
@@ -6919,7 +7058,8 @@ function _tickHoverTokens() {
         const rawElev = _readTokenRawElevation(token);
         token._ssTargetElevation = rawElev;
         if (Number.isFinite(token._ssVisualElevation)) {
-            const stepped = _stepElevationValue(Number(token._ssVisualElevation), rawElev, dtSec);
+            const tokDtSec = realDtSec * getTokenTimeScale(token);
+            const stepped = _stepElevationValue(Number(token._ssVisualElevation), rawElev, tokDtSec, sceneDistTick);
             token._ssVisualElevation = stepped.value;
             if (!stepped.moving)
                 _elevAnimatingTokens.delete(token);
@@ -6949,7 +7089,7 @@ function _tickHoverTokens() {
         obsStillMoving = true;
     }
     else {
-        const steppedObs = _stepElevationValue(_currentObserverElevation, _targetObserverElevation, realDtSec);
+        const steppedObs = _stepElevationValue(_currentObserverElevation, _targetObserverElevation, realDtSec, sceneDistTick);
         if (steppedObs.value !== _currentObserverElevation) {
             _currentObserverElevation = steppedObs.value;
             obsChangedThisTick = true;
@@ -6970,6 +7110,7 @@ function _tickHoverTokens() {
         // however, falling (`_ssFallPlunge` and `isTokenFalling`) and vertical jumps (`_ssAirJump`) are ALWAYS clocked by `_tickHoverTokens` via real `dtSec`!
         if (token._ssActiveMoveAnim && !token._ssFallPlunge && !token._ssAirJump && !isTokenFalling(token))
             continue;
+        const dtSec = realDtSec * getTokenTimeScale(token);
         const wGrids = Math.abs(token.document?.width ?? 1);
         const hGrids = Math.abs(token.document?.height ?? 1);
         const tokenSize = Math.max(wGrids, hGrids) * grid;
@@ -7071,8 +7212,8 @@ function _tickHoverTokens() {
                 token._ssFallPlunge = null;
                 token._ssVisualElevation = rawElev;
                 const landedAtSupport = _isLandedPlungeSuppressed(token, rawElev);
-                const stillFalling = !landedAtSupport && isTokenFalling(token) && !token.document?.hidden;
-                const stillFlying = !stillFalling && isTokenInFlyMode(token) && !token.document?.hidden;
+                const stillFalling = !landedAtSupport && isTokenFalling(token) && !_isTokenHiddenFromViewer(token);
+                const stillFlying = !stillFalling && isTokenInFlyMode(token) && !_isTokenHiddenFromViewer(token);
                 if (stillFalling || stillFlying) {
                     token._ssHoverBlend = 1;
                     token._ssHoverTarget = 1;
@@ -7119,7 +7260,7 @@ function _tickHoverTokens() {
             airJump.elapsed = (Number(airJump.elapsed) || 0) + dtSec * 1000;
             const durMs = Math.max(120, Number(airJump.durationMs) || 535);
             const u = Math.max(0, Math.min(1, airJump.elapsed / durMs));
-            const fallingNowForJump = isTokenFalling(token) && !token.document?.hidden;
+            const fallingNowForJump = isTokenFalling(token) && !_isTokenHiddenFromViewer(token);
             const frame = computeAirJumpFrame(u, {
                 fromElevation: airJump.fromElevation,
                 toElevation: airJump.toElevation,
@@ -7153,8 +7294,8 @@ function _tickHoverTokens() {
             if (u >= 1) {
                 token._ssAirJump = null;
                 token._ssVisualElevation = rawElev;
-                const stillFalling = isTokenFalling(token) && !token.document?.hidden;
-                const stillFlying = !stillFalling && isTokenInFlyMode(token) && !token.document?.hidden;
+                const stillFalling = isTokenFalling(token) && !_isTokenHiddenFromViewer(token);
+                const stillFlying = !stillFalling && isTokenInFlyMode(token) && !_isTokenHiddenFromViewer(token);
                 if (stillFalling) {
                     token._ssHoverBlend = 1;
                     token._ssHoverTarget = 1;
@@ -7211,7 +7352,7 @@ function _tickHoverTokens() {
         }
         const anticipatedFall = _getFallAnticipation(token);
         const logicalFallingNow = anticipatedFall ?? isTokenFalling(token);
-        const isFallingNow = !landedSuppressFall && getTokenMovementSetting('fall') && logicalFallingNow && !token.document?.hidden;
+        const isFallingNow = !landedSuppressFall && getTokenMovementSetting('fall') && logicalFallingNow && !_isTokenHiddenFromViewer(token);
         if (isFallingNow) {
             token._ssWasFalling = true;
             token._ssHoverTarget = 1;
@@ -7243,9 +7384,9 @@ function _tickHoverTokens() {
         // and across `await this._draw()`. Checking `token.visible` would trigger a bogus landing on every mid-air token redraw!
         // A pending `fly` selection (`anticipatedFall === false`) keeps the token aloft while `falling` is still being removed.
         const wantFly = anticipatedFall === false
-            ? (getTokenMovementSetting('fly') && !token.document?.hidden)
-            : (isTokenInFlyMode(token) && !token.document?.hidden);
-        const wantSwim = !wantFly && isTokenInSwimMode(token) && !token.document?.hidden;
+            ? (getTokenMovementSetting('fly') && !_isTokenHiddenFromViewer(token))
+            : (isTokenInFlyMode(token) && !_isTokenHiddenFromViewer(token));
+        const wantSwim = !wantFly && isTokenInSwimMode(token) && !_isTokenHiddenFromViewer(token);
         if (wantFly) {
             token._ssSwimBlend = 0;
             token._ssSwimTarget = 0;
@@ -7407,7 +7548,8 @@ function _tickHoverTokens() {
     const camStep = _stepAirborneCameraTarget(realDtSec, obsStillMoving);
     const anyCamStillMoving = obsStillMoving || camStep.stillMoving;
     if (obsChangedThisTick || camStep.moved) {
-        _updateSceneTokensPerspective(false, anyCamStillMoving);
+        // Avoid running `_updateSceneCameraAndDepthOfField` twice in the same tick unless `camStep.moved` changed stage scale
+        _updateSceneTokensPerspective(false, anyCamStillMoving, obsChangedThisTick && !camStep.moved);
     }
     else if (!anyCamStillMoving && _pendingFinalAltitudePanSync) {
         _flushFinalAltitudePanSync();
@@ -7482,7 +7624,7 @@ export function syncTokenFlyHover(token, changed, options) {
     const hasTicker = Boolean(ticker && typeof ticker.add === 'function');
     const fallAnimEnabled = getTokenMovementSetting('fall');
     const jumpAnimEnabled = getTokenMovementSetting('jump');
-    const isFallingLogical = isTokenFalling(token) && !token.document?.hidden;
+    const isFallingLogical = isTokenFalling(token) && !_isTokenHiddenFromViewer(token);
     const wasFalling = Boolean(token._ssWasFalling);
     const dndFallDist = Number(options?.dnd5e?.fall?.distance) || 0;
     const isExplicitFallOpt = options?.fall === true || dndFallDist > 0 || isFallActionName(options?.action);
@@ -7633,7 +7775,7 @@ export function syncTokenFlyHover(token, changed, options) {
     // 1b) Vertical upward jump into mid-air (`_ssAirJump`):
     //     triggers ONLY when jumping up off solid support (`wasSupportedAtOrigin`) while NOT already falling (`!isFallingLogical && !wasFalling`),
     //     leaving the token unsupported in mid-air (`!hasLandingSurface`) outside normal flight mode (`!logicalFlyAtTarget`), `climb`, or `changeLevel` regions.
-    const logicalFlyAtTarget = _isLogicalTokenInFlyMode(token, curElev, curLevel) && !token.document?.hidden;
+    const logicalFlyAtTarget = _isLogicalTokenInFlyMode(token, curElev, curLevel) && !_isTokenHiddenFromViewer(token);
     const optActStr = typeof options?.action === 'string' ? options.action.trim() : '';
     const docActStr = String(token.document?.movementAction ?? token.document?._source?.movementAction ?? '').trim();
     const isTeleportOpt = _isTeleportOperation(options, undefined, token.document?.id) || Boolean(optActStr && TELEPORT_ACTION_RE.test(optActStr));
@@ -7678,7 +7820,7 @@ export function syncTokenFlyHover(token, changed, options) {
         !hasSameAirJumpTarget &&
         !isHorizontalAnimatedStep &&
         hasTicker &&
-        !token.document?.hidden &&
+        !_isTokenHiddenFromViewer(token) &&
         !isFallingLogical &&
         !wasFalling &&
         !isTeleportOpt &&
@@ -7854,7 +7996,7 @@ export function syncTokenFlyHover(token, changed, options) {
     // IMPORTANT: Do NOT check `token.visible` in `inFly`!
     // During `PlaceableObject#draw()`, Foundry v14 sets `this.visible = false` before firing `drawToken`
     // and restores `this.visible = wasVisible` only after `drawToken` returns.
-    const inFly = isTokenInFlyMode(token, curElev, curLevel) && !token.document?.hidden;
+    const inFly = isTokenInFlyMode(token, curElev, curLevel) && !_isTokenHiddenFromViewer(token);
     const rawSupportElev = getTokenSupportElevation(token, curElev, { forFlySuppression: true, levelOverride: curLevel });
     const curSupportElev = Number.isFinite(rawSupportElev) ? rawSupportElev : (curElev - 100);
     const curClearance = curElev - curSupportElev;
@@ -7909,7 +8051,7 @@ export function syncTokenFlyHover(token, changed, options) {
         }
         return true;
     }
-    const inSwim = !inFly && isTokenInSwimMode(token) && !token.document?.hidden;
+    const inSwim = !inFly && isTokenInSwimMode(token) && !_isTokenHiddenFromViewer(token);
     if (inSwim) {
         token._ssVerticalFlight = null;
         token._ssHoverTarget = 0;
@@ -8890,487 +9032,501 @@ export function attachJumpAnimationToContext(token, from, changes, context, opti
 }
 /* --------------------- Token Prototype Patching (Foundry v14) --------------------- */
 const _patchedPrototypes = new WeakSet();
-export function installJumpAnimationPatch(TokenClass) {
-    _installMoveKeyListeners();
-    const candidates = [
-        TokenClass,
-        globalThis.CONFIG?.Token?.objectClass,
-        globalThis.foundry?.canvas?.placeables?.Token
-    ].filter(c => c?.prototype);
-    let patchedAny = false;
-    for (const Cls of candidates) {
-        const proto = Cls.prototype;
-        if (_patchedPrototypes.has(proto))
-            continue;
-        _patchedPrototypes.add(proto);
-        patchedAny = true;
-        // 1) Controlled token movement speed (`_getAnimationMovementSpeed` and `_getAnimationDuration`),
-        //    scaled from the character's sheet movement speed (`actor.system.attributes.movement`) and global setting
-        if (Object.prototype.hasOwnProperty.call(proto, '_getAnimationMovementSpeed') || Cls === candidates[candidates.length - 1]) {
-            const origGetAnimationMovementSpeed = proto._getAnimationMovementSpeed;
-            if (typeof origGetAnimationMovementSpeed === 'function' || Cls === candidates[candidates.length - 1]) {
-                proto._getAnimationMovementSpeed = function (options = {}) {
-                    if (!getTokenMovementSetting('walk') && !getTokenMovementSetting('crawl') && !getTokenMovementSetting('swim') && !getTokenMovementSetting('climb') && !getTokenMovementSetting('burrow') && !_isLogicalTokenInFlyMode(this) && typeof origGetAnimationMovementSpeed === 'function') {
-                        return origGetAnimationMovementSpeed.call(this, options);
-                    }
-                    return computeTokenAnimationSpeed(this, options);
-                };
-            }
+const _wrappedProtoMethods = new WeakMap();
+function _registerLibWrapperMethod(proto, target, method, fn, type) {
+    if (!proto || typeof proto[method] !== 'function')
+        return false;
+    const lw = globalThis.libWrapper;
+    if (typeof lw?.register !== 'function')
+        return false;
+    let set = _wrappedProtoMethods.get(proto);
+    if (!set) {
+        set = new Set();
+        _wrappedProtoMethods.set(proto, set);
+    }
+    if (set.has(method))
+        return false;
+    set.add(method);
+    lw.register(MODULE_ID, target, fn, type);
+    return true;
+}
+function _resolveTokenMethodTarget(method, tokenClassOverride) {
+    const g = globalThis;
+    const cfgCls = g.CONFIG?.Token?.objectClass;
+    const baseCls = g.foundry?.canvas?.placeables?.Token;
+    if (tokenClassOverride) {
+        if (cfgCls === tokenClassOverride && typeof cfgCls?.prototype?.[method] === 'function') {
+            return { proto: cfgCls.prototype, target: `CONFIG.Token.objectClass.prototype.${method}` };
         }
-        if (Object.prototype.hasOwnProperty.call(proto, '_getAnimationDuration') || Cls === candidates[candidates.length - 1]) {
-            const origGetAnimationDuration = proto._getAnimationDuration;
-            if (typeof origGetAnimationDuration === 'function') {
-                proto._getAnimationDuration = function (from, to, options = {}) {
-                    if (options?.duration !== undefined)
-                        return options.duration;
-                    const dx0 = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                    const dy0 = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                    const distXY0 = Math.hypot(dx0, dy0);
-                    // For any purely vertical in-place elevation change (`distXY < 4`: takeoff / climb / drop to 0),
-                    // return `0` so Foundry v14 does NOT run a per-frame `CanvasAnimation` on `#animationData.elevation`
-                    // (which in `Token5e` triggers per-frame `_refreshTooltip` + `PreciseText` rasterization,
-                    // `_refreshMeshSizeAndScale`, `initializeSources`, and `canvas.perception.update`),
-                    // letting our lightweight 60 FPS `_tickHoverTokens` ticker drive the visual transition instead.
-                    if (distXY0 < 4 && to && ('elevation' in to) && Boolean(_getTicker()?.add))
-                        return 0;
-                    if (isFallAnimationSegment(this, from, to, options)) {
-                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY < 4 && Boolean(_getTicker()?.add))
-                            return 0;
-                        const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                        const gridDistance = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
-                        const fromElev = Number(from?.elevation ?? 0) || 0;
-                        const toElev = Number(to?.elevation ?? fromElev) || 0;
-                        const dropElev = Math.max(0, fromElev - toElev);
-                        if (dropElev > 0.5) {
-                            const activePlunge = this._ssFallPlunge;
-                            if (activePlunge && Math.abs((Number(activePlunge.toElevation) || 0) - toElev) <= 0.05) {
-                                return Math.max(120, Math.round((Number(activePlunge.durationMs) || 0) - (Number(activePlunge.elapsed) || 0)));
-                            }
-                            const rollHeld = options?.landingRoll === true ||
-                                (options?.landingRoll !== false && Boolean(this.controlled && isLandingRollKeyHeld()));
-                            return computeFallDurationMs(dropElev, gridDistance, undefined, { landingRoll: rollHeld });
-                        }
-                        const kb = isKeyboardMovement(this, options);
-                        return computeWalkDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
-                    }
-                    if (isJumpAnimationSegment(this, from, to, options)) {
-                        const dx = (to.x ?? from.x) - from.x;
-                        const dy = (to.y ?? from.y) - from.y;
-                        const dist = Math.hypot(dx, dy);
-                        const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                        const fromElev = Number(from?.elevation ?? 0) || 0;
-                        const toElev = Number(to?.elevation ?? fromElev) || 0;
-                        const riseElev = Math.max(0, toElev - fromElev);
-                        const gridDist = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
-                        const distPixels = globalThis.canvas?.dimensions?.distancePixels ?? (grid / gridDist);
-                        const effectiveDist = riseElev > gridDist
-                            ? Math.hypot(dist, (riseElev - gridDist) * distPixels * 0.45)
-                            : dist;
-                        return computeJumpDurationMs(effectiveDist, grid, undefined, { token: this });
-                    }
-                    if (isFlyAnimationSegment(this, from, to, options)) {
-                        const dx = (to.x ?? from.x ?? 0) - (from.x ?? 0);
-                        const dy = (to.y ?? from.y ?? 0) - (from.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY < 4 && Boolean(_getTicker()?.add))
-                            return 0;
-                        const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                        const fromElev = Number(from?.elevation ?? 0) || 0;
-                        const toElev = Number(to?.elevation ?? fromElev) || 0;
-                        const dElev = Math.abs(toElev - fromElev);
-                        const distPixels = globalThis.canvas?.dimensions?.distancePixels ?? (grid / 5);
-                        const effectiveDist = distXY >= 4
-                            ? Math.hypot(distXY, dElev * distPixels * 0.5)
-                            : Math.max(grid * 1.6, dElev * distPixels);
-                        const kb = isKeyboardMovement(this, options);
-                        return computeFlyDurationMs(effectiveDist, grid, undefined, { keyboard: kb, token: this });
-                    }
-                    if (isBurrowAnimationSegment(this, from, to, options)) {
-                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY >= 4) {
-                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const kb = isKeyboardMovement(this, options);
-                            return computeBurrowDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
-                        }
-                    }
-                    if (isSwimAnimationSegment(this, from, to, options)) {
-                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY >= 4) {
-                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const kb = isKeyboardMovement(this, options);
-                            return computeSwimDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
-                        }
-                    }
-                    if (isClimbAnimationSegment(this, from, to, options)) {
-                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY >= 4) {
-                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const kb = isKeyboardMovement(this, options);
-                            return computeClimbDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
-                        }
-                    }
-                    if (isCrawlAnimationSegment(this, from, to, options)) {
-                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY >= 4) {
-                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const kb = isKeyboardMovement(this, options);
-                            return computeCrawlDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
-                        }
-                    }
-                    if (isWalkAnimationSegment(this, from, to, options)) {
-                        const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
-                        const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
-                        const distXY = Math.hypot(dx, dy);
-                        if (distXY >= 4) {
-                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const kb = isKeyboardMovement(this, options);
-                            const act = typeof options?.action === 'string' ? options.action : undefined;
-                            return computeWalkDurationMs(distXY, grid, undefined, { keyboard: kb, token: this, action: act });
-                        }
-                    }
-                    return origGetAnimationDuration.call(this, from, to, options);
-                };
-            }
-        }
-        // 2) Prepare animation attributes and per-frame hooks inside `_prepareAnimation`
-        if (Object.prototype.hasOwnProperty.call(proto, '_prepareAnimation') || Cls === candidates[candidates.length - 1]) {
-            const origPrepareAnimation = proto._prepareAnimation;
-            if (typeof origPrepareAnimation === 'function') {
-                proto._prepareAnimation = function (from, changes, context, options = {}) {
-                    let prevAnimSetForCall = false;
-                    if (changes && ('elevation' in changes) && from && Number.isFinite(Number(from.elevation))) {
-                        const fromElevNum = Number(from.elevation);
-                        const toElevNum = Number(changes.elevation);
-                        const alreadyHandledBySync = Number.isFinite(toElevNum) && ((this._ssFallPlunge && Math.abs((Number(this._ssFallPlunge.toElevation) || 0) - toElevNum) <= 0.05) ||
-                            (this._ssAirJump && Math.abs((Number(this._ssAirJump.toElevation) || 0) - toElevNum) <= 0.05) ||
-                            (Number.isFinite(this._ssLastElevation) && Math.abs(Number(this._ssLastElevation) - toElevNum) <= 0.05 && Math.abs(fromElevNum - toElevNum) > 0.05));
-                        if (!alreadyHandledBySync) {
-                            this._ssPrevAnimElevation = fromElevNum;
-                            prevAnimSetForCall = true;
-                        }
-                    }
-                    const attrs = origPrepareAnimation.call(this, from, changes, context, options);
-                    const attached = attachJumpAnimationToContext(this, from, changes, context, options);
-                    if (attached && prevAnimSetForCall) {
-                        this._ssPrevAnimElevation = undefined;
-                        if (changes && ('elevation' in changes) && Number.isFinite(Number(changes.elevation))) {
-                            this._ssLastElevation = Number(changes.elevation);
-                        }
-                    }
-                    // Strip per-frame `this.#animationData.elevation` interpolation out of `CanvasAnimation`:
-                    // in Foundry VTT v14 (`token.mjs` line 2640: `recur(changes, this.#animationData)`),
-                    // the `elevation` entry in `attrs` has `a.parent === this.#animationData` (a private `Token` field),
-                    // NOT `this.document`! Interpolating `a.parent.elevation` at 60 FPS causes `_onAnimationUpdate`
-                    // to set `refreshElevation: true` every frame, which in `Token5e` (`dnd5e.mjs` line 82276)
-                    // cascades into:
-                    //  - `_refreshTooltip()`: `new PIXI.TextStyle` allocation, CPU `PreciseText` rasterization, and GPU texture upload;
-                    //  - `_refreshMesh()` -> `_refreshMeshSizeAndScale()`: `this.ring.configureSize()` and `this.mesh.resize()`;
-                    //  - `this.initializeSources()` + `canvas.perception.update()`: full 3D light, vision, and occlusion polygon rebuilds.
-                    // Snap `a.parent.elevation = a.to` and `a.from = a.to` immediately for EVERY segment touching `elevation`
-                    // so `this.#animationData.elevation` updates once and `CanvasAnimation.animate` (`a.delta === 0`)
-                    // skips per-frame `elevation` interpolation altogether.
-                    if (Array.isArray(attrs)) {
-                        let hasNonZeroAttr = false;
-                        for (let i = 0; i < attrs.length; i++) {
-                            const a = attrs[i];
-                            if (!a)
-                                continue;
-                            if (a.attribute === 'elevation' && a.parent) {
-                                a.parent.elevation = a.to;
-                                a.from = a.to;
-                            }
-                            else if (a.from !== a.to) {
-                                hasNonZeroAttr = true;
-                            }
-                        }
-                        if (attached && !hasNonZeroAttr) {
-                            this._ssElevProgress = 0;
-                            attrs.push({ attribute: '_ssElevProgress', parent: this, from: 0, to: 1 });
-                        }
-                    }
-                    return attrs;
-                };
-            }
-        }
-        // 3) Re-apply jump arc, scale, bank, and elevation perspective after `_refreshPosition`, `_refreshElevation`, `_refreshMeshSizeAndScale`, and `_refreshRotation`
-        if (Object.prototype.hasOwnProperty.call(proto, '_refreshPosition') || Cls === candidates[candidates.length - 1]) {
-            const origRefreshPosition = proto._refreshPosition;
-            if (typeof origRefreshPosition === 'function') {
-                proto._refreshPosition = function (...args) {
-                    if (this.destroyed || !this.transform || !this.mesh || this.mesh.destroyed || !this.mesh.transform) {
-                        return;
-                    }
-                    const outer = !this._ssInRefreshPos;
-                    this._ssInRefreshPos = true;
-                    try {
-                        const res = origRefreshPosition.apply(this, args);
-                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
-                            const previewSrc = this.isPreview ? (this._ssPreviewSourceToken ?? this._original) : null;
-                            if (previewSrc && (previewSrc._ssJumpState || previewSrc._ssPerspState)) {
-                                _syncDragPreviewFromToken(previewSrc);
-                            }
-                            else if (this._ssJumpState) {
-                                applyJumpStateToToken(this);
-                            }
-                            else if (this._ssPerspState) {
-                                _applyStationaryPerspectiveToToken(this);
-                            }
-                            else if (this._ssMeshAnimOffset
-                                && (this._ssMeshAnimOffset.x || this._ssMeshAnimOffset.y)
-                                && !this._animation) {
-                                const c = this.center;
-                                if (c) {
-                                    this.mesh.position.set(c.x + this._ssMeshAnimOffset.x, c.y + this._ssMeshAnimOffset.y);
-                                }
-                            }
-                        }
-                        return res;
-                    }
-                    finally {
-                        if (outer)
-                            this._ssInRefreshPos = false;
-                    }
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_refreshElevation') || Cls === candidates[candidates.length - 1]) {
-            const origRefreshElevation = proto._refreshElevation;
-            if (typeof origRefreshElevation === 'function') {
-                proto._refreshElevation = function (...args) {
-                    if (this.destroyed || !this.mesh || this.mesh.destroyed)
-                        return;
-                    const outer = !this._ssInRefreshElev;
-                    this._ssInRefreshElev = true;
-                    try {
-                        const res = origRefreshElevation.apply(this, args);
-                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
-                            if (this._ssJumpState)
-                                applyJumpStateToToken(this);
-                            else if (this._ssPerspState)
-                                _applyStationaryPerspectiveToToken(this);
-                        }
-                        return res;
-                    }
-                    finally {
-                        if (outer)
-                            this._ssInRefreshElev = false;
-                    }
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_refreshSize') || Cls === candidates[candidates.length - 1]) {
-            const origRefreshSize = proto._refreshSize;
-            if (typeof origRefreshSize === 'function') {
-                proto._refreshSize = function (...args) {
-                    if (this.destroyed || !this.transform)
-                        return;
-                    const outer = !this._ssInRefreshSize;
-                    this._ssInRefreshSize = true;
-                    try {
-                        const res = origRefreshSize.apply(this, args);
-                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
-                            if (this._ssJumpState)
-                                applyJumpStateToToken(this);
-                            else if (this._ssPerspState)
-                                _applyStationaryPerspectiveToToken(this);
-                        }
-                        return res;
-                    }
-                    finally {
-                        if (outer)
-                            this._ssInRefreshSize = false;
-                    }
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_refreshTooltip') || Cls === candidates[candidates.length - 1]) {
-            const origRefreshTooltip = proto._refreshTooltip;
-            if (typeof origRefreshTooltip === 'function') {
-                proto._refreshTooltip = function (...args) {
-                    if (this.destroyed || !this.transform)
-                        return;
-                    const outer = !this._ssInRefreshTooltip;
-                    this._ssInRefreshTooltip = true;
-                    try {
-                        const res = origRefreshTooltip.apply(this, args);
-                        if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
-                            if (this._ssJumpState)
-                                applyJumpStateToToken(this);
-                            else if (this._ssPerspState)
-                                _applyStationaryPerspectiveToToken(this);
-                        }
-                        return res;
-                    }
-                    finally {
-                        if (outer)
-                            this._ssInRefreshTooltip = false;
-                    }
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_refreshMeshSizeAndScale') || Cls === candidates[candidates.length - 1]) {
-            const origRefreshMeshSizeAndScale = proto._refreshMeshSizeAndScale;
-            if (typeof origRefreshMeshSizeAndScale === 'function') {
-                proto._refreshMeshSizeAndScale = function (...args) {
-                    if (this.destroyed || !this.mesh || this.mesh.destroyed || !this.mesh.transform)
-                        return;
-                    const outer = !this._ssInRefreshMesh;
-                    this._ssInRefreshMesh = true;
-                    try {
-                        const preBaseX = this._ssJumpState?.baseScaleX ?? this._ssPerspState?.baseScaleX;
-                        const preBaseY = this._ssJumpState?.baseScaleY ?? this._ssPerspState?.baseScaleY;
-                        if (outer && this.mesh && preBaseX != null && preBaseY != null) {
-                            this.mesh.scale.set(preBaseX, preBaseY);
-                        }
-                        const res = origRefreshMeshSizeAndScale.apply(this, args);
-                        if (outer && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
-                            this._ssBaseScaleX = this.mesh.scale.x;
-                            this._ssBaseScaleY = this.mesh.scale.y;
-                            if (this._ssJumpState) {
-                                this._ssJumpState.baseScaleX = this.mesh.scale.x;
-                                this._ssJumpState.baseScaleY = this.mesh.scale.y;
-                                applyJumpStateToToken(this);
-                            }
-                            else if (this._ssPerspState) {
-                                this._ssPerspState.baseScaleX = this.mesh.scale.x;
-                                this._ssPerspState.baseScaleY = this.mesh.scale.y;
-                                _applyStationaryPerspectiveToToken(this);
-                            }
-                            else if (this._ssMeshAnimOffset && (this._ssMeshAnimOffset.scaleX || this._ssMeshAnimOffset.scaleY)) {
-                                const msx = Math.max(0.15, 1 + (Number(this._ssMeshAnimOffset.scaleX) || 0));
-                                const msy = Math.max(0.15, 1 + (Number(this._ssMeshAnimOffset.scaleY) || 0));
-                                this.mesh.scale.set(this.mesh.scale.x * msx, this.mesh.scale.y * msy);
-                            }
-                        }
-                        return res;
-                    }
-                    finally {
-                        if (outer)
-                            this._ssInRefreshMesh = false;
-                    }
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_refreshRotation') || Cls === candidates[candidates.length - 1]) {
-            const origRefreshRotation = proto._refreshRotation;
-            if (typeof origRefreshRotation === 'function') {
-                proto._refreshRotation = function (...args) {
-                    if (this.destroyed || !this.mesh || this.mesh.destroyed || !this.mesh.transform)
-                        return;
-                    const outer = !this._ssInRefreshRot;
-                    this._ssInRefreshRot = true;
-                    try {
-                        const res = origRefreshRotation.apply(this, args);
-                        if (outer && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
-                            if (this._ssJumpState) {
-                                const baseAngle = this.document?.lockRotation ? 0 : (this.document?.rotation ?? 0);
-                                this.mesh.angle = baseAngle + (this._ssJumpState.tiltAngle || 0) + (Number(this._ssMeshAnimOffset?.angle) || 0);
-                            }
-                            else if (this._ssMeshAnimOffset?.angle) {
-                                const baseAngle = this.document?.lockRotation ? 0 : (this.document?.rotation ?? 0);
-                                this.mesh.angle = baseAngle + (Number(this._ssMeshAnimOffset.angle) || 0);
-                            }
-                        }
-                        return res;
-                    }
-                    finally {
-                        if (outer)
-                            this._ssInRefreshRot = false;
-                    }
-                };
-            }
-        }
-        for (const refreshMethod of ['_refreshState', '_refreshVisibility', '_refreshShape', '_refreshNameplate']) {
-            if (Object.prototype.hasOwnProperty.call(proto, refreshMethod) || Cls === candidates[candidates.length - 1]) {
-                const origFn = proto[refreshMethod];
-                if (typeof origFn === 'function') {
-                    proto[refreshMethod] = function (...args) {
-                        const res = origFn.apply(this, args);
-                        if (this._ssJumpState)
-                            applyJumpStateToToken(this);
-                        else if (this._ssPerspState)
-                            _applyStationaryPerspectiveToToken(this);
-                        return res;
-                    };
-                }
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_overlapsSelection') || Cls === candidates[candidates.length - 1]) {
-            const origOverlapsSelection = proto._overlapsSelection;
-            if (typeof origOverlapsSelection === 'function') {
-                proto._overlapsSelection = function (rectangle, ...rest) {
-                    const hb = this._ssHitboxRect;
-                    if (hb?.occluded)
-                        return false;
-                    if (hb && rectangle && typeof rectangle.x === 'number') {
-                        const RectCls = rectangle.constructor ?? globalThis.PIXI?.Rectangle;
-                        if (typeof RectCls === 'function') {
-                            const posX = Number(this.position?.x ?? this.document?.x) || 0;
-                            const posY = Number(this.position?.y ?? this.document?.y) || 0;
-                            const sc = Math.max(0.1, Number(hb.scale) || 1);
-                            const invRect = new RectCls(posX + (rectangle.x - posX - hb.x) / sc, posY + (rectangle.y - posY - hb.y) / sc, rectangle.width / sc, rectangle.height / sc);
-                            return origOverlapsSelection.call(this, invRect, ...rest);
-                        }
-                    }
-                    return origOverlapsSelection.call(this, rectangle, ...rest);
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_getDragOrigin') || Cls === candidates[candidates.length - 1]) {
-            const origGetDragOrigin = proto._getDragOrigin;
-            if (typeof origGetDragOrigin === 'function') {
-                proto._getDragOrigin = function (...args) {
-                    const pt = origGetDragOrigin.apply(this, args);
-                    const off = this._ssHitboxOffset;
-                    if (pt && off && (off.x || off.y)) {
-                        return {
-                            ...pt,
-                            x: (Number(pt.x) || 0) + (Number(off.x) || 0),
-                            y: (Number(pt.y) || 0) + (Number(off.y) || 0)
-                        };
-                    }
-                    return pt;
-                };
-            }
-        }
-        if (Object.prototype.hasOwnProperty.call(proto, '_onDelete') || Cls === candidates[candidates.length - 1]) {
-            const origOnDelete = proto._onDelete;
-            if (typeof origOnDelete === 'function') {
-                proto._onDelete = function (...args) {
-                    clearJumpStateForToken(this, { destroyShadow: true });
-                    return origOnDelete.apply(this, args);
-                };
-            }
+        if (baseCls === tokenClassOverride && typeof baseCls?.prototype?.[method] === 'function') {
+            return { proto: baseCls.prototype, target: `foundry.canvas.placeables.Token.prototype.${method}` };
         }
     }
+    if (cfgCls?.prototype &&
+        Object.prototype.hasOwnProperty.call(cfgCls.prototype, method) &&
+        typeof cfgCls.prototype[method] === 'function') {
+        return { proto: cfgCls.prototype, target: `CONFIG.Token.objectClass.prototype.${method}` };
+    }
+    if (baseCls?.prototype && typeof baseCls.prototype[method] === 'function') {
+        return { proto: baseCls.prototype, target: `foundry.canvas.placeables.Token.prototype.${method}` };
+    }
+    if (cfgCls?.prototype && typeof cfgCls.prototype[method] === 'function') {
+        return { proto: cfgCls.prototype, target: `CONFIG.Token.objectClass.prototype.${method}` };
+    }
+    return null;
+}
+function _tokenMovementPrepareAnimationMiddleware(token, from, changes, context, options = {}, next) {
+    let prevAnimSetForCall = false;
+    if (changes && ('elevation' in changes) && from && Number.isFinite(Number(from.elevation))) {
+        const fromElevNum = Number(from.elevation);
+        const toElevNum = Number(changes.elevation);
+        const alreadyHandledBySync = Number.isFinite(toElevNum) && ((token._ssFallPlunge && Math.abs((Number(token._ssFallPlunge.toElevation) || 0) - toElevNum) <= 0.05) ||
+            (token._ssAirJump && Math.abs((Number(token._ssAirJump.toElevation) || 0) - toElevNum) <= 0.05) ||
+            (Number.isFinite(token._ssLastElevation) && Math.abs(Number(token._ssLastElevation) - toElevNum) <= 0.05 && Math.abs(fromElevNum - toElevNum) > 0.05));
+        if (!alreadyHandledBySync) {
+            token._ssPrevAnimElevation = fromElevNum;
+            prevAnimSetForCall = true;
+        }
+    }
+    const attrs = next(from, changes, context, options);
+    const attached = attachJumpAnimationToContext(token, from, changes, context, options);
+    if (attached && prevAnimSetForCall) {
+        token._ssPrevAnimElevation = undefined;
+        if (changes && ('elevation' in changes) && Number.isFinite(Number(changes.elevation))) {
+            token._ssLastElevation = Number(changes.elevation);
+        }
+    }
+    // Strip per-frame `this.#animationData.elevation` interpolation out of `CanvasAnimation`:
+    // in Foundry VTT v14 (`token.mjs` line 2640: `recur(changes, this.#animationData)`),
+    // the `elevation` entry in `attrs` has `a.parent === this.#animationData` (a private `Token` field),
+    // NOT `this.document`! Interpolating `a.parent.elevation` at 60 FPS causes `_onAnimationUpdate`
+    // to set `refreshElevation: true` every frame, which in `Token5e` (`dnd5e.mjs` line 82276)
+    // cascades into:
+    //  - `_refreshTooltip()`: `new PIXI.TextStyle` allocation, CPU `PreciseText` rasterization, and GPU texture upload;
+    //  - `_refreshMesh()` -> `_refreshMeshSizeAndScale()`: `this.ring.configureSize()` and `this.mesh.resize()`;
+    //  - `this.initializeSources()` + `canvas.perception.update()`: full 3D light, vision, and occlusion polygon rebuilds.
+    // Snap `a.parent.elevation = a.to` and `a.from = a.to` immediately for EVERY segment touching `elevation`
+    // so `this.#animationData.elevation` updates once and `CanvasAnimation.animate` (`a.delta === 0`)
+    // skips per-frame `elevation` interpolation altogether.
+    if (Array.isArray(attrs)) {
+        let hasNonZeroAttr = false;
+        for (let i = 0; i < attrs.length; i++) {
+            const a = attrs[i];
+            if (!a)
+                continue;
+            if (a.attribute === 'elevation' && a.parent) {
+                a.parent.elevation = a.to;
+                a.from = a.to;
+            }
+            else if (a.from !== a.to) {
+                hasNonZeroAttr = true;
+            }
+        }
+        if (attached && !hasNonZeroAttr) {
+            token._ssElevProgress = 0;
+            attrs.push({ attribute: '_ssElevProgress', parent: token, from: 0, to: 1 });
+        }
+    }
+    return attrs;
+}
+export function installJumpAnimationPatch(TokenClass) {
+    _installMoveKeyListeners();
+    let patchedAny = false;
+    const wrapTokenMethod = (method, fn, type) => {
+        const resolved = _resolveTokenMethodTarget(method, TokenClass);
+        if (!resolved)
+            return;
+        if (_registerLibWrapperMethod(resolved.proto, resolved.target, method, fn, type)) {
+            patchedAny = true;
+        }
+    };
+    // 1) Controlled token movement speed (`_getAnimationMovementSpeed` and `_getAnimationDuration`),
+    //    scaled from the character's sheet movement speed (`actor.system.attributes.movement`) and global setting
+    wrapTokenMethod('_getAnimationMovementSpeed', function (wrapped, options = {}) {
+        const baseSpeed = wrapped.call(this, options);
+        if (!getTokenMovementSetting('walk') && !getTokenMovementSetting('crawl') && !getTokenMovementSetting('swim') && !getTokenMovementSetting('climb') && !getTokenMovementSetting('burrow') && !_isLogicalTokenInFlyMode(this)) {
+            return baseSpeed;
+        }
+        return computeTokenAnimationSpeed(this, options);
+    }, 'WRAPPER');
+    wrapTokenMethod('_getAnimationDuration', function (wrapped, from, to, options = {}) {
+        const baseDuration = wrapped.call(this, from, to, options);
+        if (options?.duration !== undefined)
+            return options.duration;
+        const dx0 = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+        const dy0 = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+        const distXY0 = Math.hypot(dx0, dy0);
+        // For any purely vertical in-place elevation change (`distXY < 4`: takeoff / climb / drop to 0),
+        // return `0` so Foundry v14 does NOT run a per-frame `CanvasAnimation` on `#animationData.elevation`
+        // (which in `Token5e` triggers per-frame `_refreshTooltip` + `PreciseText` rasterization,
+        // `_refreshMeshSizeAndScale`, `initializeSources`, and `canvas.perception.update`),
+        // letting our lightweight 60 FPS `_tickHoverTokens` ticker drive the visual transition instead.
+        if (distXY0 < 4 && to && ('elevation' in to) && Boolean(_getTicker()?.add))
+            return 0;
+        if (isFallAnimationSegment(this, from, to, options)) {
+            const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+            const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY < 4 && Boolean(_getTicker()?.add))
+                return 0;
+            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+            const gridDistance = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
+            const fromElev = Number(from?.elevation ?? 0) || 0;
+            const toElev = Number(to?.elevation ?? fromElev) || 0;
+            const dropElev = Math.max(0, fromElev - toElev);
+            if (dropElev > 0.5) {
+                const activePlunge = this._ssFallPlunge;
+                if (activePlunge && Math.abs((Number(activePlunge.toElevation) || 0) - toElev) <= 0.05) {
+                    return Math.max(120, Math.round((Number(activePlunge.durationMs) || 0) - (Number(activePlunge.elapsed) || 0)));
+                }
+                const rollHeld = options?.landingRoll === true ||
+                    (options?.landingRoll !== false && Boolean(this.controlled && isLandingRollKeyHeld()));
+                return computeFallDurationMs(dropElev, gridDistance, undefined, { landingRoll: rollHeld });
+            }
+            const kb = isKeyboardMovement(this, options);
+            return computeWalkDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+        }
+        if (isJumpAnimationSegment(this, from, to, options)) {
+            const dx = (to.x ?? from.x) - from.x;
+            const dy = (to.y ?? from.y) - from.y;
+            const dist = Math.hypot(dx, dy);
+            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+            const fromElev = Number(from?.elevation ?? 0) || 0;
+            const toElev = Number(to?.elevation ?? fromElev) || 0;
+            const riseElev = Math.max(0, toElev - fromElev);
+            const gridDist = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
+            const distPixels = globalThis.canvas?.dimensions?.distancePixels ?? (grid / gridDist);
+            const effectiveDist = riseElev > gridDist
+                ? Math.hypot(dist, (riseElev - gridDist) * distPixels * 0.45)
+                : dist;
+            return computeJumpDurationMs(effectiveDist, grid, undefined, { token: this });
+        }
+        if (isFlyAnimationSegment(this, from, to, options)) {
+            const dx = (to.x ?? from.x ?? 0) - (from.x ?? 0);
+            const dy = (to.y ?? from.y ?? 0) - (from.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY < 4 && Boolean(_getTicker()?.add))
+                return 0;
+            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+            const fromElev = Number(from?.elevation ?? 0) || 0;
+            const toElev = Number(to?.elevation ?? fromElev) || 0;
+            const dElev = Math.abs(toElev - fromElev);
+            const distPixels = globalThis.canvas?.dimensions?.distancePixels ?? (grid / 5);
+            const effectiveDist = distXY >= 4
+                ? Math.hypot(distXY, dElev * distPixels * 0.5)
+                : Math.max(grid * 1.6, dElev * distPixels);
+            const kb = isKeyboardMovement(this, options);
+            return computeFlyDurationMs(effectiveDist, grid, undefined, { keyboard: kb, token: this });
+        }
+        if (isBurrowAnimationSegment(this, from, to, options)) {
+            const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+            const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY >= 4) {
+                const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                const kb = isKeyboardMovement(this, options);
+                return computeBurrowDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+            }
+        }
+        if (isSwimAnimationSegment(this, from, to, options)) {
+            const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+            const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY >= 4) {
+                const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                const kb = isKeyboardMovement(this, options);
+                return computeSwimDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+            }
+        }
+        if (isClimbAnimationSegment(this, from, to, options)) {
+            const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+            const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY >= 4) {
+                const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                const kb = isKeyboardMovement(this, options);
+                return computeClimbDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+            }
+        }
+        if (isCrawlAnimationSegment(this, from, to, options)) {
+            const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+            const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY >= 4) {
+                const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                const kb = isKeyboardMovement(this, options);
+                return computeCrawlDurationMs(distXY, grid, undefined, { keyboard: kb, token: this });
+            }
+        }
+        if (isWalkAnimationSegment(this, from, to, options)) {
+            const dx = (to?.x ?? from?.x ?? 0) - (from?.x ?? 0);
+            const dy = (to?.y ?? from?.y ?? 0) - (from?.y ?? 0);
+            const distXY = Math.hypot(dx, dy);
+            if (distXY >= 4) {
+                const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                const kb = isKeyboardMovement(this, options);
+                const act = typeof options?.action === 'string' ? options.action : undefined;
+                return computeWalkDurationMs(distXY, grid, undefined, { keyboard: kb, token: this, action: act });
+            }
+        }
+        return baseDuration;
+    }, 'WRAPPER');
+    // 2) Prepare animation attributes and per-frame hooks inside `_prepareAnimation` (shared hook with bloodied)
+    if (registerTokenPrepareAnimationMiddleware(_tokenMovementPrepareAnimationMiddleware, TokenClass)) {
+        patchedAny = true;
+    }
+    // 3) Re-apply jump arc, scale, bank, and elevation perspective after `_refreshPosition`, `_refreshElevation`, `_refreshMeshSizeAndScale`, and `_refreshRotation`
+    wrapTokenMethod('_refreshPosition', function (wrapped, ...args) {
+        if (this.destroyed || !this.transform || !this.mesh || this.mesh.destroyed || !this.mesh.transform) {
+            try {
+                return wrapped.apply(this, args);
+            }
+            catch {
+                return;
+            }
+        }
+        const outer = !this._ssInRefreshPos;
+        this._ssInRefreshPos = true;
+        try {
+            const res = wrapped.apply(this, args);
+            if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
+                const previewSrc = this.isPreview ? (this._ssPreviewSourceToken ?? this._original) : null;
+                if (previewSrc && (previewSrc._ssJumpState || previewSrc._ssPerspState)) {
+                    _syncDragPreviewFromToken(previewSrc);
+                }
+                else if (this._ssJumpState) {
+                    applyJumpStateToToken(this);
+                }
+                else if (this._ssPerspState) {
+                    _applyStationaryPerspectiveToToken(this);
+                }
+                else if (this._ssMeshAnimOffset
+                    && (this._ssMeshAnimOffset.x || this._ssMeshAnimOffset.y)
+                    && !this._animation) {
+                    const c = this.center;
+                    if (c) {
+                        this.mesh.position.set(c.x + this._ssMeshAnimOffset.x, c.y + this._ssMeshAnimOffset.y);
+                    }
+                }
+            }
+            return res;
+        }
+        finally {
+            if (outer)
+                this._ssInRefreshPos = false;
+        }
+    }, 'WRAPPER');
+    wrapTokenMethod('_refreshElevation', function (wrapped, ...args) {
+        if (this.destroyed || !this.mesh || this.mesh.destroyed) {
+            try {
+                return wrapped.apply(this, args);
+            }
+            catch {
+                return;
+            }
+        }
+        const outer = !this._ssInRefreshElev;
+        this._ssInRefreshElev = true;
+        try {
+            const res = wrapped.apply(this, args);
+            if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
+                if (this._ssJumpState)
+                    applyJumpStateToToken(this);
+                else if (this._ssPerspState)
+                    _applyStationaryPerspectiveToToken(this);
+            }
+            return res;
+        }
+        finally {
+            if (outer)
+                this._ssInRefreshElev = false;
+        }
+    }, 'WRAPPER');
+    wrapTokenMethod('_refreshSize', function (wrapped, ...args) {
+        if (this.destroyed || !this.transform) {
+            try {
+                return wrapped.apply(this, args);
+            }
+            catch {
+                return;
+            }
+        }
+        const outer = !this._ssInRefreshSize;
+        this._ssInRefreshSize = true;
+        try {
+            const res = wrapped.apply(this, args);
+            if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
+                if (this._ssJumpState)
+                    applyJumpStateToToken(this);
+                else if (this._ssPerspState)
+                    _applyStationaryPerspectiveToToken(this);
+            }
+            return res;
+        }
+        finally {
+            if (outer)
+                this._ssInRefreshSize = false;
+        }
+    }, 'WRAPPER');
+    wrapTokenMethod('_refreshTooltip', function (wrapped, ...args) {
+        if (this.destroyed || !this.transform) {
+            try {
+                return wrapped.apply(this, args);
+            }
+            catch {
+                return;
+            }
+        }
+        const outer = !this._ssInRefreshTooltip;
+        this._ssInRefreshTooltip = true;
+        try {
+            const res = wrapped.apply(this, args);
+            if (outer && !this.destroyed && this.mesh && !this.mesh.destroyed) {
+                if (this._ssJumpState)
+                    applyJumpStateToToken(this);
+                else if (this._ssPerspState)
+                    _applyStationaryPerspectiveToToken(this);
+            }
+            return res;
+        }
+        finally {
+            if (outer)
+                this._ssInRefreshTooltip = false;
+        }
+    }, 'WRAPPER');
+    wrapTokenMethod('_refreshMeshSizeAndScale', function (wrapped, ...args) {
+        if (this.destroyed || !this.mesh || this.mesh.destroyed || !this.mesh.transform) {
+            try {
+                return wrapped.apply(this, args);
+            }
+            catch {
+                return;
+            }
+        }
+        const outer = !this._ssInRefreshMesh;
+        this._ssInRefreshMesh = true;
+        try {
+            const preBaseX = this._ssJumpState?.baseScaleX ?? this._ssPerspState?.baseScaleX;
+            const preBaseY = this._ssJumpState?.baseScaleY ?? this._ssPerspState?.baseScaleY;
+            if (outer && this.mesh && preBaseX != null && preBaseY != null) {
+                this.mesh.scale.set(preBaseX, preBaseY);
+            }
+            const res = wrapped.apply(this, args);
+            if (outer && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
+                this._ssBaseScaleX = this.mesh.scale.x;
+                this._ssBaseScaleY = this.mesh.scale.y;
+                if (this._ssJumpState) {
+                    this._ssJumpState.baseScaleX = this.mesh.scale.x;
+                    this._ssJumpState.baseScaleY = this.mesh.scale.y;
+                    applyJumpStateToToken(this);
+                }
+                else if (this._ssPerspState) {
+                    this._ssPerspState.baseScaleX = this.mesh.scale.x;
+                    this._ssPerspState.baseScaleY = this.mesh.scale.y;
+                    _applyStationaryPerspectiveToToken(this);
+                }
+                else if (this._ssMeshAnimOffset && (this._ssMeshAnimOffset.scaleX || this._ssMeshAnimOffset.scaleY)) {
+                    const msx = Math.max(0.15, 1 + (Number(this._ssMeshAnimOffset.scaleX) || 0));
+                    const msy = Math.max(0.15, 1 + (Number(this._ssMeshAnimOffset.scaleY) || 0));
+                    this.mesh.scale.set(this.mesh.scale.x * msx, this.mesh.scale.y * msy);
+                }
+            }
+            return res;
+        }
+        finally {
+            if (outer)
+                this._ssInRefreshMesh = false;
+        }
+    }, 'WRAPPER');
+    wrapTokenMethod('_refreshRotation', function (wrapped, ...args) {
+        if (this.destroyed || !this.mesh || this.mesh.destroyed || !this.mesh.transform) {
+            try {
+                return wrapped.apply(this, args);
+            }
+            catch {
+                return;
+            }
+        }
+        const outer = !this._ssInRefreshRot;
+        this._ssInRefreshRot = true;
+        try {
+            const res = wrapped.apply(this, args);
+            if (outer && this.mesh && !this.mesh.destroyed && this.mesh.transform) {
+                if (this._ssJumpState) {
+                    const baseAngle = this.document?.lockRotation ? 0 : (this.document?.rotation ?? 0);
+                    this.mesh.angle = baseAngle + (this._ssJumpState.tiltAngle || 0) + (Number(this._ssMeshAnimOffset?.angle) || 0);
+                }
+                else if (this._ssMeshAnimOffset?.angle) {
+                    const baseAngle = this.document?.lockRotation ? 0 : (this.document?.rotation ?? 0);
+                    this.mesh.angle = baseAngle + (Number(this._ssMeshAnimOffset.angle) || 0);
+                }
+            }
+            return res;
+        }
+        finally {
+            if (outer)
+                this._ssInRefreshRot = false;
+        }
+    }, 'WRAPPER');
+    for (const refreshMethod of ['_refreshState', '_refreshVisibility', '_refreshShape', '_refreshNameplate']) {
+        wrapTokenMethod(refreshMethod, function (wrapped, ...args) {
+            const res = wrapped.apply(this, args);
+            if (this._ssJumpState)
+                applyJumpStateToToken(this);
+            else if (this._ssPerspState)
+                _applyStationaryPerspectiveToToken(this);
+            return res;
+        }, 'WRAPPER');
+    }
+    wrapTokenMethod('_overlapsSelection', function (wrapped, rectangle, ...rest) {
+        const hb = this._ssHitboxRect;
+        if (hb?.occluded) {
+            wrapped.call(this, rectangle, ...rest);
+            return false;
+        }
+        if (hb && rectangle && typeof rectangle.x === 'number') {
+            const RectCls = rectangle.constructor ?? globalThis.PIXI?.Rectangle;
+            if (typeof RectCls === 'function') {
+                const posX = Number(this.position?.x ?? this.document?.x) || 0;
+                const posY = Number(this.position?.y ?? this.document?.y) || 0;
+                const sc = Math.max(0.1, Number(hb.scale) || 1);
+                const invRect = new RectCls(posX + (rectangle.x - posX - hb.x) / sc, posY + (rectangle.y - posY - hb.y) / sc, rectangle.width / sc, rectangle.height / sc);
+                return wrapped.call(this, invRect, ...rest);
+            }
+        }
+        return wrapped.call(this, rectangle, ...rest);
+    }, 'WRAPPER');
+    wrapTokenMethod('_getDragOrigin', function (wrapped, ...args) {
+        const pt = wrapped.apply(this, args);
+        const off = this._ssHitboxOffset;
+        if (pt && off && (off.x || off.y)) {
+            return {
+                ...pt,
+                x: (Number(pt.x) || 0) + (Number(off.x) || 0),
+                y: (Number(pt.y) || 0) + (Number(off.y) || 0)
+            };
+        }
+        return pt;
+    }, 'WRAPPER');
+    wrapTokenMethod('_onDelete', function (wrapped, ...args) {
+        clearJumpStateForToken(this, { destroyShadow: true });
+        return wrapped.apply(this, args);
+    }, 'WRAPPER');
     // Patch `TokenHUD` / `BasePlaceableHUD` positioning so the right-click HUD aligns cleanly around the token's visual hitbox
     const hudCandidates = [
-        globalThis.CONFIG?.Token?.hudClass?.prototype,
-        globalThis.foundry?.applications?.hud?.TokenHUD?.prototype,
-        globalThis.foundry?.applications?.hud?.BasePlaceableHUD?.prototype
-    ].filter(Boolean);
-    for (const hudProto of hudCandidates) {
-        if (_patchedPrototypes.has(hudProto))
+        { proto: globalThis.CONFIG?.Token?.hudClass?.prototype, path: 'CONFIG.Token.hudClass.prototype' },
+        { proto: globalThis.foundry?.applications?.hud?.TokenHUD?.prototype, path: 'foundry.applications.hud.TokenHUD.prototype' },
+        { proto: globalThis.foundry?.applications?.hud?.BasePlaceableHUD?.prototype, path: 'foundry.applications.hud.BasePlaceableHUD.prototype' }
+    ];
+    for (const { proto: hudProto, path: hudPath } of hudCandidates) {
+        if (!hudProto || _patchedPrototypes.has(hudProto))
             continue;
         if (!Object.prototype.hasOwnProperty.call(hudProto, '_updatePosition'))
             continue;
-        const origHudUpdatePos = hudProto._updatePosition;
-        if (typeof origHudUpdatePos !== 'function')
+        if (typeof hudProto._updatePosition !== 'function')
             continue;
-        _patchedPrototypes.add(hudProto);
-        hudProto._updatePosition = function (position, ...rest) {
-            const updated = origHudUpdatePos.call(this, position, ...rest);
+        const ok = _registerLibWrapperMethod(hudProto, `${hudPath}._updatePosition`, '_updatePosition', function (wrapped, position, ...rest) {
+            const updated = wrapped.call(this, position, ...rest);
             const tok = this.object;
             const hb = tok?._ssHitboxRect;
             if (updated && hb && !hb.occluded && tok?.document) {
@@ -9381,44 +9537,34 @@ export function installJumpAnimationPatch(TokenClass) {
                 updated.height = hb.height / uiS;
             }
             return updated;
-        };
-        patchedAny = true;
+        }, 'WRAPPER');
+        if (ok) {
+            _patchedPrototypes.add(hudProto);
+            patchedAny = true;
+        }
         break;
     }
-    // 4) Patch `TokenDocument5e.prototype._isFalling` and `_onUpdateMovement` (dnd5e 6.0.0, `dnd5e.mjs` lines 93294, 93502):
-    // In dnd5e 6.0.0, `_isFalling()` checks only innate `actor.system.attributes.movement.speeds.fly`,
-    // ignoring the token's selected `movementAction === 'fly' | 'hover'`.
-    // Consequently, every takeoff (`0 -> 5` ft), altitude step (`5 -> 10` ft), and landing (`5 -> 0` ft) in `'fly'` mode
-    // for an actor without a permanent sheet fly speed caused `TokenDocument5e#_onUpdateMovement`
-    // to fire asynchronously right in the middle of the animation (~40 ms after start):
-    //   1) `await this.actor.setFlag("dnd5e", "lastMovedToken", this.uuid)` (on unlinked tokens triggers a `delta` update -> `redraw: true`)
-    //   2) `await this.actor.toggleStatusEffect("falling", { active: true / false })`
-    // Creating/deleting the `falling` ActiveEffect plus `setFlag` triggered full actor `prepareData`,
-    // `token.mesh` recreation (`PlaceableObject#draw`), and a visible hitch on takeoff and landing.
-    let dndDocProto = globalThis.dnd5e?.documents?.TokenDocument5e?.prototype ?? null;
-    if (!dndDocProto) {
-        let cur = globalThis.CONFIG?.Token?.documentClass?.prototype;
-        while (cur && cur !== Object.prototype) {
-            if (Object.prototype.hasOwnProperty.call(cur, '_isFalling')) {
-                dndDocProto = cur;
-                break;
-            }
-            cur = Object.getPrototypeOf(cur);
-        }
+    // 4) Wrap `TokenDocument5e.prototype._isFalling`, `updateFalling`, `_findSupportingSurface`, `_onUpdateMovement`, `_onUpdate`, and `move`
+    const gAny = globalThis;
+    let dndDocProto = null;
+    let dndDocPath = null;
+    if (gAny.dnd5e?.documents?.TokenDocument5e?.prototype && typeof gAny.dnd5e.documents.TokenDocument5e.prototype._isFalling === 'function') {
+        dndDocProto = gAny.dnd5e.documents.TokenDocument5e.prototype;
+        dndDocPath = 'dnd5e.documents.TokenDocument5e.prototype';
     }
-    if (dndDocProto && !_patchedPrototypes.has(dndDocProto) && typeof dndDocProto._isFalling === 'function') {
+    else if (gAny.CONFIG?.Token?.documentClass?.prototype && typeof gAny.CONFIG.Token.documentClass.prototype._isFalling === 'function') {
+        dndDocProto = gAny.CONFIG.Token.documentClass.prototype;
+        dndDocPath = 'CONFIG.Token.documentClass.prototype';
+    }
+    if (dndDocProto && dndDocPath && !_patchedPrototypes.has(dndDocProto)) {
         _patchedPrototypes.add(dndDocProto);
-        const origFindSurf = dndDocProto._findSupportingSurface;
-        if (typeof origFindSurf === 'function') {
-            _origFindSupportingSurface = origFindSurf;
-            const wrappedFindSurf = function (opts = {}) {
-                return resolveSupportingSurface(this, opts?.position, origFindSurf);
-            };
-            wrappedFindSurf._ssWrapped = true;
-            dndDocProto._findSupportingSurface = wrappedFindSurf;
-        }
-        const origIsFalling = dndDocProto._isFalling;
-        dndDocProto._isFalling = function (...args) {
+        _registerLibWrapperMethod(dndDocProto, `${dndDocPath}._findSupportingSurface`, '_findSupportingSurface', function (wrapped, opts = {}) {
+            if (_inSupportingSurfaceLookup || !this.parent)
+                return wrapped.call(this, opts);
+            return resolveSupportingSurface(this, opts?.position, wrapped);
+        }, 'WRAPPER');
+        _registerLibWrapperMethod(dndDocProto, `${dndDocPath}._isFalling`, '_isFalling', function (wrapped, ...args) {
+            const baseFalling = wrapped.apply(this, args);
             const posArg = args[0]?.position;
             if (isTokenInLevelChangeRegion(this, posArg)) {
                 return false;
@@ -9441,208 +9587,198 @@ export function installJumpAnimationPatch(TokenClass) {
                     return Boolean(surface && surface.elevation < pos.elevation);
                 }
             }
-            return origIsFalling.apply(this, args);
-        };
-        const origUpdateFalling = dndDocProto.updateFalling;
-        if (typeof origUpdateFalling === 'function') {
-            dndDocProto.updateFalling = function (movement, ...rest) {
-                // When `Falling` is ALREADY active on a token, purely horizontal WASD or mouse-drag movement
-                // (without changing `elevation` or `level`) must NOT clear `Falling` inside `dnd5e.updateFalling`
-                // (including falls at `elevation = 0` or on creatures with a fly speed), while still running all `MidiQOL` / `Regions` hooks.
-                if (this.actor?.statuses?.has?.('falling') && movement?.origin && movement?.destination) {
-                    const origElev = Number(movement.origin.elevation ?? this.elevation ?? 0);
-                    const destElev = Number(movement.destination.elevation ?? this.elevation ?? 0);
-                    const origLevel = movement.origin.level ?? this._source?.level;
-                    const destLevel = movement.destination.level ?? this._source?.level;
-                    const isExplicitFall = movement?.passed?.waypoints?.some?.((wp) => wp?.action === 'fall');
-                    if (!isExplicitFall && Math.abs(destElev - origElev) < 0.05 && origLevel === destLevel) {
-                        // Exception: if an unsupported mid-air falling token steps horizontally onto a solid floor/tile/balcony at its elevation
-                        // (across any negative, zero, or positive level), allow native `updateFalling` to clear the `Falling` status!
-                        const origSurfElev = resolveSupportingSurface(this, movement.origin, _origFindSupportingSurface)?.elevation ?? -Infinity;
-                        const destSurfElev = resolveSupportingSurface(this, movement.destination, _origFindSupportingSurface)?.elevation ?? -Infinity;
-                        const wasSupportedAtOrig = origSurfElev >= origElev - 0.05;
-                        const isSupportedAtDest = destSurfElev >= destElev - 0.05;
-                        const landedOnSolidFloor = !wasSupportedAtOrig && isSupportedAtDest;
-                        if (!landedOnSolidFloor) {
-                            return Promise.resolve();
-                        }
+            return baseFalling;
+        }, 'WRAPPER');
+        _registerLibWrapperMethod(dndDocProto, `${dndDocPath}.updateFalling`, 'updateFalling', function (wrapped, movement, ...rest) {
+            // When `Falling` is ALREADY active on a token, purely horizontal WASD or mouse-drag movement
+            // (without changing `elevation` or `level`) must NOT clear `Falling` inside `dnd5e.updateFalling`
+            // (including falls at `elevation = 0` or on creatures with a fly speed), while still running all `MidiQOL` / `Regions` hooks.
+            if (this.actor?.statuses?.has?.('falling') && movement?.origin && movement?.destination) {
+                const origElev = Number(movement.origin.elevation ?? this.elevation ?? 0);
+                const destElev = Number(movement.destination.elevation ?? this.elevation ?? 0);
+                const origLevel = movement.origin.level ?? this._source?.level;
+                const destLevel = movement.destination.level ?? this._source?.level;
+                const isExplicitFall = movement?.passed?.waypoints?.some?.((wp) => wp?.action === 'fall');
+                if (!isExplicitFall && Math.abs(destElev - origElev) < 0.05 && origLevel === destLevel) {
+                    // Exception: if an unsupported mid-air falling token steps horizontally onto a solid floor/tile/balcony at its elevation
+                    // (across any negative, zero, or positive level), allow native `updateFalling` to clear the `Falling` status!
+                    const origSurfElev = resolveSupportingSurface(this, movement.origin)?.elevation ?? -Infinity;
+                    const destSurfElev = resolveSupportingSurface(this, movement.destination)?.elevation ?? -Infinity;
+                    const wasSupportedAtOrig = origSurfElev >= origElev - 0.05;
+                    const isSupportedAtDest = destSurfElev >= destElev - 0.05;
+                    const landedOnSolidFloor = !wasSupportedAtOrig && isSupportedAtDest;
+                    if (!landedOnSolidFloor) {
+                        return Promise.resolve();
                     }
                 }
-                return origUpdateFalling.call(this, movement, ...rest);
-            };
-        }
+            }
+            return wrapped.call(this, movement, ...rest);
+        }, 'MIXED');
         const parentDocProto = Object.getPrototypeOf(dndDocProto);
-        const origOnUpdateMovement = dndDocProto._onUpdateMovement;
-        if (typeof origOnUpdateMovement === 'function') {
-            dndDocProto._onUpdateMovement = async function (movement, operation, user) {
-                const act = String(this.movementAction ?? this._source?.movementAction ?? '').trim();
-                const canHover = Boolean(this.actor?.system?.attributes?.movement?.hover);
-                const canFlyByAction = isFlyActionName(act) && (!this.actor?.statuses?.has?.('prone') || canHover) && !this.actor?.statuses?.has?.('incapacitated');
-                const canFlyBySheet = (!act || GROUND_DEFAULT_ACTION_RE.test(act)) && hasActorSheetFlySpeed(this);
-                if ((canFlyByAction || canFlyBySheet) &&
-                    !this.actor?.statuses?.has?.('falling') &&
-                    !operation?.dnd5e?.fall?.distance) {
-                    if (typeof parentDocProto?._onUpdateMovement === 'function') {
-                        return parentDocProto._onUpdateMovement.call(this, movement, operation, user);
-                    }
-                    return;
+        _registerLibWrapperMethod(dndDocProto, `${dndDocPath}._onUpdateMovement`, '_onUpdateMovement', async function (wrapped, movement, operation, user) {
+            const act = String(this.movementAction ?? this._source?.movementAction ?? '').trim();
+            const canHover = Boolean(this.actor?.system?.attributes?.movement?.hover);
+            const canFlyByAction = isFlyActionName(act) && (!this.actor?.statuses?.has?.('prone') || canHover) && !this.actor?.statuses?.has?.('incapacitated');
+            const canFlyBySheet = (!act || GROUND_DEFAULT_ACTION_RE.test(act)) && hasActorSheetFlySpeed(this);
+            if ((canFlyByAction || canFlyBySheet) &&
+                !this.actor?.statuses?.has?.('falling') &&
+                !operation?.dnd5e?.fall?.distance) {
+                if (typeof parentDocProto?._onUpdateMovement === 'function') {
+                    return parentDocProto._onUpdateMovement.call(this, movement, operation, user);
                 }
-                const fallDistOpt = Number(operation?.dnd5e?.fall?.distance) || 0;
-                const origFallElev = Number(movement?.origin?.elevation ?? 0) || 0;
-                const destFallElev = Number(movement?.destination?.elevation ?? origFallElev) || 0;
-                const hasLocalTokenObj = Boolean(this.object && !this.object.destroyed && _getTicker()?.add);
-                const isLandingFromFall = getTokenMovementSetting('fall') && (fallDistOpt > 0 ||
-                    (hasLocalTokenObj &&
-                        (Boolean(this.object?._ssFallPlunge) ||
-                            ((origFallElev - destFallElev) > 0.5 &&
-                                isTokenFalling(this.object ?? this) &&
-                                _isSupportedAtElevation(this.object ?? this, destFallElev, movement?.destination?.x, movement?.destination?.y, movement?.destination?.level)))) ||
-                    (!hasLocalTokenObj &&
-                        (origFallElev - destFallElev) > 0.5 &&
-                        Boolean(this.actor?.statuses?.has?.('falling')) &&
-                        destFallElev <= (Number(this.parent?.levels?.get?.(movement?.destination?.level)?.elevation?.bottom) || 0) + 0.05));
-                if (isLandingFromFall && !_isTeleportOperation(operation, movement, this.id)) {
-                    await Promise.resolve();
-                    if (hasLocalTokenObj) {
-                        if (!this.object?._ssFallPlunge) {
-                            await new Promise((r) => setTimeout(r, 24));
-                        }
-                        const pl = this.object?._ssFallPlunge;
-                        if (pl) {
-                            const totalWaitMs = Math.max(0, Math.round((Number(pl.durationMs) || 0) - (Number(pl.elapsed) || 0))) + 32;
-                            if (totalWaitMs > 16) {
-                                await new Promise((r) => setTimeout(r, totalWaitMs));
-                            }
-                            const extraDeadline = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 180;
-                            while (this.object &&
-                                !this.object.destroyed &&
-                                this.object._ssFallPlunge &&
-                                (typeof performance !== 'undefined' ? performance.now() : Date.now()) < extraDeadline) {
-                                await new Promise((r) => setTimeout(r, 20));
-                            }
-                        }
+                return;
+            }
+            const fallDistOpt = Number(operation?.dnd5e?.fall?.distance) || 0;
+            const origFallElev = Number(movement?.origin?.elevation ?? 0) || 0;
+            const destFallElev = Number(movement?.destination?.elevation ?? origFallElev) || 0;
+            const hasLocalTokenObj = Boolean(this.object && !this.object.destroyed && _getTicker()?.add);
+            const isLandingFromFall = getTokenMovementSetting('fall') && (fallDistOpt > 0 ||
+                (hasLocalTokenObj &&
+                    (Boolean(this.object?._ssFallPlunge) ||
+                        ((origFallElev - destFallElev) > 0.5 &&
+                            isTokenFalling(this.object ?? this) &&
+                            _isSupportedAtElevation(this.object ?? this, destFallElev, movement?.destination?.x, movement?.destination?.y, movement?.destination?.level)))) ||
+                (!hasLocalTokenObj &&
+                    (origFallElev - destFallElev) > 0.5 &&
+                    Boolean(this.actor?.statuses?.has?.('falling')) &&
+                    destFallElev <= (Number(this.parent?.levels?.get?.(movement?.destination?.level)?.elevation?.bottom) || 0) + 0.05));
+            if (isLandingFromFall && !_isTeleportOperation(operation, movement, this.id)) {
+                await Promise.resolve();
+                if (hasLocalTokenObj) {
+                    if (!this.object?._ssFallPlunge) {
+                        await new Promise((r) => setTimeout(r, 24));
                     }
-                    else {
-                        const gridDist = Number(this.parent?.grid?.distance ?? globalThis.canvas?.scene?.grid?.distance ?? 5) || 5;
-                        const effFallDist = fallDistOpt > 0 ? fallDistOpt : Math.max(gridDist, origFallElev - destFallElev);
-                        const fallbackWaitMs = Math.max(0, Math.round(computeFallDurationMs(effFallDist, gridDist))) + 32;
-                        if (fallbackWaitMs > 16) {
-                            await new Promise((r) => setTimeout(r, fallbackWaitMs));
+                    const pl = this.object?._ssFallPlunge;
+                    if (pl) {
+                        const totalWaitMs = Math.max(0, Math.round((Number(pl.durationMs) || 0) - (Number(pl.elapsed) || 0))) + 32;
+                        if (totalWaitMs > 16) {
+                            await new Promise((r) => setTimeout(r, totalWaitMs));
                         }
-                    }
-                    return origOnUpdateMovement.call(this, movement, operation, user);
-                }
-                // Wait for the token's visual step/movement animation to finish (`movement.animation.ended` / `movementAnimationPromise`)
-                // so the `Falling` status (`falling.svg`) and falling loop engage right as the token steps off support into empty air,
-                // rather than snapping on at `t = 0 ms` mid-stride across a roof, bridge, or supporting token
-                // (including when the designated GM client has the token off-screen and skips local animation).
-                if (operation?.animate !== false && !_isTeleportOperation(operation, movement, this.id)) {
-                    const tMoveStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
-                    await Promise.resolve();
-                    const segProm = movement?.animation?.ended;
-                    const objProm = this.object && !this.object.destroyed ? this.object.movementAnimationPromise : null;
-                    if (segProm && typeof segProm.then === 'function') {
-                        try {
-                            await segProm;
-                        }
-                        catch { /* ignore */ }
-                    }
-                    if (objProm && objProm !== segProm && typeof objProm.then === 'function') {
-                        try {
-                            await objProm;
-                        }
-                        catch { /* ignore */ }
-                    }
-                    // When the token performs an upward air-jump (`_ssAirJump`, e.g. pressing `E`),
-                    // wait until the arc reaches its apex (`AIR_JUMP_APEX_T`) so `Falling` engages right at the peak of the jump!
-                    while (this.object && !this.object.destroyed && this.object._ssAirJump) {
-                        const aj = this.object._ssAirJump;
-                        const remApexMs = Math.round((Number(aj.durationMs) || 0) * AIR_JUMP_APEX_T - (Number(aj.elapsed) || 0));
-                        if (remApexMs <= 16)
-                            break;
-                        await new Promise((r) => setTimeout(r, remApexMs));
-                    }
-                    if (movement?.origin &&
-                        movement?.destination &&
-                        !movement?.passed?.waypoints?.some?.((wp) => wp?.action === 'fall' || wp?.action === 'blink')) {
-                        const dx = (Number(movement.destination.x) || 0) - (Number(movement.origin.x) || 0);
-                        const dy = (Number(movement.destination.y) || 0) - (Number(movement.origin.y) || 0);
-                        const distPx = Math.hypot(dx, dy);
-                        const origElev = Number(movement.origin.elevation ?? 0) || 0;
-                        const destElev = Number(movement.destination.elevation ?? origElev) || 0;
-                        const riseElev = Math.max(0, destElev - origElev);
-                        const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tMoveStart;
-                        const lastWpAct = movement?.passed?.waypoints?.at?.(-1)?.action;
-                        const isBurrowOffscreen = getTokenMovementSetting('burrow') && (isBurrowActionName(lastWpAct) ||
-                            (!lastWpAct && isBurrowActionName(this.movementAction)));
-                        const isSwimOffscreen = !isBurrowOffscreen && getTokenMovementSetting('swim') && (isSwimActionName(lastWpAct) ||
-                            (!lastWpAct && isSwimActionName(this.movementAction)) ||
-                            _hasSwimmingStatus(this.object ?? this));
-                        const isClimbOffscreen = !isBurrowOffscreen && !isSwimOffscreen && getTokenMovementSetting('climb') && (isClimbActionName(lastWpAct) ||
-                            (!lastWpAct && isClimbActionName(this.movementAction)));
-                        const isCrawlOffscreen = !isBurrowOffscreen && !isSwimOffscreen && !isClimbOffscreen && getTokenMovementSetting('crawl') && (isCrawlActionName(lastWpAct) ||
-                            (!lastWpAct && isCrawlActionName(this.movementAction)) ||
-                            isTokenProne(this.object ?? this));
-                        if ((getTokenMovementSetting('walk') || isBurrowOffscreen || isSwimOffscreen || isClimbOffscreen || isCrawlOffscreen) && distPx > 2 && elapsedMs < 40) {
-                            const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
-                            const expectedMs = isBurrowOffscreen
-                                ? computeBurrowDurationMs(distPx, grid, undefined, { token: this.object ?? this })
-                                : (isSwimOffscreen
-                                    ? computeSwimDurationMs(distPx, grid, undefined, { token: this.object ?? this })
-                                    : (isClimbOffscreen
-                                        ? computeClimbDurationMs(distPx, grid, undefined, { token: this.object ?? this })
-                                        : (isCrawlOffscreen
-                                            ? computeCrawlDurationMs(distPx, grid, undefined, { token: this.object ?? this })
-                                            : computeWalkDurationMs(distPx, grid, undefined, { token: this.object ?? this }))));
-                            const remainMs = Math.round(expectedMs - elapsedMs);
-                            if (remainMs > 24) {
-                                await new Promise((r) => setTimeout(r, remainMs));
-                            }
-                        }
-                        else if (getTokenMovementSetting('jump') &&
-                            distPx <= 2 &&
-                            riseElev > 0.5 &&
-                            elapsedMs < 40 &&
-                            !isTokenFalling(this.object ?? this) &&
-                            !_isLogicalTokenInFlyMode(this.object ?? this, destElev, movement.destination.level) &&
-                            (movement.origin.level ?? null) === (movement.destination.level ?? null) &&
-                            !isClimbActionName(movement?.passed?.waypoints?.at?.(-1)?.action) &&
-                            !isTokenInLevelChangeRegion(this) &&
-                            _isSupportedAtElevation(this.object ?? this, origElev, movement.origin.x, movement.origin.y, movement.origin.level) &&
-                            !_isSupportedAtElevation(this.object ?? this, destElev, movement.destination.x, movement.destination.y, movement.destination.level)) {
-                            const gridDist = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
-                            const expectedApexMs = Math.round(computeAirJumpDurationMs(riseElev, gridDist, undefined, { token: this.object ?? this }) * AIR_JUMP_APEX_T);
-                            const remainMs = Math.round(expectedApexMs - elapsedMs);
-                            if (remainMs > 24) {
-                                await new Promise((r) => setTimeout(r, remainMs));
-                            }
+                        const extraDeadline = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 180;
+                        while (this.object &&
+                            !this.object.destroyed &&
+                            this.object._ssFallPlunge &&
+                            (typeof performance !== 'undefined' ? performance.now() : Date.now()) < extraDeadline) {
+                            await new Promise((r) => setTimeout(r, 20));
                         }
                     }
                 }
-                return origOnUpdateMovement.call(this, movement, operation, user);
-            };
-        }
+                else {
+                    const gridDist = Number(this.parent?.grid?.distance ?? globalThis.canvas?.scene?.grid?.distance ?? 5) || 5;
+                    const effFallDist = fallDistOpt > 0 ? fallDistOpt : Math.max(gridDist, origFallElev - destFallElev);
+                    const fallbackWaitMs = Math.max(0, Math.round(computeFallDurationMs(effFallDist, gridDist))) + 32;
+                    if (fallbackWaitMs > 16) {
+                        await new Promise((r) => setTimeout(r, fallbackWaitMs));
+                    }
+                }
+                return wrapped.call(this, movement, operation, user);
+            }
+            // Wait for the token's visual step/movement animation to finish (`movement.animation.ended` / `movementAnimationPromise`)
+            // so the `Falling` status (`falling.svg`) and falling loop engage right as the token steps off support into empty air,
+            // rather than snapping on at `t = 0 ms` mid-stride across a roof, bridge, or supporting token
+            // (including when the designated GM client has the token off-screen and skips local animation).
+            if (operation?.animate !== false && !_isTeleportOperation(operation, movement, this.id)) {
+                const tMoveStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                await Promise.resolve();
+                const segProm = movement?.animation?.ended;
+                const objProm = this.object && !this.object.destroyed ? this.object.movementAnimationPromise : null;
+                if (segProm && typeof segProm.then === 'function') {
+                    try {
+                        await segProm;
+                    }
+                    catch { /* ignore */ }
+                }
+                if (objProm && objProm !== segProm && typeof objProm.then === 'function') {
+                    try {
+                        await objProm;
+                    }
+                    catch { /* ignore */ }
+                }
+                // When the token performs an upward air-jump (`_ssAirJump`, e.g. pressing `E`),
+                // wait until the arc reaches its apex (`AIR_JUMP_APEX_T`) so `Falling` engages right at the peak of the jump!
+                while (this.object && !this.object.destroyed && this.object._ssAirJump) {
+                    const aj = this.object._ssAirJump;
+                    const remApexMs = Math.round((Number(aj.durationMs) || 0) * AIR_JUMP_APEX_T - (Number(aj.elapsed) || 0));
+                    if (remApexMs <= 16)
+                        break;
+                    await new Promise((r) => setTimeout(r, remApexMs));
+                }
+                if (movement?.origin &&
+                    movement?.destination &&
+                    !movement?.passed?.waypoints?.some?.((wp) => wp?.action === 'fall' || wp?.action === 'blink')) {
+                    const dx = (Number(movement.destination.x) || 0) - (Number(movement.origin.x) || 0);
+                    const dy = (Number(movement.destination.y) || 0) - (Number(movement.origin.y) || 0);
+                    const distPx = Math.hypot(dx, dy);
+                    const origElev = Number(movement.origin.elevation ?? 0) || 0;
+                    const destElev = Number(movement.destination.elevation ?? origElev) || 0;
+                    const riseElev = Math.max(0, destElev - origElev);
+                    const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tMoveStart;
+                    const lastWpAct = movement?.passed?.waypoints?.at?.(-1)?.action;
+                    const isBurrowOffscreen = getTokenMovementSetting('burrow') && (isBurrowActionName(lastWpAct) ||
+                        (!lastWpAct && isBurrowActionName(this.movementAction)));
+                    const isSwimOffscreen = !isBurrowOffscreen && getTokenMovementSetting('swim') && (isSwimActionName(lastWpAct) ||
+                        (!lastWpAct && isSwimActionName(this.movementAction)) ||
+                        _hasSwimmingStatus(this.object ?? this));
+                    const isClimbOffscreen = !isBurrowOffscreen && !isSwimOffscreen && getTokenMovementSetting('climb') && (isClimbActionName(lastWpAct) ||
+                        (!lastWpAct && isClimbActionName(this.movementAction)));
+                    const isCrawlOffscreen = !isBurrowOffscreen && !isSwimOffscreen && !isClimbOffscreen && getTokenMovementSetting('crawl') && (isCrawlActionName(lastWpAct) ||
+                        (!lastWpAct && isCrawlActionName(this.movementAction)) ||
+                        isTokenProne(this.object ?? this));
+                    if ((getTokenMovementSetting('walk') || isBurrowOffscreen || isSwimOffscreen || isClimbOffscreen || isCrawlOffscreen) && distPx > 2 && elapsedMs < 40) {
+                        const grid = globalThis.canvas?.dimensions?.size ?? globalThis.canvas?.grid?.size ?? 100;
+                        const expectedMs = isBurrowOffscreen
+                            ? computeBurrowDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                            : (isSwimOffscreen
+                                ? computeSwimDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                : (isClimbOffscreen
+                                    ? computeClimbDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                    : (isCrawlOffscreen
+                                        ? computeCrawlDurationMs(distPx, grid, undefined, { token: this.object ?? this })
+                                        : computeWalkDurationMs(distPx, grid, undefined, { token: this.object ?? this }))));
+                        const remainMs = Math.round(expectedMs - elapsedMs);
+                        if (remainMs > 24) {
+                            await new Promise((r) => setTimeout(r, remainMs));
+                        }
+                    }
+                    else if (getTokenMovementSetting('jump') &&
+                        distPx <= 2 &&
+                        riseElev > 0.5 &&
+                        elapsedMs < 40 &&
+                        !isTokenFalling(this.object ?? this) &&
+                        !_isLogicalTokenInFlyMode(this.object ?? this, destElev, movement.destination.level) &&
+                        (movement.origin.level ?? null) === (movement.destination.level ?? null) &&
+                        !isClimbActionName(movement?.passed?.waypoints?.at?.(-1)?.action) &&
+                        !isTokenInLevelChangeRegion(this) &&
+                        _isSupportedAtElevation(this.object ?? this, origElev, movement.origin.x, movement.origin.y, movement.origin.level) &&
+                        !_isSupportedAtElevation(this.object ?? this, destElev, movement.destination.x, movement.destination.y, movement.destination.level)) {
+                        const gridDist = Number(globalThis.canvas?.scene?.grid?.distance ?? globalThis.canvas?.dimensions?.distance) || 5;
+                        const expectedApexMs = Math.round(computeAirJumpDurationMs(riseElev, gridDist, undefined, { token: this.object ?? this }) * AIR_JUMP_APEX_T);
+                        const remainMs = Math.round(expectedApexMs - elapsedMs);
+                        if (remainMs > 24) {
+                            await new Promise((r) => setTimeout(r, remainMs));
+                        }
+                    }
+                }
+            }
+            return wrapped.call(this, movement, operation, user);
+        }, 'MIXED');
         // Synchronize native `plummet()` and `playLandingVfx` (dust burst + screen shake + fall damage roll)
         // with the actual ground-impact instant (`FALL_IMPACT_T * durationMs`) of the `_ssFallPlunge` dive
         // so landing VFX never fire prematurely at `t = 0 ms` before the token finishes falling.
-        const origDocOnUpdate = dndDocProto._onUpdate;
-        if (typeof origDocOnUpdate === 'function' &&
-            Object.prototype.hasOwnProperty.call(dndDocProto, '_onUpdate') &&
+        const baseTokenDocProto = gAny.foundry?.documents?.TokenDocument?.prototype;
+        if (Object.prototype.hasOwnProperty.call(dndDocProto, '_onUpdate') &&
+            typeof dndDocProto._onUpdate === 'function' &&
             parentDocProto &&
-            typeof parentDocProto._onUpdate === 'function') {
-            if (!parentDocProto._onUpdate._ssLandingGuardWrapped) {
-                const origParentOnUpdate = parentDocProto._onUpdate;
-                const guardedParentOnUpdate = function (...pArgs) {
-                    if (this._ssOnlyLandingVfx)
-                        return;
-                    return origParentOnUpdate.apply(this, pArgs);
-                };
-                guardedParentOnUpdate._ssLandingGuardWrapped = true;
-                parentDocProto._onUpdate = guardedParentOnUpdate;
-            }
-            dndDocProto._onUpdate = function (changed, options, userId) {
+            typeof parentDocProto._onUpdate === 'function' &&
+            parentDocProto === baseTokenDocProto) {
+            _registerLibWrapperMethod(baseTokenDocProto, 'foundry.documents.TokenDocument.prototype._onUpdate', '_onUpdate', function (wrapped, ...pArgs) {
+                if (this._ssOnlyLandingVfx)
+                    return;
+                return wrapped.apply(this, pArgs);
+            }, 'MIXED');
+            _registerLibWrapperMethod(dndDocProto, `${dndDocPath}._onUpdate`, '_onUpdate', function (wrapped, changed, options, userId) {
                 if (this._ssOnlyLandingVfx) {
-                    return origDocOnUpdate.call(this, changed, options, userId);
+                    return wrapped.call(this, changed, options, userId);
                 }
                 const fallDist = Number(options?.dnd5e?.fall?.distance) || 0;
                 const ticker = _getTicker();
@@ -9662,7 +9798,7 @@ export function installJumpAnimationPatch(TokenClass) {
                             return;
                         this._ssOnlyLandingVfx = true;
                         try {
-                            origDocOnUpdate.call(this, {}, { dnd5e: { fall: { distance: fallDist } } }, userId);
+                            this._onUpdate({}, { dnd5e: { fall: { distance: fallDist } } }, userId);
                         }
                         finally {
                             this._ssOnlyLandingVfx = false;
@@ -9676,42 +9812,85 @@ export function installJumpAnimationPatch(TokenClass) {
                     }
                     return;
                 }
-                return origDocOnUpdate.call(this, changed, options, userId);
-            };
+                return wrapped.call(this, changed, options, userId);
+            }, 'MIXED');
         }
-        const origDocMove = dndDocProto.move;
-        if (typeof origDocMove === 'function' && !origDocMove._ssPlummetImpactWrapped) {
-            const wrappedDocMove = async function (waypoints, options) {
-                const res = await origDocMove.call(this, waypoints, options);
-                const fallDist = Number(options?.dnd5e?.fall?.distance) || 0;
-                if (fallDist > 0 && options?.animate === false) {
-                    const plunge = this.object?._ssFallPlunge;
-                    const totalDelayMs = plunge
-                        ? Math.max(0, Math.round((Number(plunge.durationMs) || 0) - (Number(plunge.elapsed) || 0)))
-                        : 0;
-                    if (totalDelayMs > 16) {
-                        await new Promise((r) => setTimeout(r, totalDelayMs));
-                    }
+        _registerLibWrapperMethod(dndDocProto, `${dndDocPath}.move`, 'move', async function (wrapped, waypoints, options) {
+            const res = await wrapped.call(this, waypoints, options);
+            const fallDist = Number(options?.dnd5e?.fall?.distance) || 0;
+            if (fallDist > 0 && options?.animate === false) {
+                const plunge = this.object?._ssFallPlunge;
+                const totalDelayMs = plunge
+                    ? Math.max(0, Math.round((Number(plunge.durationMs) || 0) - (Number(plunge.elapsed) || 0)))
+                    : 0;
+                if (totalDelayMs > 16) {
+                    await new Promise((r) => setTimeout(r, totalDelayMs));
                 }
-                return res;
-            };
-            wrappedDocMove._ssPlummetImpactWrapped = true;
-            dndDocProto.move = wrappedDocMove;
-        }
+            }
+            return res;
+        }, 'WRAPPER');
         patchedAny = true;
     }
-    // 5) Patch `TokenLayer.prototype.moveMany` and `TokenLayer.prototype._prepareKeyboardMovementUpdates`:
-    //    - synchronizes the WASD hold-repeat timer;
-    //    - eliminates sub-pixel float drift (`3789.6072072080665` when shifting odd-width tokens in `Token5e`),
-    //      which caused `PlaceableObject._getShiftedPosition` (`position.x >= snapped.x - 1.5`) to burn 2 separate WASD steps
-    //      inside the same grid cell (first re-centering within the cell, and only then stepping into the adjacent cell).
-    //    - Uses libWrapper when present so 3D Canvas (`levels-3d-preview`) and other modules share the wrapper chain cleanly.
-    const layerProto = globalThis.foundry?.canvas?.layers?.TokenLayer?.prototype
-        ?? Object.getPrototypeOf(globalThis.canvas?.tokens ?? {});
+    // 4b) Allow players (not just GMs) to click the native `dnd5e` falling icon (`falling.svg`) on tokens they own
+    //     to trigger `this.document.plummet()`, matching native GM interaction (`pointerover` orange tint + click).
+    const tokObjProto = globalThis.CONFIG?.Token?.objectClass?.prototype;
+    if (tokObjProto &&
+        typeof tokObjProto._drawEffect === 'function' &&
+        !tokObjProto._ssPlayerFallingPatched) {
+        const wrapDrawEffect = async function (wrapped, src, tint, ...rest) {
+            const icon = await wrapped.call(this, src, tint, ...rest);
+            const user = globalThis.game?.user;
+            const dnd5eGlobal = globalThis.dnd5e;
+            const fallingImg = globalThis.CONFIG?.statusEffects?.falling?.img;
+            if (!icon || !src || !fallingImg || src !== fallingImg)
+                return icon;
+            if (dnd5eGlobal?.settings?.disableFalling)
+                return icon;
+            // GMs already receive the native `Token5e#_drawEffect` click handler; only wire non-GM owners here.
+            if (user?.isGM)
+                return icon;
+            const doc = this.document;
+            const actor = doc?.actor ?? this.actor;
+            const canPlummet = Boolean(doc?.canUserModify?.(user, 'update')) &&
+                Boolean(actor?.canUserModify?.(user, 'update'));
+            if (!canPlummet)
+                return icon;
+            icon.eventMode = 'static';
+            icon.cursor = 'pointer';
+            const baseTint = icon.tint;
+            icon.on('pointerdown', (event) => {
+                if (event?.button !== undefined && event.button !== 0)
+                    return;
+                event?.stopPropagation?.();
+                if (globalThis.game?.paused && !globalThis.game?.user?.isGM) {
+                    globalThis.ui?.notifications?.warn?.('GAME.PausedWarning', { localize: true });
+                    return;
+                }
+                if (this._ssPlummetInFlight)
+                    return;
+                this._ssPlummetInFlight = true;
+                Promise.resolve(this.document?.plummet?.())
+                    .catch(() => { })
+                    .finally(() => {
+                    this._ssPlummetInFlight = false;
+                });
+            });
+            icon.on('pointerover', () => {
+                icon.tint = 0xFF9500;
+            });
+            icon.on('pointerout', () => {
+                icon.tint = baseTint;
+            });
+            return icon;
+        };
+        if (_registerLibWrapperMethod(tokObjProto, 'CONFIG.Token.objectClass.prototype._drawEffect', '_drawEffect', wrapDrawEffect, 'WRAPPER')) {
+            tokObjProto._ssPlayerFallingPatched = true;
+            patchedAny = true;
+        }
+    }
+    // 5) Wrap `TokenLayer.prototype.moveMany` and `TokenLayer.prototype._prepareKeyboardMovementUpdates`
+    const layerProto = globalThis.foundry?.canvas?.layers?.TokenLayer?.prototype;
     if (layerProto && typeof layerProto.moveMany === 'function' && !_patchedPrototypes.has(layerProto)) {
-        _patchedPrototypes.add(layerProto);
-        const hasLibWrapper = typeof globalThis.libWrapper?.register === 'function' &&
-            Boolean(globalThis.game?.modules?.get?.('lib-wrapper')?.active);
         const wrapMoveMany = function (wrapped, ...args) {
             _lastWasdDispatchMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
             return wrapped.apply(this, args);
@@ -9747,8 +9926,9 @@ export function installJumpAnimationPatch(TokenClass) {
                     }
                 }
             }
+            let result;
             try {
-                return wrapped.call(this, objects, dx, dy, dz, ...rest);
+                result = wrapped.call(this, objects, dx, dy, dz, ...rest);
             }
             finally {
                 for (let i = 0; i < restores.length; i++) {
@@ -9757,49 +9937,90 @@ export function installJumpAnimationPatch(TokenClass) {
                     r.src.y = r.y;
                 }
             }
-        };
-        let moveManyWrapped = false;
-        let prepKbWrapped = false;
-        if (hasLibWrapper && globalThis.foundry?.canvas?.layers?.TokenLayer?.prototype === layerProto) {
-            try {
-                globalThis.libWrapper.register(MODULE_ID, 'foundry.canvas.layers.TokenLayer.prototype.moveMany', wrapMoveMany, 'WRAPPER');
-                moveManyWrapped = true;
-            }
-            catch { /* fall back to direct patch */ }
-            if (typeof layerProto._prepareKeyboardMovementUpdates === 'function') {
-                try {
-                    globalThis.libWrapper.register(MODULE_ID, 'foundry.canvas.layers.TokenLayer.prototype._prepareKeyboardMovementUpdates', wrapPrepKbMove, 'WRAPPER');
-                    prepKbWrapped = true;
+            // Keyboard descend (`Q`, `dz < 0`): land on intermediate solid supporting surfaces between current elevation
+            // and the next grid step (matching `dnd5e` falling / `resolveSupportingSurface`), while skipping low 1 ft
+            // decorative tiles above the level floor so tokens do not snag on small floor clutter.
+            // Keyboard ascend (`E`, `dz > 0`) always keeps pure grid stepping.
+            if (dz < 0 && Array.isArray(objects) && Array.isArray(result)) {
+                const movementMap = result[1]?.movement;
+                if (movementMap && typeof movementMap === 'object') {
+                    for (let i = 0; i < objects.length; i++) {
+                        const obj = objects[i];
+                        const doc = obj?.document;
+                        const wp = doc ? movementMap[obj.id]?.waypoints?.[0] : null;
+                        if (!doc || !wp || !Number.isFinite(Number(wp.elevation)))
+                            continue;
+                        const curElev = _readTokenRawElevation(obj);
+                        const targetElev = Number(wp.elevation);
+                        if (!Number.isFinite(curElev) || !(targetElev < curElev - 0.05))
+                            continue;
+                        const baseSrc = doc._source ?? doc;
+                        const curLevel = wp.level ?? baseSrc.level ?? doc.level ?? null;
+                        const scene = doc.parent ?? globalThis.canvas?.scene ?? null;
+                        const surf = resolveSupportingSurface(obj, {
+                            x: wp.x,
+                            y: wp.y,
+                            elevation: curElev - 0.06,
+                            level: curLevel
+                        });
+                        if (!surf || !Number.isFinite(Number(surf.elevation)))
+                            continue;
+                        let landElev = Number(surf.elevation);
+                        if (!(landElev > targetElev + 0.05 && landElev < curElev - 0.05))
+                            continue;
+                        const refLevel = surf.level ?? (curLevel ? scene?.levels?.get?.(curLevel) : null);
+                        const rawFloor = refLevel?.elevation?.base ?? refLevel?.elevation?.bottom;
+                        const floorElev = Number.isFinite(Number(rawFloor)) ? Number(rawFloor) : 0;
+                        // Skip low decorative clutter tiles (~1 ft / ~0.3 m) above the level floor unless explicitly marked walkable/solid
+                        const clutterMaxElev = 1.05 * ((Number(scene?.grid?.distance) || 5) / 5);
+                        if (surf.sourceType === 'tile' && landElev > floorElev + 0.01 && landElev <= floorElev + clutterMaxElev) {
+                            const tileDoc = surf.sourceId ? scene?.tiles?.get?.(surf.sourceId) : null;
+                            const explicitSolid = tileDoc?.flags?.showstopper?.walkable === true ||
+                                tileDoc?.flags?.showstopper?.surfaceMode === 'solid';
+                            if (!explicitSolid) {
+                                if (floorElev > targetElev + 0.05 && floorElev < curElev - 0.05) {
+                                    landElev = floorElev;
+                                }
+                                else {
+                                    continue;
+                                }
+                            }
+                        }
+                        wp.elevation = landElev;
+                        if (surf.level?.id && surf.level.id !== curLevel && scene?.levels?.has?.(surf.level.id)) {
+                            wp.level = surf.level.id;
+                        }
+                        if (globalThis.canvas?.grid?.isGridless) {
+                            wp.snapped = false;
+                        }
+                        else if (typeof doc.getSnappedPosition === 'function') {
+                            const snapped = doc.getSnappedPosition(wp);
+                            wp.snapped =
+                                wp.x === Math.round(snapped.x) &&
+                                    wp.y === Math.round(snapped.y) &&
+                                    (typeof wp.elevation.almostEqual === 'function'
+                                        ? wp.elevation.almostEqual(snapped.elevation)
+                                        : Math.abs(wp.elevation - snapped.elevation) < 1e-8);
+                        }
+                    }
                 }
-                catch { /* fall back to direct patch */ }
             }
+            return result;
+        };
+        if (_registerLibWrapperMethod(layerProto, 'foundry.canvas.layers.TokenLayer.prototype.moveMany', 'moveMany', wrapMoveMany, 'WRAPPER')) {
+            _patchedPrototypes.add(layerProto);
+            _registerLibWrapperMethod(layerProto, 'foundry.canvas.layers.TokenLayer.prototype._prepareKeyboardMovementUpdates', '_prepareKeyboardMovementUpdates', wrapPrepKbMove, 'WRAPPER');
+            patchedAny = true;
         }
-        if (!moveManyWrapped) {
-            const origMoveMany = layerProto.moveMany;
-            layerProto.moveMany = function (...args) {
-                return wrapMoveMany.call(this, origMoveMany, ...args);
-            };
-        }
-        if (!prepKbWrapped && typeof layerProto._prepareKeyboardMovementUpdates === 'function') {
-            const origPrepKbMove = layerProto._prepareKeyboardMovementUpdates;
-            layerProto._prepareKeyboardMovementUpdates = function (objects, dx, dy, dz, ...rest) {
-                return wrapPrepKbMove.call(this, origPrepKbMove, objects, dx, dy, dz, ...rest);
-            };
-        }
-        patchedAny = true;
     }
-    // 6) Patch `PrimaryCanvasGroup.prototype.renderAdvanced` to batch consecutive DoF-blurred children
+    // 6) Wrap `PrimaryCanvasGroup.prototype.renderAdvanced` & `render` to batch consecutive DoF-blurred children
     //    into 1-3 shared layer passes instead of running a separate full-screen BlurFilter per tile/door.
-    const primaryGroupProto = globalThis.foundry?.canvas?.groups?.PrimaryCanvasGroup?.prototype
-        ?? (globalThis.canvas?.primary ? Object.getPrototypeOf(globalThis.canvas.primary) : null);
+    const primaryGroupProto = globalThis.foundry?.canvas?.groups?.PrimaryCanvasGroup?.prototype;
     if (primaryGroupProto && typeof primaryGroupProto.renderAdvanced === 'function' && !_patchedPrototypes.has(primaryGroupProto)) {
-        _patchedPrototypes.add(primaryGroupProto);
-        const origPrimaryRenderAdvanced = primaryGroupProto.renderAdvanced;
-        primaryGroupProto._ssGroupedDofPatched = true;
-        primaryGroupProto.renderAdvanced = function (renderer) {
+        const ok = _registerLibWrapperMethod(primaryGroupProto, 'foundry.canvas.groups.PrimaryCanvasGroup.prototype.renderAdvanced', 'renderAdvanced', function (wrapped, renderer) {
             const activePrimary = globalThis.canvas?.primary;
             if (this !== activePrimary || _dofFilteredObjects.size === 0 || this.cullable) {
-                return origPrimaryRenderAdvanced.call(this, renderer);
+                return wrapped.call(this, renderer);
             }
             const filters = this.filters;
             const mask = this._mask;
@@ -9829,10 +10050,11 @@ export function installJumpAnimationPatch(TokenClass) {
                 renderer.mask.pop(this);
             if (hasEnabledFilters)
                 renderer.filter.pop();
-        };
-        const origPrimaryRender = primaryGroupProto.render;
-        if (typeof origPrimaryRender === 'function') {
-            primaryGroupProto.render = function (renderer) {
+        }, 'MIXED');
+        if (ok) {
+            _patchedPrototypes.add(primaryGroupProto);
+            primaryGroupProto._ssGroupedDofPatched = true;
+            _registerLibWrapperMethod(primaryGroupProto, 'foundry.canvas.groups.PrimaryCanvasGroup.prototype.render', 'render', function (wrapped, renderer) {
                 const activePrimary = globalThis.canvas?.primary;
                 if (this === activePrimary &&
                     _dofFilteredObjects.size > 0 &&
@@ -9844,17 +10066,15 @@ export function installJumpAnimationPatch(TokenClass) {
                     !(this.filters && this.filters.length)) {
                     return this.renderAdvanced(renderer);
                 }
-                return origPrimaryRender.call(this, renderer);
-            };
+                return wrapped.call(this, renderer);
+            }, 'MIXED');
+            patchedAny = true;
         }
-        patchedAny = true;
     }
     // 7) Cap `dnd5e.landingDust` VFXEffect particle count to prevent 2,500–10,000 synchronous particle freeze at impact
     const vfxProto = globalThis.foundry?.canvas?.vfx?.VFXEffect?.prototype;
     if (vfxProto && typeof vfxProto.play === 'function' && !_patchedPrototypes.has(vfxProto)) {
-        _patchedPrototypes.add(vfxProto);
-        const origVfxPlay = vfxProto.play;
-        vfxProto.play = function (...vfxArgs) {
+        const ok = _registerLibWrapperMethod(vfxProto, 'foundry.canvas.vfx.VFXEffect.prototype.play', 'play', function (wrapped, ...vfxArgs) {
             try {
                 const dustCount = Number(this?.components?.dust?.count) || 0;
                 if (this?.name === 'dnd5e.landingDust' && dustCount > 220 && typeof this.updateSource === 'function') {
@@ -9866,9 +10086,12 @@ export function installJumpAnimationPatch(TokenClass) {
                 }
             }
             catch { /* ignore */ }
-            return origVfxPlay.apply(this, vfxArgs);
-        };
-        patchedAny = true;
+            return wrapped.apply(this, vfxArgs);
+        }, 'WRAPPER');
+        if (ok) {
+            _patchedPrototypes.add(vfxProto);
+            patchedAny = true;
+        }
     }
     return patchedAny;
 }
@@ -10329,6 +10552,8 @@ if (typeof Hooks !== 'undefined') {
         installJumpAnimationPatch();
         _patchCoreMoveKeybindings();
         _getSoftShadowTexture();
+        _lastViewedLevelId = globalThis.canvas?.level?.id ?? null;
+        _lastViewedLevelBase = getViewedLevelBaseElevation();
         _targetObserverElevation = getTargetObserverElevation();
         _currentObserverElevation = _targetObserverElevation;
         const placeables = globalThis.canvas?.tokens?.placeables;
@@ -10454,6 +10679,9 @@ if (typeof Hooks !== 'undefined') {
             syncTokenFlyHover(token, changed, options);
         if (changed && ('elevation' in changed || 'level' in changed)) {
             syncElevationPerspective();
+            if (token && !token.destroyed && token.controlled && _getActiveObserverToken() === token) {
+                _scheduleAirborneTokenVisibility(token);
+            }
         }
         if (geomChanged) {
             _scheduleSupportReeval(doc?.id ?? null);
@@ -10534,10 +10762,15 @@ if (typeof Hooks !== 'undefined') {
             _syncActorOrTokenFallingState(actor);
         }
     });
+    Hooks.on('sightRefresh', () => {
+        _syncViewedLevelIfChanged();
+    });
     Hooks.on('canvasPan', () => {
         _onCanvasPanPerspective();
     });
     Hooks.on('canvasTearDown', () => {
+        _lastViewedLevelId = null;
+        _lastViewedLevelBase = 0;
         clearAllJumpAnimations();
     });
 }

@@ -84,14 +84,18 @@ function resolveFirstJb2a(candidates) {
     return null;
 }
 /**
- * Simulation-clock wait that respects global time dilation inside Foundry and falls
+ * Simulation-clock wait that respects global time dilation inside Foundry (and runs on
+ * real wall-clock time when `token` is in the time-dilation ignore list) and falls
  * back cleanly to wall-clock setTimeout inside headless Node smoke tests.
  */
-export function simWait(ms) {
+export function simWait(ms, token) {
     const delay = Math.max(0, Number(ms) || 0);
     if (delay <= 0)
         return Promise.resolve();
     if (hasLiveTicker()) {
+        if (token !== undefined && token !== null) {
+            return timeController.waitForToken(token, delay);
+        }
         return timeController.wait(delay);
     }
     return new Promise((resolve) => setTimeout(resolve, delay));

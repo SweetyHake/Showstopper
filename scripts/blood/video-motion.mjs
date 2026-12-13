@@ -43,7 +43,6 @@ const MAX_LOOP_DURATION_S = 30.0;
 const GLOBAL_SAMPLE_COOLDOWN_MS = 14; // <= 1 readback per rendered frame across the whole scene
 const STREAM_SAMPLE_INTERVAL_MS = 66;
 /* ------------------------ reusable scratch buffers ------------------------ */
-let _probeCanvas = null;
 let _probeCtx = null;
 const _blurTmpSig = new Float32Array(FINE_PIXELS);
 const _blurTmpAlp = new Float32Array(FINE_PIXELS);
@@ -95,7 +94,6 @@ function _ensureProbeCtx() {
         const cv = document.createElement('canvas');
         cv.width = FINE_DIM;
         cv.height = FINE_DIM;
-        _probeCanvas = cv;
         _probeCtx = cv.getContext('2d', { willReadFrequently: true }) || cv.getContext('2d');
         return _probeCtx;
     }

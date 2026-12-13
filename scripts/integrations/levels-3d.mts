@@ -1026,7 +1026,6 @@ interface Blood3DSource {
 
 let _bloodSource: Blood3DSource | null = null;
 let _bloodGroup: any = null;
-let _bloodAtlasCanvas: any = null;
 let _bloodAtlasTex: any = null;
 let _bloodFallbackGeo: any = null;
 const _bloodDecals = new Map<any, any>(); // stainId -> ProjectedDecal | THREE.Mesh
@@ -1103,7 +1102,6 @@ function _ensureBloodAtlasTexture(THREE: any): any {
     ctx.restore();
   }
 
-  _bloodAtlasCanvas = cv;
   const tex = new THREE.CanvasTexture(cv);
   // Keep top-left origin matching Canvas2D so `(local.xz + 0.5)` maps directly without vertical inversion
   tex.flipY = false;
@@ -1668,7 +1666,6 @@ export function teardown3DIntegration({ disposeAtlas = false }: { disposeAtlas?:
   if (disposeAtlas && _bloodAtlasTex) {
     try { _bloodAtlasTex.dispose?.(); } catch { /* ignore */ }
     _bloodAtlasTex = null;
-    _bloodAtlasCanvas = null;
   }
   if (disposeAtlas && _pDropTex) {
     try { _pDropTex.dispose?.(); } catch { /* ignore */ }

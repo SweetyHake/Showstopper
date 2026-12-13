@@ -34,7 +34,7 @@ import { surfaceAt, BRUSH_ELEV_MIN, BRUSH_ELEV_MAX, elevationMatches, currentLev
 import { createBrushHUD, SUBSTANCES } from './hud.mjs';
 import { pushBloodOp } from './undo.mjs';
 import { getTokenBlood, getTokenBloodColor, clearTokenBlood } from './bloodied.mjs';
-import { snowLevelAt, SNOW_LEVEL, MAX_SNOW_LEVEL, snowLevelToFeet, SNOW_SHADOW_COLOR, burySnowTracksAt, hasSnowAdapter } from './snow-bridge.mjs';
+import { SNOW_LEVEL, MAX_SNOW_LEVEL, snowLevelToFeet, SNOW_SHADOW_COLOR, burySnowTracksAt, hasSnowAdapter } from './snow-bridge.mjs';
 import { parseColor } from './colors.mjs';
 import { elevOf, wallProfile, WALL_RADIUS_K, worldTime } from './util.mjs';
 import { is3DCanvasActive, get3DCanvasElement, raycast3DCursor, project3DBrushDiameterPx, previewBloodStains3D, syncBlood3DFromStore } from '../integrations/levels-3d.mjs';

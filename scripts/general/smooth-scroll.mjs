@@ -51,7 +51,6 @@ const WINDOW_DRAG_OMEGA = 38;
 const WINDOW_DRAG_EPSILON = 0.25;
 const WINDOW_DRAG_VEL_EPSILON = 12;
 const NAV_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
-const PATCH_MARK = Symbol("showstopper.smoothUI.patched");
 let _previewOverride = null;
 const _folderAnims = new WeakMap();
 function clamp(value, min, max) {
@@ -619,20 +618,40 @@ class SmoothScrollController {
 }
 const _controller = new SmoothScrollController();
 /* ─── Part 1: Smooth Chat & Combat Tracker Auto-Scroll ─── */
-function patchChatLogScrollBottom(Cls) {
+const _wrappedSmoothProtos = new WeakMap();
+function markSmoothWrapped(proto, method) {
+    let set = _wrappedSmoothProtos.get(proto);
+    if (!set) {
+        set = new Set();
+        _wrappedSmoothProtos.set(proto, set);
+    }
+    if (set.has(method))
+        return false;
+    set.add(method);
+    return true;
+}
+function registerSmoothMethod(Cls, targetPath, method, wrapper, type, requireOwn = false) {
     const proto = Cls?.prototype;
-    if (!proto || typeof proto.scrollBottom !== "function" || proto.scrollBottom[PATCH_MARK])
+    if (!proto || typeof proto[method] !== "function")
         return;
-    const origScrollBottom = proto.scrollBottom;
-    const wrapped = async function ({ popout = false, waitImages = false, scrollOptions = {} } = {}) {
+    if (requireOwn && !Object.prototype.hasOwnProperty.call(proto, method))
+        return;
+    if (typeof libWrapper?.register !== "function")
+        return;
+    if (!markSmoothWrapped(proto, method))
+        return;
+    libWrapper.register(MODULE_ID, `${targetPath}.prototype.${method}`, wrapper, type);
+}
+function patchChatLogScrollBottom(Cls, targetPath = "foundry.applications.sidebar.tabs.ChatLog") {
+    registerSmoothMethod(Cls, targetPath, "scrollBottom", async function (wrapped, { popout = false, waitImages = false, scrollOptions = {} } = {}) {
         if (!readSetting("smoothAutoScroll")) {
-            return origScrollBottom.call(this, { popout, waitImages, scrollOptions });
+            return wrapped.call(this, { popout, waitImages, scrollOptions });
         }
         if (!this.rendered)
             return;
         const scroll = this.element?.querySelector?.(".chat-scroll");
         if (!scroll)
-            return origScrollBottom.call(this, { popout, waitImages, scrollOptions });
+            return wrapped.call(this, { popout, waitImages, scrollOptions });
         if (waitImages && typeof this.constructor?.waitForImages === "function") {
             await this.constructor.waitForImages(scroll);
         }
@@ -651,34 +670,26 @@ function patchChatLogScrollBottom(Cls) {
         }
         if (popout)
             this.popout?.scrollBottom?.({ waitImages, scrollOptions });
-    };
-    wrapped[PATCH_MARK] = true;
-    proto.scrollBottom = wrapped;
+    }, "MIXED");
 }
-function patchCombatTrackerScroll(Cls) {
-    const proto = Cls?.prototype;
-    if (!proto || typeof proto.scrollToTurn !== "function" || proto.scrollToTurn[PATCH_MARK])
-        return;
-    const origScrollToTurn = proto.scrollToTurn;
-    const wrapped = function () {
+function patchCombatTrackerScroll(Cls, targetPath = "foundry.applications.sidebar.tabs.CombatTracker") {
+    registerSmoothMethod(Cls, targetPath, "scrollToTurn", function (wrapped) {
         if (!readSetting("smoothAutoScroll")) {
-            return origScrollToTurn.call(this);
+            return wrapped.call(this);
         }
         const active = this.element?.querySelector?.(".active");
         if (!active)
             return;
         const list = active.closest?.(".combat-tracker") ?? this.element?.querySelector?.(".combat-tracker");
         if (!list || (list.scrollHeight - list.clientHeight) <= 1) {
-            return origScrollToTurn.call(this);
+            return wrapped.call(this);
         }
         const listRect = list.getBoundingClientRect();
         const itemRect = active.getBoundingClientRect();
         const itemTopInContent = (itemRect.top - listRect.top) + (Number(list.scrollTop) || 0);
         const idealTop = itemTopInContent - (list.clientHeight - itemRect.height) * 0.5;
         _controller.scrollTo(list, idealTop, { force: true });
-    };
-    wrapped[PATCH_MARK] = true;
-    proto.scrollToTurn = wrapped;
+    }, "MIXED");
 }
 class SmoothWindowDragController {
     constructor() {
@@ -902,16 +913,10 @@ function stopWindowDrag(draggable) {
     d.active = false;
     draggable._ssDrag = null;
 }
-function patchDraggable(Cls) {
-    const proto = Cls?.prototype;
-    if (!proto || typeof proto._onDragMouseMove !== "function" || proto._onDragMouseMove[PATCH_MARK])
-        return;
-    const origDown = proto._onDragMouseDown;
-    const origMove = proto._onDragMouseMove;
-    const origUp = proto._onDragMouseUp;
-    const wrappedDown = function (event) {
+function patchDraggable(Cls, targetPath = "foundry.applications.ux.Draggable") {
+    registerSmoothMethod(Cls, targetPath, "_onDragMouseDown", function (wrapped, event) {
         stopWindowDrag(this);
-        const res = origDown.call(this, event);
+        const res = wrapped.call(this, event);
         if (!readSetting("smoothWindowDrag"))
             return res;
         const left = Number(this.position?.left);
@@ -928,12 +933,11 @@ function patchDraggable(Cls) {
             lastTime: nowMs()
         };
         return res;
-    };
-    wrappedDown[PATCH_MARK] = true;
-    const wrappedMove = function (event) {
+    }, "WRAPPER");
+    registerSmoothMethod(Cls, targetPath, "_onDragMouseMove", function (wrapped, event) {
         const d = this._ssDrag;
         if (!readSetting("smoothWindowDrag") || !d || !this.app?.setPosition) {
-            return origMove.call(this, event);
+            return wrapped.call(this, event);
         }
         event.preventDefault();
         d.targetLeft = this.position.left + (event.clientX - this._initial.x);
@@ -966,10 +970,9 @@ function patchDraggable(Cls) {
             };
             d.rafId = requestAnimationFrame(tick);
         }
-    };
-    wrappedMove[PATCH_MARK] = true;
-    const wrappedUp = function (event) {
-        const res = origUp.call(this, event);
+    }, "MIXED");
+    registerSmoothMethod(Cls, targetPath, "_onDragMouseUp", function (wrapped, event) {
+        const res = wrapped.call(this, event);
         const d = this._ssDrag;
         if (d) {
             d.active = false;
@@ -978,29 +981,21 @@ function patchDraggable(Cls) {
             }
         }
         return res;
-    };
-    wrappedUp[PATCH_MARK] = true;
-    proto._onDragMouseDown = wrappedDown;
-    proto._onDragMouseMove = wrappedMove;
-    proto._onDragMouseUp = wrappedUp;
+    }, "WRAPPER");
 }
 /* ─── Part 2B: Smooth Directory & Compendium Folder Expand / Collapse ─── */
-function patchFolderToggle(Cls) {
-    const proto = Cls?.prototype;
-    if (!proto || typeof proto._onToggleFolder !== "function" || proto._onToggleFolder[PATCH_MARK])
-        return;
-    const origToggle = proto._onToggleFolder;
-    const wrapped = function (event, target) {
+function patchFolderToggle(Cls, targetPath = "foundry.applications.sidebar.DocumentDirectory", requireOwn = false) {
+    registerSmoothMethod(Cls, targetPath, "_onToggleFolder", function (wrapped, event, target) {
         if (!readSetting("smoothFolders") || typeof target?.closest !== "function") {
-            return origToggle.call(this, event, target);
+            return wrapped.call(this, event, target);
         }
         if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) {
-            return origToggle.call(this, event, target);
+            return wrapped.call(this, event, target);
         }
         const folder = target.closest(".directory-item");
         const sub = folder?.querySelector?.(":scope > .subdirectory");
         if (!folder || !sub || typeof sub.animate !== "function" || !sub.children?.length) {
-            return origToggle.call(this, event, target);
+            return wrapped.call(this, event, target);
         }
         const wasExpanded = folder.classList.contains("expanded");
         const prevAnim = _folderAnims.get(sub);
@@ -1009,7 +1004,7 @@ function patchFolderToggle(Cls) {
             prevAnim.cancel();
             _folderAnims.delete(sub);
         }
-        const res = origToggle.call(this, event, target);
+        const res = wrapped.call(this, event, target);
         const isNowExpanded = folder.classList.contains("expanded");
         if (isNowExpanded === wasExpanded)
             return res;
@@ -1059,20 +1054,24 @@ function patchFolderToggle(Cls) {
             anim.oncancel = cleanup;
         }
         return res;
-    };
-    wrapped[PATCH_MARK] = true;
-    proto._onToggleFolder = wrapped;
+    }, "WRAPPER", requireOwn);
 }
 function installUiPatches() {
     try {
-        patchChatLogScrollBottom(foundry?.applications?.sidebar?.tabs?.ChatLog);
-        patchChatLogScrollBottom(CONFIG?.ui?.chat);
-        patchCombatTrackerScroll(foundry?.applications?.sidebar?.tabs?.CombatTracker);
-        patchCombatTrackerScroll(CONFIG?.ui?.combat);
-        patchDraggable(foundry?.applications?.ux?.Draggable);
-        patchDraggable(CONFIG?.ux?.Draggable);
-        patchFolderToggle(foundry?.applications?.sidebar?.DocumentDirectory);
-        patchFolderToggle(foundry?.applications?.sidebar?.apps?.Compendium);
+        patchChatLogScrollBottom(foundry?.applications?.sidebar?.tabs?.ChatLog, "foundry.applications.sidebar.tabs.ChatLog");
+        if (CONFIG?.ui?.chat && CONFIG.ui.chat !== foundry?.applications?.sidebar?.tabs?.ChatLog) {
+            patchChatLogScrollBottom(CONFIG.ui.chat, "CONFIG.ui.chat");
+        }
+        patchCombatTrackerScroll(foundry?.applications?.sidebar?.tabs?.CombatTracker, "foundry.applications.sidebar.tabs.CombatTracker");
+        if (CONFIG?.ui?.combat && CONFIG.ui.combat !== foundry?.applications?.sidebar?.tabs?.CombatTracker) {
+            patchCombatTrackerScroll(CONFIG.ui.combat, "CONFIG.ui.combat");
+        }
+        patchDraggable(foundry?.applications?.ux?.Draggable, "foundry.applications.ux.Draggable");
+        if (CONFIG?.ux?.Draggable && CONFIG.ux.Draggable !== foundry?.applications?.ux?.Draggable) {
+            patchDraggable(CONFIG.ux.Draggable, "CONFIG.ux.Draggable");
+        }
+        patchFolderToggle(foundry?.applications?.sidebar?.DocumentDirectory, "foundry.applications.sidebar.DocumentDirectory", false);
+        patchFolderToggle(foundry?.applications?.sidebar?.apps?.Compendium, "foundry.applications.sidebar.apps.Compendium", true);
     }
     catch (err) {
         console.warn("showstopper | smooth-scroll UI patch failed:", err);

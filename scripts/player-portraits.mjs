@@ -155,7 +155,10 @@ Hooks.once("ready", () => {
         popNext: () => discordVoicePortraits?.requests?.popNext() ?? false,
         dismiss: (userId) => discordVoicePortraits?.requests?.dismiss(userId) ?? false,
         clear: () => discordVoicePortraits?.requests?.clear() ?? false,
-        getQueue: () => discordVoicePortraits?.requests?.getQueue() ?? []
+        release: (userId) => discordVoicePortraits?.requests?.release(userId) ?? false,
+        getFloor: () => discordVoicePortraits?.requests?.getFloor() ?? null,
+        getQueue: () => discordVoicePortraits?.requests?.getQueue() ?? [],
+        previewCutin: (tier = "normal", userId) => discordVoicePortraits?.requests?.previewCutin(tier, userId) ?? false
     });
     registerAPI("setEnabled", setPortraitsEnabled);
     registerAPI("instance", null);

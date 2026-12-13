@@ -18,6 +18,53 @@ import assert from 'node:assert/strict';
 
 /* ── Minimal Foundry + PIXI + Sequencer Mocks ── */
 
+// Minimal libWrapper mock for Node smoke tests (resolves dotted globalThis paths, supports methods, getters, and unregister)
+{
+  let _nextLwId = 1;
+  const _lwEntries = new Map();
+  globalThis.libWrapper = {
+    register(_pkg, target, fn, _type = 'MIXED') {
+      const parts = String(target).split('.');
+      const prop = parts.pop();
+      let obj = globalThis;
+      for (const p of parts) {
+        obj = obj?.[p];
+        if (!obj) throw new Error(`libWrapper mock: target not found: ${target}`);
+      }
+      const desc = Object.getOwnPropertyDescriptor(obj, prop);
+      const id = _nextLwId++;
+      if (desc && typeof desc.get === 'function') {
+        const origGet = desc.get;
+        Object.defineProperty(obj, prop, {
+          ...desc,
+          configurable: true,
+          get() { return fn.call(this, origGet); }
+        });
+        _lwEntries.set(id, () => Object.defineProperty(obj, prop, desc));
+      } else {
+        const orig = obj[prop];
+        const hadOwn = Object.prototype.hasOwnProperty.call(obj, prop);
+        obj[prop] = function (...args) {
+          return fn.call(this, orig, ...args);
+        };
+        _lwEntries.set(id, () => {
+          if (hadOwn) obj[prop] = orig;
+          else delete obj[prop];
+        });
+      }
+      return id;
+    },
+    unregister(_pkg, id) {
+      const restore = _lwEntries.get(id);
+      if (restore) {
+        restore();
+        _lwEntries.delete(id);
+      }
+    }
+  };
+}
+
+
 const hooks = new Map();
 globalThis.Hooks = {
   on(ev, fn) {
@@ -120,10 +167,87 @@ globalThis.canvas = {
   tokens: { placeables: [] }
 };
 
+// Mock Foundry v14 CanvasAnimation faithful to foundry.mjs (static animations, async microtask ticker.add, time*ticker.speed)
+class MockFoundryCanvasAnimation {
+  static STATES = Object.freeze({ FAILED: -2, TERMINATED: -1, WAITING: 0, RUNNING: 1, COMPLETED: 2 });
+  static animations = {};
+  static get ticker() { return appTicker; }
+
+  static terminateAnimation(name) {
+    this.animations[name]?.resolve(false);
+  }
+
+  static #animateFrame(elapsedMS, animation) {
+    animation.time += elapsedMS;
+    const complete = animation.time >= animation.duration;
+    const pt = complete ? 1 : (animation.duration > 0 ? animation.time / animation.duration : 1);
+    const pa = animation.easing ? animation.easing(pt) : pt;
+    for (const a of animation.attributes) {
+      a.done = a.delta * pa;
+      a.parent[a.attribute] = pa === 1 ? a.to : (a.from + a.done);
+    }
+    if (animation.ontick) animation.ontick(elapsedMS, animation);
+    if (complete) animation.resolve(true);
+  }
+
+  static animate(attributes, { context = {}, name, time = 0, duration = 1000, easing, ontick, priority, wait } = {}) {
+    if (name) this.terminateAnimation(name);
+    name ||= Symbol('CanvasAnimation');
+    attributes = attributes.map((a) => {
+      a.from = a.from ?? a.parent[a.attribute];
+      a.delta = a.to - a.from;
+      a.done = 0;
+      return a;
+    });
+    const animation = {
+      attributes, context, duration, easing, name, ontick, time: 0, wait,
+      state: MockFoundryCanvasAnimation.STATES.WAITING
+    };
+    animation.fn = (delta) => {
+      MockFoundryCanvasAnimation.#animateFrame(delta / PIXI.Ticker.targetFPMS, animation);
+    };
+    const promise = new Promise(async (resolve, reject) => {
+      animation.resolve = (completed) => {
+        if (animation.state === 0 || animation.state === 1) {
+          animation.state = completed ? 2 : -1;
+          resolve(completed);
+        }
+      };
+      animation.reject = (err) => {
+        if (animation.state === 0 || animation.state === 1) {
+          animation.state = -2;
+          reject(err);
+        }
+      };
+      try {
+        if (wait instanceof Promise) await wait;
+        if (animation.state === 0) {
+          animation.state = 1;
+          MockFoundryCanvasAnimation.#animateFrame(time * this.ticker.speed, animation);
+          if (animation.state === 1) {
+            await Promise.resolve();
+            if (animation.state === 1) {
+              this.ticker.add(animation.fn, context, priority);
+            }
+          }
+        }
+      } catch (err) {
+        animation.reject(err);
+      }
+    }).finally(() => {
+      this.ticker.remove(animation.fn, context);
+      if (this.animations[name] === animation) delete this.animations[name];
+    });
+    animation.promise = promise;
+    this.animations[name] = animation;
+    return promise;
+  }
+}
+
 globalThis.foundry = {
   canvas: {
     animation: {
-      CanvasAnimation: { ticker: appTicker }
+      CanvasAnimation: MockFoundryCanvasAnimation
     }
   }
 };
@@ -234,10 +358,17 @@ globalThis.AudioContext = class MockAudioContext {
 const {
   timeAPI,
   timeController,
+  percentToScale,
+  scaleToPercent,
   getTimeScale,
+  getTimePercent,
+  getTokenTimeScale,
+  getTokenScaledDeltaMS,
+  isTokenTimeIgnored,
   getRawDeltaMS,
   getScaledDeltaMS,
   getCameraDeltaSec,
+  installCanvasAnimationBridge,
   installSequencerBridge
 } = await import('./time-dilation.mjs');
 
@@ -571,4 +702,220 @@ assertNear(bufNode.playbackRate.value, 1.0, 0.005, 'affectAudio: false leaves au
 await timeAPI.clear({ duration: 0, local: true });
 mockPlaying.clear();
 console.log('OK   audio-bridge-realtime');
+
+/* ── Test 10: Arbitrary Slowdown Percentage (1..100%, 100% = full time stop) ── */
+assertNear(percentToScale(0), 1.0, 1e-6, '0% -> 1.0x');
+assertNear(percentToScale(1), 0.99, 1e-6, '1% -> 0.99x');
+assertNear(percentToScale(50), 0.50, 1e-6, '50% -> 0.50x');
+assertNear(percentToScale(75), 0.25, 1e-6, '75% -> 0.25x');
+assertNear(percentToScale(99), 0.01, 1e-6, '99% -> 0.01x');
+assertNear(percentToScale(100), 0.0, 1e-6, '100% -> 0.0x (complete stop)');
+assert.equal(scaleToPercent(1.0), 0);
+assert.equal(scaleToPercent(0.99), 1);
+assert.equal(scaleToPercent(0.25), 75);
+assert.equal(scaleToPercent(0.0), 100);
+assert.equal(scaleToPercent(2.0), 0);
+
+const pctEvents = [];
+const unsubPct = timeAPI.onChange((scale, prevScale, pct, prevPct) => {
+  pctEvents.push({ scale, prevScale, pct, prevPct });
+});
+
+for (const pct of [1, 17, 42.5, 75, 99, 100]) {
+  await timeAPI.setPercent(pct, { duration: 0, local: true });
+  assertNear(timeAPI.percent, pct, 0.01, `setPercent(${pct}) -> time.percent`);
+  assertNear(getTimePercent(), pct, 0.01, `getTimePercent() matches ${pct}`);
+  assertNear(timeAPI.scale, (100 - pct) / 100, 1e-5, `setPercent(${pct}) -> scale`);
+}
+assert.equal(timeAPI.isFrozen, true, '100% slowdown is full time stop (isFrozen === true)');
+assert.equal(appTicker.speed, 0, '100% slowdown sets ticker.speed = 0');
+assert.equal(timeAPI.getLayers()[0].percent, 100, 'layer reports percent = 100');
+assert.equal(pctEvents.at(-1).pct, 100, 'onChange receives percent argument');
+
+// setPercent(0) restores normal time
+await timeAPI.setPercent(0, { duration: 0, local: true });
+assert.equal(timeAPI.percent, 0);
+assert.equal(timeAPI.scale, 1.0);
+assert.equal(timeAPI.isActive, false);
+
+// slowDown clamps into [1..100], options.percent works on set / toggle / togglePercent
+await timeAPI.slowDown(0, { duration: 0, local: true });
+assert.equal(timeAPI.percent, 1, 'slowDown clamps <1 up to 1%');
+await timeAPI.slowDown(150, { duration: 0, local: true });
+assert.equal(timeAPI.percent, 100, 'slowDown clamps >100 down to 100%');
+await timeAPI.clear({ duration: 0, local: true });
+
+await timeAPI.set({ percent: 65, duration: 0, local: true });
+assertNear(timeAPI.percent, 65, 0.01, 'set({ percent: 65 })');
+await timeAPI.clear({ duration: 0, local: true });
+
+assert.equal(timeAPI.togglePercent(100, { duration: 0, local: true }), true, 'togglePercent(100) activates stop');
+assert.equal(timeAPI.isFrozen, true);
+assert.equal(timeAPI.togglePercent(100, { duration: 0, local: true }), false, 'togglePercent(100) deactivates stop');
+assert.equal(timeAPI.isActive, false);
+unsubPct();
+console.log('OK   percentage-1-to-100');
+
+/* ── Test 11: Ignored Tokens Move Normally Through Slow-Mo & 100% Time Stop ── */
+assert.equal(installCanvasAnimationBridge(), true, 'CanvasAnimation bridge installed');
+
+const tokFrozenVideo = new MockVideo(1.0);
+const tokHeroVideo = new MockVideo(1.0);
+PIXI.utils.BaseTextureCache['frozen-vid'] = { resource: { source: tokFrozenVideo } };
+PIXI.utils.BaseTextureCache['hero-vid'] = { resource: { source: tokHeroVideo } };
+
+const tokFrozen = {
+  id: 'tokFrozen1',
+  x: 0,
+  y: 0,
+  document: { id: 'tokFrozen1', documentName: 'Token' },
+  mesh: { texture: { baseTexture: { resource: { source: tokFrozenVideo } } } }
+};
+const tokHero = {
+  id: 'tokHero1',
+  x: 0,
+  y: 0,
+  document: { id: 'tokHero1', documentName: 'Token' },
+  mesh: { texture: { baseTexture: { resource: { source: tokHeroVideo } } } }
+};
+canvas.tokens = {
+  placeables: [tokFrozen, tokHero],
+  get(id) { return this.placeables.find((t) => t.id === id) ?? null; }
+};
+
+// Ignore tokHero via Scene.Token UUID and verify socket sync from GM
+socketEmits.length = 0;
+timeAPI.ignoreToken('Scene.scene1.Token.tokHero1');
+assert.equal(timeAPI.isTokenIgnored(tokHero), true, 'tokHero recognized as ignored');
+assert.equal(timeAPI.isTokenIgnored(tokHero.document), true, 'TokenDocument recognized as ignored');
+assert.equal(timeAPI.isTokenIgnored('tokHero1'), true, 'tokenId string recognized as ignored');
+assert.equal(timeAPI.isTokenIgnored(tokFrozen), false, 'tokFrozen is not ignored');
+assert.equal(isTokenTimeIgnored(tokHero), true);
+assert.equal(timeAPI.getIgnoredTokens().length, 1);
+assert.equal(timeAPI.getIgnoredTokens()[0], tokHero);
+assert.equal(socketEmits.length, 1, 'GM ignoreToken broadcasts over socket');
+assert.equal(socketEmits[0].payload.action, 'ignoreTokens');
+assert.deepEqual(socketEmits[0].payload.tokenIds, ['tokHero1']);
+
+// Stop time at 100% (scale = 0)!
+await timeAPI.setPercent(100, { duration: 0, local: true });
+assert.equal(timeAPI.scale, 0);
+assert.equal(getTokenTimeScale(tokFrozen), 0, 'frozen token scale is 0');
+assert.equal(getTokenTimeScale(tokHero), 1, 'ignored token scale stays 1.0 during 100% stop');
+
+// Video texture check: frozen token video paused, ignored token video keeps playing at 1.0x!
+assert.equal(tokFrozenVideo.paused, true, 'non-ignored video token pauses on 100% time stop');
+assert.equal(tokHeroVideo.paused, false, 'ignored video token keeps playing during 100% time stop');
+assertNear(tokHeroVideo.playbackRate, 1.0, 0.01, 'ignored video token stays at 1.0x');
+
+// Sequencer effect attached to ignored token runs exempt at 1.0x
+const heroSlashEff = await Sequencer.EffectManager._playEffect({
+  source: tokHero,
+  playbackRate: 1.25,
+  duration: 300
+});
+heroSlashEff._calculateDuration();
+await heroSlashEff.playMedia();
+assert.equal(heroSlashEff.video.paused, false, 'Sequencer effect sourced from ignored token does not pause');
+assertNear(heroSlashEff.video.playbackRate, 1.25, 0.01, 'Sequencer effect from ignored token keeps base playbackRate');
+
+// Dispatch simultaneous Foundry Token#animate movements during 100% time stop!
+let frozenMoveDone = false;
+let heroMoveDone = false;
+const frozenMoveProm = MockFoundryCanvasAnimation.animate(
+  [{ parent: tokFrozen, attribute: 'x', to: 100 }],
+  { name: 'Token.tokFrozen1.animateMovement', context: tokFrozen, duration: 200 }
+).then((ok) => { frozenMoveDone = ok; });
+
+const heroMoveProm = MockFoundryCanvasAnimation.animate(
+  [{ parent: tokHero, attribute: 'x', to: 100 }],
+  { name: 'Token.tokHero1.animateMovement', context: tokHero, duration: 200 }
+).then((ok) => { heroMoveDone = ok; });
+
+// Let CanvasAnimation's internal microtask (`await Promise.resolve()`) register ticker callbacks
+await Promise.resolve();
+await Promise.resolve();
+
+// Step 10 frames x 20ms = 200 real ms while time is 100% stopped
+for (let i = 0; i < 10; i++) appTicker.step(20);
+await heroMoveProm;
+
+assertNear(tokHero.x, 100, 1e-4, 'ignored token moved full 100px during 100% time stop');
+assert.equal(heroMoveDone, true, 'ignored token movement promise resolved cleanly during 100% time stop');
+assert.equal(tokFrozen.x, 0, 'non-ignored token stayed completely frozen at x = 0');
+assert.equal(frozenMoveDone, false, 'non-ignored token movement promise still suspended');
+assertNear(getTokenScaledDeltaMS(tokHero), 20, 0.01, 'getTokenScaledDeltaMS returns unscaled 20ms for ignored token');
+assert.equal(getTokenScaledDeltaMS(tokFrozen), 0, 'getTokenScaledDeltaMS returns 0ms for frozen token');
+
+// Dynamically adding a frozen mid-move token to ignore list immediately lets it move!
+timeAPI.ignoreToken(tokFrozen, { local: true });
+assert.equal(tokFrozenVideo.paused, false, 'adding token to ignore mid-freeze immediately resumes its video');
+for (let i = 0; i < 5; i++) appTicker.step(20); // 100ms -> halfway (x = 50)
+assertNear(tokFrozen.x, 50, 1e-3, 'dynamically ignored token immediately resumes moving to 50px');
+
+// Dynamically removing it from ignore mid-move freezes it right in place!
+timeAPI.unignoreToken(tokFrozen, { local: true });
+assert.equal(tokFrozenVideo.paused, true, 'removing token from ignore mid-freeze pauses its video again');
+for (let i = 0; i < 5; i++) appTicker.step(20);
+assertNear(tokFrozen.x, 50, 1e-3, 'unignored token freezes immediately at 50px');
+
+// Unfreeze time -> tokFrozen finishes remaining 50px in 100ms
+await timeAPI.setPercent(0, { duration: 0, local: true });
+for (let i = 0; i < 5; i++) appTicker.step(20);
+await frozenMoveProm;
+assertNear(tokFrozen.x, 100, 1e-4, 'frozen token completes remaining path once time resumes');
+
+// Test 80% slow-mo (0.2x) speed ratio + WASD chain time carry-over
+tokFrozen.x = 0;
+tokHero.x = 0;
+await timeAPI.setPercent(80, { duration: 0, local: true }); // scale = 0.2
+const slowProm = MockFoundryCanvasAnimation.animate(
+  [{ parent: tokFrozen, attribute: 'x', to: 100 }],
+  { name: 'Token.tokFrozen1.animateMovement', context: tokFrozen, duration: 200 }
+);
+// Hero carries 40ms WASD chain remainder (`time: 40`) -> needs only 160ms more
+const heroChainProm = MockFoundryCanvasAnimation.animate(
+  [{ parent: tokHero, attribute: 'x', to: 100 }],
+  { name: 'Token.tokHero1.animateMovement', context: tokHero, time: 40, duration: 200 }
+);
+await Promise.resolve();
+await Promise.resolve();
+assertNear(tokHero.x, 20, 1e-3, 'ignored token preserves full 40ms WASD chain carry-over (20% of 200ms)');
+for (let i = 0; i < 8; i++) appTicker.step(20); // 160 real ms: hero finishes 100, slowed token advances 32ms -> 16px
+await heroChainProm;
+assertNear(tokHero.x, 100, 1e-3, 'ignored token finishes in 160 real ms at 80% slow-mo');
+assertNear(tokFrozen.x, 16, 1e-3, '80%-slowed token moved only 16px (0.2x) in same 160 real ms');
+MockFoundryCanvasAnimation.terminateAnimation('Token.tokFrozen1.animateMovement');
+await slowProm;
+
+// Actor resolution, toggleIgnoreToken, remote socket security, deleteToken & canvasTearDown cleanup
+const mockActor = {
+  documentName: 'Actor',
+  getActiveTokens() { return [tokFrozen]; }
+};
+timeAPI.clearIgnoredTokens({ local: true });
+assert.equal(timeAPI.getIgnoredTokenIds().length, 0);
+timeAPI.ignoreTokens(mockActor, { local: true });
+assert.equal(timeAPI.isTokenIgnored(tokFrozen), true, 'Actor resolves active scene tokens into ignore list');
+assert.equal(timeAPI.toggleIgnoreToken(tokFrozen, { local: true }), false, 'toggleIgnoreToken removes already-ignored token');
+assert.equal(timeAPI.toggleIgnoreToken(tokFrozen, { local: true }), true, 'toggleIgnoreToken adds non-ignored token');
+
+// Non-GM remote socket attempt to modify ignore list must be rejected
+rawListener({ ns: 'ss:time-dilation', senderId: 'player1', action: 'clearIgnoredTokens' });
+assert.equal(timeAPI.isTokenIgnored(tokFrozen), true, 'non-GM cannot clear ignored tokens via socket');
+// GM remote socket setIgnoredTokens succeeds
+rawListener({ ns: 'ss:time-dilation', senderId: 'gm1', action: 'setIgnoredTokens', tokenIds: ['tokHero1'] });
+assert.deepEqual(timeAPI.getIgnoredTokenIds(), ['tokHero1'], 'GM remote setIgnoredTokens updates client ignore list');
+
+// deleteToken removes deleted token ID
+Hooks.callAll('deleteToken', { id: 'tokHero1' });
+assert.equal(timeAPI.getIgnoredTokenIds().length, 0, 'deleteToken cleans up ignored token ID');
+
+// canvasTearDown clears ignore list and resets time
+timeAPI.ignoreToken(tokFrozen, { local: true });
+Hooks.callAll('canvasTearDown');
+assert.equal(timeAPI.getIgnoredTokenIds().length, 0, 'canvasTearDown clears ignored tokens');
+delete PIXI.utils.BaseTextureCache['frozen-vid'];
+delete PIXI.utils.BaseTextureCache['hero-vid'];
+console.log('OK   ignored-tokens-full');
 console.log('ALL TIME-DILATION SMOKE TESTS PASSED');

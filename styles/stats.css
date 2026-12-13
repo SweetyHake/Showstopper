@@ -443,18 +443,6 @@
   color: var(--ss-color-gold);
 }
 
-.ss-st-kpi--warm .ss-st-kpi__head i {
-  color: var(--ss-color-warning);
-}
-
-.ss-st-kpi--danger .ss-st-kpi__head i {
-  color: var(--ss-color-error-text);
-}
-
-.ss-st-kpi--heal .ss-st-kpi__head i {
-  color: var(--ss-color-success);
-}
-
 .ss-st-kpi__value {
   font-size: 1.25rem;
   font-weight: 700;
@@ -723,21 +711,14 @@ th[aria-sort] .ss-st-sort-icon {
   white-space: nowrap;
 }
 
-.ss-st-pill--nat20,
-.ss-st-pill--success {
+.ss-st-pill--nat20 {
   background: var(--ss-success-bg);
   color: var(--ss-color-success);
 }
 
-.ss-st-pill--nat1,
-.ss-st-pill--fail {
+.ss-st-pill--nat1 {
   background: var(--ss-danger-bg);
   color: var(--ss-color-error-text);
-}
-
-.ss-st-pill--crit {
-  background: var(--ss-warning-bg);
-  color: var(--ss-color-warning);
 }
 
 /* ====== characters tab: master-detail split ====== */

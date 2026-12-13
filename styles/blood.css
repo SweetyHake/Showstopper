@@ -22,17 +22,6 @@
   transform: translate(-50%, -50%);
 }
 
-.ss-blood-brush-ring--erase {
-  border-color: var(--ss-color-error);
-  border-style: solid;
-}
-
-.ss-blood-brush-ring--snow {
-  border-color: var(--ss-snow-ring);
-  border-width: 1.5px;
-  box-shadow: 0 0 0 1.5px var(--ss-snow-ring-halo), inset 0 0 0 1px var(--ss-snow-ring-halo);
-}
-
 /* Elevation/brush-size readout (Q/E, [ ]) — briefly pops up beneath the cursor ring */
 .ss-blood-brush-ring .ss-blood-brush-elev {
   position: absolute;

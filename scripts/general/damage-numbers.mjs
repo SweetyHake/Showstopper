@@ -665,16 +665,17 @@ function triggerTokenRingFlash(actor, changes) {
         catch { /* safe skip for non-standard token documents */ }
     }
 }
+let _displayTokenEffectWrapped = false;
 function patchSystemDisplayTokenEffect() {
+    if (_displayTokenEffectWrapped)
+        return;
+    if (typeof globalThis.libWrapper?.register !== "function")
+        return;
     const ActorDoc = CONFIG?.Actor?.documentClass;
-    const proto = ActorDoc?.prototype;
-    if (!proto || typeof proto._displayTokenEffect !== "function")
+    if (typeof ActorDoc?.prototype?._displayTokenEffect !== "function")
         return;
-    if (proto.__ssCombatNumbersPatched)
-        return;
-    proto.__ssCombatNumbersPatched = true;
-    const nativeDisplay = proto._displayTokenEffect;
-    proto._displayTokenEffect = function (changes, ...rest) {
+    _displayTokenEffectWrapped = true;
+    globalThis.libWrapper.register(MODULE_ID, "CONFIG.Actor.documentClass.prototype._displayTokenEffect", function (wrapped, changes, ...rest) {
         try {
             if (isFeatureActive() && isActorMuted(this)) {
                 triggerTokenRingFlash(this, changes);
@@ -682,8 +683,8 @@ function patchSystemDisplayTokenEffect() {
             }
         }
         catch { /* fall back to system implementation on error */ }
-        return nativeDisplay.call(this, changes, ...rest);
-    };
+        return wrapped.call(this, changes, ...rest);
+    }, "MIXED");
 }
 function recordPreUpdateHp(actor, hpPatch) {
     if (!isFeatureActive() || !actor || hpPatch === undefined)
@@ -899,30 +900,12 @@ function handleScrollingTextIntercept(wrapped, origin, content, options, ...rest
 function installScrollingTextInterceptor() {
     if (_scrollingTextLibWrapped)
         return;
-    const hasLibWrapper = typeof globalThis.libWrapper?.register === "function" &&
-        Boolean(game?.modules?.get?.("lib-wrapper")?.active);
-    if (hasLibWrapper) {
-        try {
-            globalThis.libWrapper.register(MODULE_ID, "foundry.canvas.groups.InterfaceCanvasGroup.prototype.createScrollingText", handleScrollingTextIntercept, "MIXED");
-            _scrollingTextLibWrapped = true;
-            return;
-        }
-        catch (err) {
-            console.warn(`${MODULE_ID} | libWrapper registration failed for createScrollingText, falling back to direct wrap:`, err);
-        }
-    }
-    const proto = foundry?.canvas?.groups?.InterfaceCanvasGroup?.prototype
-        ?? canvas?.interface?.constructor?.prototype;
-    if (!proto || typeof proto.createScrollingText !== "function")
+    if (typeof globalThis.libWrapper?.register !== "function")
         return;
-    if (proto.createScrollingText.__ssCombatNumbersFn)
+    if (typeof foundry?.canvas?.groups?.InterfaceCanvasGroup?.prototype?.createScrollingText !== "function")
         return;
-    const nativeScrollingText = proto.createScrollingText;
-    const wrappedScrollingText = function (origin, content, options, ...rest) {
-        return handleScrollingTextIntercept.call(this, nativeScrollingText, origin, content, options, ...rest);
-    };
-    wrappedScrollingText.__ssCombatNumbersFn = true;
-    proto.createScrollingText = wrappedScrollingText;
+    globalThis.libWrapper.register(MODULE_ID, "foundry.canvas.groups.InterfaceCanvasGroup.prototype.createScrollingText", handleScrollingTextIntercept, "MIXED");
+    _scrollingTextLibWrapped = true;
 }
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings Window (ApplicationV2 + .showstopper-app Design System)

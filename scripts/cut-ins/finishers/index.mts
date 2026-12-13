@@ -29,7 +29,8 @@ import { effectRegistry } from '../registry.mjs';
 import { resolveLocalizableText } from '../base-effect.mjs';
 import { FinisherEffect } from './finisher-effect.mjs';
 import { FinisherRunner, Ease, lerpColor, ParticleTextures } from './finisher-engine.mjs';
-import { FINISHER_SOUND_FLAVORS, playFinisherSound, registerFinisherSound, unregisterFinisherSound, getFinisherSoundFlavors, stopAllFinisherSounds } from './finisher-audio.mjs';
+import { playFinisherSound, registerFinisherSound, unregisterFinisherSound, getFinisherSoundFlavors, stopAllFinisherSounds } from './finisher-audio.mjs';
+import { warmupFinisherPipeline, registerFinisherWarmup, getFinisherWarmupStatus } from './finisher-warmup.mjs';
 import { clearCorpse, syncTokenCorpseHoles, detachTokenCorpseHoles, getTokenCorpseDimensions, getCorpseHolesFilterClass, registerCorpseHolesHooks } from './corpse-holes.mjs';
 import { MODULE_ID } from '../../config.mjs';
 
@@ -48,7 +49,10 @@ export function defineFinisher(def) {
   DefinedFinisher.synth = def.synth ?? 'generic';
   DefinedFinisher.sequencer = def.sequencer ?? [];
   DefinedFinisher.splatter = def.splatter ?? null;
-  DefinedFinisher.playback = { ...FinisherEffect.playback, ...(def.playback ?? {}) };
+  const basePlayback = def.sequential
+    ? { ...FinisherEffect.playback, camera: false }
+    : FinisherEffect.playback;
+  DefinedFinisher.playback = { ...basePlayback, ...(def.playback ?? {}) };
   DefinedFinisher.enabled = def.enabled ?? true;
   if (def.name != null || def.nameLabel != null) DefinedFinisher.nameLabel = def.name ?? def.nameLabel;
   if (def.description != null || def.descriptionLabel != null) DefinedFinisher.descriptionLabel = def.description ?? def.descriptionLabel;
@@ -153,6 +157,9 @@ export function buildFinishersAPI() {
     getByDamageType: getFinishersByDamageType,
     getByWeapon: getFinishersByWeapon,
     isRunning: (tokenId?: string) => FinisherEffect.isRunning(tokenId ?? null),
+    warmup: (opts?: { immediate?: boolean }) => warmupFinisherPipeline(opts),
+    registerWarmup: registerFinisherWarmup,
+    warmupStatus: getFinisherWarmupStatus,
     clearCorpse,
     syncCorpseHoles: syncTokenCorpseHoles,
     detachCorpseHoles: detachTokenCorpseHoles,

@@ -14,6 +14,7 @@ import { FinisherEffect } from './finishers/finisher-effect.mjs';
 import { FinisherRunner, Ease, lerpColor, ParticleTextures } from './finishers/finisher-engine.mjs';
 import { jb2aReady, playSequencerEffects, hasSequencer, hasJB2A, sequencerShake, showstopperBlood, splatterSplash } from './finishers/finisher-integrations.mjs';
 import { playFinisherSound, playFinisherBeat, FINISHER_SOUND_FLAVORS, stopAllFinisherSounds, getActiveSynthVoiceCount } from './finishers/finisher-audio.mjs';
+import { warmupFinisherPipeline, registerFinisherWarmup, getFinisherWarmupStatus } from './finishers/finisher-warmup.mjs';
 import { PSFX_AUDIO_PROFILES, getPsfxAudioProfile, resolvePsfxKey, resolvePsfxFileUrl, playLocalPsfx, stopLocalPsfxByTag, preloadPsfxKeys, getActiveLocalPsfxCount } from '../core/psfx-audio.mjs';
 import { introQueue } from './intro-queue.mjs';
 import { effectRegistry } from './registry.mjs';
@@ -234,6 +235,9 @@ export function buildSDKAPI() {
         playLocalPsfx,
         stopLocalPsfxByTag,
         preloadPsfxKeys,
+        warmupFinisherPipeline,
+        registerFinisherWarmup,
+        getFinisherWarmupStatus,
         getActiveLocalPsfxCount,
         STAIN,
         groundStainDefs: _groundStainDefsProxy,

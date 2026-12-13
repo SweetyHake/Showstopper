@@ -8,6 +8,53 @@ import { pathToFileURL } from 'node:url';
 
 /* ------------------------------ stubs ------------------------------ */
 
+// Minimal libWrapper mock for Node smoke tests (resolves dotted globalThis paths, supports methods, getters, and unregister)
+{
+  let _nextLwId = 1;
+  const _lwEntries = new Map();
+  globalThis.libWrapper = {
+    register(_pkg, target, fn, _type = 'MIXED') {
+      const parts = String(target).split('.');
+      const prop = parts.pop();
+      let obj = globalThis;
+      for (const p of parts) {
+        obj = obj?.[p];
+        if (!obj) throw new Error(`libWrapper mock: target not found: ${target}`);
+      }
+      const desc = Object.getOwnPropertyDescriptor(obj, prop);
+      const id = _nextLwId++;
+      if (desc && typeof desc.get === 'function') {
+        const origGet = desc.get;
+        Object.defineProperty(obj, prop, {
+          ...desc,
+          configurable: true,
+          get() { return fn.call(this, origGet); }
+        });
+        _lwEntries.set(id, () => Object.defineProperty(obj, prop, desc));
+      } else {
+        const orig = obj[prop];
+        const hadOwn = Object.prototype.hasOwnProperty.call(obj, prop);
+        obj[prop] = function (...args) {
+          return fn.call(this, orig, ...args);
+        };
+        _lwEntries.set(id, () => {
+          if (hadOwn) obj[prop] = orig;
+          else delete obj[prop];
+        });
+      }
+      return id;
+    },
+    unregister(_pkg, id) {
+      const restore = _lwEntries.get(id);
+      if (restore) {
+        restore();
+        _lwEntries.delete(id);
+      }
+    }
+  };
+}
+
+
 // 2D context that logs every drawImage call (for determinism checks)
 function fakeCtx2d(log) {
   const grad = { addColorStop: () => {} };
@@ -2963,8 +3010,10 @@ if (hasPlus) {
           this.w = 100;
           this.h = 100;
           this.visible = true;
+          this.transform = {};
           this.mesh = {
             destroyed: false,
+            transform: {},
             position: { x: 150, y: 250, set(nx, ny) { this.x = nx; this.y = ny; } },
             scale: { x: 0.8, y: 0.8, set(sx, sy) { this.x = sx; this.y = sy; } },
             angle: 0
@@ -2979,6 +3028,8 @@ if (hasPlus) {
         _refreshRotation() { this.mesh.angle = this.document.rotation; }
         _onDelete() {}
       }
+      globalThis.CONFIG = globalThis.CONFIG || {};
+      globalThis.CONFIG.Token = { ...(globalThis.CONFIG.Token || {}), objectClass: FakeTokenClass };
       JA.installJumpAnimationPatch(FakeTokenClass);
       const fakeTok = new FakeTokenClass();
       const jumpDur = fakeTok._getAnimationDuration({ x: 100, y: 200 }, { x: 400, y: 200 }, { action: 'jump' });
@@ -3690,7 +3741,7 @@ if (hasPlus) {
         }
       }
       globalThis.CONFIG = globalThis.CONFIG || {};
-      globalThis.CONFIG.Token = { ...(globalThis.CONFIG.Token || {}), documentClass: FakeTokenDoc5e };
+      globalThis.CONFIG.Token = { ...(globalThis.CONFIG.Token || {}), objectClass: FakeTokenV14ElevClass, documentClass: FakeTokenDoc5e };
       JA.installJumpAnimationPatch(FakeTokenV14ElevClass);
       const tokV14 = new FakeTokenV14ElevClass();
       const elevAttrs = tokV14._prepareAnimation({ x: 100, y: 200, elevation: 0 }, { elevation: 10 }, {}, { action: 'walk' });
@@ -4225,6 +4276,8 @@ if (hasPlus) {
           return lx < 100 && lx + rect.width > 0 && ly < 100 && ly + rect.height > 0;
         }
       }
+      globalThis.CONFIG = globalThis.CONFIG || {};
+      globalThis.CONFIG.Token = { ...(globalThis.CONFIG.Token || {}), objectClass: FakeHitboxTokenClass };
       JA.installJumpAnimationPatch(FakeHitboxTokenClass);
       const hbTok = new FakeHitboxTokenClass();
       hbTok.document.x = 100;
@@ -4303,6 +4356,9 @@ if (hasPlus) {
         add(fn) { syncTickerFns.push(fn); },
         remove() {}
       };
+      const prevBaseTokenDoc = globalThis.foundry?.documents?.TokenDocument;
+      globalThis.foundry = globalThis.foundry || {};
+      globalThis.foundry.documents = { ...(globalThis.foundry.documents || {}), TokenDocument: FakeParentTokenDoc };
       globalThis.dnd5e = { documents: { TokenDocument5e: FakeDndTokenDoc } };
       try {
         JA.installJumpAnimationPatch(FakeHitboxTokenClass);
@@ -5173,6 +5229,77 @@ if (hasPlus) {
       }
       }
 
+      // 5i-plus. Elevation volume polish regressions:
+      //   - lower-viewport token never overlaps its own ground shadow;
+      //   - shadowOffsetY stays anchored to token clearance regardless of observerElevation;
+      //   - negative depth (`belowCells > 0`) applies inward parallax + downward offset;
+      //   - `observerGroundedOnSurface` preserves `cameraZoom === 1` while keeping DoF on lower floors;
+      //   - hidden elevated tokens stay visible at 0.5 alpha for GM and hidden for players;
+      //   - `HitboxSystem._getJumpTransform` scales by `_ssPerspScale`.
+      {
+        const p20Lower = JA.computeElevationPerspective(20, 0, {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1,
+          tokenCenter: { x: 300, y: 700 }, cameraCenter: { x: 300, y: 300 }
+        });
+        const tokY20 = p20Lower.perspectiveOffsetY + p20Lower.parallaxOffsetY;
+        const shY20 = 25 + p20Lower.shadowOffsetY;
+        const aboveShadowInLowerViewport = tokY20 < shY20 - 8;
+
+        const p60Obs0 = JA.computeElevationPerspective(60, 0, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1 });
+        const p60Obs60 = JA.computeElevationPerspective(60, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1 });
+        const shadowStableAcrossFocus = Math.abs(p60Obs0.shadowOffsetY - p60Obs60.shadowOffsetY) < 1e-6 && p60Obs0.shadowOffsetY > 20;
+
+        const pBelowDepth = JA.computeElevationPerspective(-25, 0, {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, baseElevation: 0, minElevation: 0,
+          tokenCenter: { x: 600, y: 400 }, cameraCenter: { x: 300, y: 200 }
+        });
+        const negativeDepthParallaxOk = pBelowDepth.worldScale < 0.95 &&
+          pBelowDepth.perspectiveOffsetY > 4 &&
+          pBelowDepth.parallaxOffsetX < -5 &&
+          pBelowDepth.parallaxOffsetY < -3;
+
+        const pGroundFromRoof = JA.computeElevationPerspective(0, 40, {
+          gridSize: 100, gridDistance: 5, tokenSize: 100, baseElevation: 0, observerGroundedOnSurface: true
+        });
+        const roofObserverNoShrinkOk = pGroundFromRoof.cameraZoom === 1 && pGroundFromRoof.dofBlurPx > 0.25;
+
+        const prevIsGM = game.user.isGM;
+        const prevPlaceablesH = canvas.tokens.placeables;
+        const prevControlledH = canvas.tokens.controlled;
+        const hidAir = new FakeTokenClass();
+        hidAir.document.id = 'hid-air';
+        hidAir.document.elevation = 30;
+        hidAir.document.hidden = true;
+        hidAir.document.alpha = 1;
+        hidAir.document._source = { elevation: 30, movementAction: 'walk', hidden: true };
+        hidAir.visible = true;
+        canvas.tokens.placeables = [hidAir];
+        canvas.tokens.controlled = [];
+        game.user.isGM = true;
+        JA.syncTokenFlyHover(hidAir);
+        JA.syncElevationPerspective({ immediate: true });
+        const gmSeesHiddenOk = hidAir.mesh.visible === true && Math.abs(hidAir.mesh.alpha - 0.5) < 0.02 &&
+          hidAir._ssJumpShadow?.name === 'showstopperShadow' && hidAir._ssJumpShadow?.visible === true;
+        game.user.isGM = false;
+        JA.syncElevationPerspective({ immediate: true });
+        const playerHidesHiddenOk = hidAir.mesh.visible === false && hidAir._ssJumpShadow?.visible === false;
+        game.user.isGM = prevIsGM;
+        JA.clearJumpStateForToken(hidAir, { destroyShadow: true });
+        canvas.tokens.placeables = prevPlaceablesH;
+        canvas.tokens.controlled = prevControlledH;
+
+        const { HitboxSystem } = await import(`${root}/plus/scripts/animations/dynamic-items/hitbox.mjs`);
+        const hbSys = new HitboxSystem();
+        const jt = hbSys._getJumpTransform({ _ssJumpState: { scaleX: 1.1, scaleY: 1.1, tiltAngle: 5 }, _ssPerspScale: 1.3 });
+        const hitboxPerspOk = Math.abs(jt.scaleX - 1.43) < 1e-4 && Math.abs(jt.scaleY - 1.43) < 1e-4;
+
+        check(
+          aboveShadowInLowerViewport && shadowStableAcrossFocus && negativeDepthParallaxOk &&
+          roofObserverNoShrinkOk && gmSeesHiddenOk && playerHidesHiddenOk && hitboxPerspOk,
+          `elevation-volume-polish: lowerShadowGap=${(shY20 - tokY20).toFixed(1)}px, shadowStable=${shadowStableAcrossFocus}, negDepth=(sx:${pBelowDepth.worldScale.toFixed(2)},px:${pBelowDepth.parallaxOffsetX.toFixed(1)}), roofZoom=${pGroundFromRoof.cameraZoom}, gmHidden=${gmSeesHiddenOk}/${playerHidesHiddenOk}, hitboxPersp=${hitboxPerspOk}`
+        );
+      }
+
       // 5j. SmoothCamera active-token tracking (`smooth-camera.mjs`)
       {
       const capturedScHooks = new Map();
@@ -5192,6 +5319,8 @@ if (hasPlus) {
       const prevStagePivot = { x: canvas.stage.pivot.x, y: canvas.stage.pivot.y };
       const prevPan = canvas.pan;
       const prevAnimPan = canvas.animatePan;
+      const prevCanvasProto = Object.getPrototypeOf(canvas);
+      const prevFoundryCanvasCls = globalThis.foundry?.canvas?.Canvas;
       const prevTicker = canvas.app?.ticker;
       const prevControlled = canvas.tokens.controlled;
       try {
@@ -5207,21 +5336,33 @@ if (hasPlus) {
             if (idx >= 0) tickEntries.splice(idx, 1);
           }
         };
-        canvas.pan = ({ x, y, scale }) => {
-          if (Number.isFinite(x)) canvas.stage.pivot.x = x;
-          if (Number.isFinite(y)) canvas.stage.pivot.y = y;
-          if (Number.isFinite(scale)) {
-            canvas.stage.scale.x = scale;
-            canvas.stage.scale.y = scale;
-          }
-        };
         let timedOrigCalls = 0;
-        canvas.animatePan = async (t) => {
-          timedOrigCalls++;
-          if (Number.isFinite(t?.x)) canvas.stage.pivot.x = t.x;
-          if (Number.isFinite(t?.y)) canvas.stage.pivot.y = t.y;
-          return true;
-        };
+        class FakeFoundryCanvas {
+          pan({ x, y, scale } = {}) {
+            if (Number.isFinite(x)) this.stage.pivot.x = x;
+            if (Number.isFinite(y)) this.stage.pivot.y = y;
+            if (Number.isFinite(scale)) {
+              this.stage.scale.x = scale;
+              this.stage.scale.y = scale;
+            }
+          }
+          async animatePan(t) {
+            timedOrigCalls++;
+            if (Number.isFinite(t?.x)) this.stage.pivot.x = t.x;
+            if (Number.isFinite(t?.y)) this.stage.pivot.y = t.y;
+            return true;
+          }
+          _onMouseWheel() {}
+          _onDragRightStart() {}
+          _onDragRightMove() {}
+          _onDragRightDrop() {}
+          _onDragRightCancel() {}
+        }
+        globalThis.foundry = globalThis.foundry || {};
+        globalThis.foundry.canvas = { ...(globalThis.foundry.canvas || {}), Canvas: FakeFoundryCanvas };
+        delete canvas.pan;
+        delete canvas.animatePan;
+        Object.setPrototypeOf(canvas, FakeFoundryCanvas.prototype);
         settingsStore.set('smoothCamera.enabled', true);
         settingsStore.set('smoothCamera.followToken', true);
         settingsStore.set('smoothCamera.followSpeed', 8);
@@ -5373,6 +5514,8 @@ if (hasPlus) {
         canvas.stage.scale.y = prevStageScale.y;
         canvas.stage.pivot.x = prevStagePivot.x;
         canvas.stage.pivot.y = prevStagePivot.y;
+        Object.setPrototypeOf(canvas, prevCanvasProto);
+        if (globalThis.foundry?.canvas) globalThis.foundry.canvas.Canvas = prevFoundryCanvasCls;
         canvas.pan = prevPan;
         canvas.animatePan = prevAnimPan;
         if (canvas.app) canvas.app.ticker = prevTicker;
@@ -8055,6 +8198,8 @@ if (hasPlus) {
       }
 
       try {
+        globalThis.CONFIG = globalThis.CONFIG || {};
+        globalThis.CONFIG.Token = { ...(globalThis.CONFIG.Token || {}), objectClass: FakeTransitionToken };
         installTransitionBloodPatch(FakeTransitionToken);
         const flags = {};
         const doc = {

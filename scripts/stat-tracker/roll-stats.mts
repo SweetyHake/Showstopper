@@ -3627,7 +3627,6 @@ class RollStats {
     const actorFails = Number(actor.system?.attributes?.death?.failure ?? 0);
     const actorSuccs = Number(actor.system?.attributes?.death?.success ?? 0);
     let trackedFails = Math.max(actorFails, this._deathFailsInDown.get(canonical.uuid) || 0);
-    let trackedSuccs = Math.max(actorSuccs, this._deathSuccessesInDown.get(canonical.uuid) || 0);
     let survivedTwoDeathFails = false;
 
     if (!success) {

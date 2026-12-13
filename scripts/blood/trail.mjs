@@ -14,11 +14,12 @@ import { bloodEnabled, bloodDisabled, isBleeding, isDeadDoc, isCrawlingOrDragged
 import { bloodZoneModeAt } from './zones.mjs';
 import { mixHex } from './colors.mjs';
 import { spawnStepPuff } from './particles.mjs';
-import { trampleSnowStains, absorbBloodIntoSnow, snowLevelAt, snowLevelFromNear, SNOW_LEVEL, SNOW_COLOR, SNOW_SHADOW_COLOR } from './snow-bridge.mjs';
+import { trampleSnowStains, absorbBloodIntoSnow, snowLevelFromNear, SNOW_LEVEL, SNOW_COLOR, SNOW_SHADOW_COLOR } from './snow-bridge.mjs';
 import { resolveTokenFootprintStyle, footprintSubtypeOfStyle } from './token-color.mjs';
 import { computeBurrowDurationMs, computeClimbDurationMs, computeCrawlDurationMs, computeJumpDurationMs, computeSwimDurationMs, computeWalkDurationMs, getTokenMovementSetting, isBurrowActionName, isClimbActionName, isCrawlActionName, isSwimActionName, isTokenProne, JUMP_LAUNCH_T, JUMP_LAND_T } from '../animations/token-movement.mjs';
 import { addTokenBlood } from './bloodied.mjs';
 import { isWildCanvasActive, isWildCanvasWaterAt, isElevationAtWaterLevel } from '../integrations/wild-canvas.mjs';
+import { getTimeScale, isTokenTimeIgnored } from '../core/time-dilation.mjs';
 const TRAIL_COOLDOWN_MS = 350;
 const DEFAULT_MOVE_SPACES_PER_SEC = 6; // standard Foundry token movement animation speed (grid spaces/s)
 const _nearScratch = []; // reusable queryCircle candidate buffer in step loops (0 allocations per step)
@@ -211,56 +212,60 @@ export function resolveMoveAction(doc, changes = {}, options = {}) {
     }
     return promoteAirborneWalk ? 'fly' : 'walk';
 }
-function _isTeleportMove(doc, changes = {}, options = {}) {
-    return resolveMoveAction(doc, changes, options) === 'teleport';
-}
 /**
  * Synchronize snow trampling with token movement (for both short and long moves):
  * returns the total token movement duration (ms) so each step and snow compression
  * beneath it fires progressively right as the token passes through that point.
  */
+function _scaleTrailDelayForIgnoredToken(durMs, doc) {
+    if (!(durMs > 0) || !doc || !isTokenTimeIgnored(doc))
+        return durMs;
+    const s = getTimeScale();
+    return s < 1 ? Math.round(durMs * Math.max(0, s)) : durMs;
+}
 function _smartMoveDurationMs(dist, grid, options = {}, doc) {
     if (!dist || !(grid > 0) || options?.animate === false)
         return 0;
     const explicitDuration = Number(options?.animation?.duration);
-    if (Number.isFinite(explicitDuration) && explicitDuration >= 0)
-        return explicitDuration;
+    if (Number.isFinite(explicitDuration) && explicitDuration >= 0) {
+        return _scaleTrailDelayForIgnoredToken(explicitDuration, doc);
+    }
     try {
         const tokTarget = doc?.object ?? doc;
         const rawAct = options?.action ?? doc?.movementAction ?? doc?._source?.movementAction;
         if (typeof isBurrowActionName === 'function' && isBurrowActionName(rawAct) && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('burrow')) {
             const burrowMs = computeBurrowDurationMs(dist, grid, undefined, { token: tokTarget });
             if (Number.isFinite(burrowMs) && burrowMs > 0)
-                return Math.round(burrowMs);
+                return _scaleTrailDelayForIgnoredToken(Math.round(burrowMs), doc);
         }
         const isSwimMove = typeof isSwimActionName === 'function' && isSwimActionName(rawAct);
         if (isSwimMove && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('swim')) {
             const swimMs = computeSwimDurationMs(dist, grid, undefined, { token: tokTarget });
             if (Number.isFinite(swimMs) && swimMs > 0)
-                return Math.round(swimMs);
+                return _scaleTrailDelayForIgnoredToken(Math.round(swimMs), doc);
         }
         if (typeof isClimbActionName === 'function' && isClimbActionName(rawAct) && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('climb')) {
             const climbMs = computeClimbDurationMs(dist, grid, undefined, { token: tokTarget });
             if (Number.isFinite(climbMs) && climbMs > 0)
-                return Math.round(climbMs);
+                return _scaleTrailDelayForIgnoredToken(Math.round(climbMs), doc);
         }
         const isCrawlMove = (typeof isCrawlActionName === 'function' && isCrawlActionName(rawAct))
             || (typeof isTokenProne === 'function' && isTokenProne(tokTarget));
         if (isCrawlMove && typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('crawl')) {
             const crawlMs = computeCrawlDurationMs(dist, grid, undefined, { token: tokTarget });
             if (Number.isFinite(crawlMs) && crawlMs > 0)
-                return Math.round(crawlMs);
+                return _scaleTrailDelayForIgnoredToken(Math.round(crawlMs), doc);
         }
         if (typeof getTokenMovementSetting === 'function' && getTokenMovementSetting('walk')) {
             const walkMs = computeWalkDurationMs(dist, grid, undefined, { token: tokTarget });
             if (Number.isFinite(walkMs) && walkMs > 0)
-                return Math.round(walkMs);
+                return _scaleTrailDelayForIgnoredToken(Math.round(walkMs), doc);
         }
     }
     catch { /* fallback below */ }
     const gridsMoved = dist / grid;
     const movementSpeed = Number(options?.animation?.movementSpeed) || DEFAULT_MOVE_SPACES_PER_SEC;
-    return Math.round((gridsMoved / Math.max(1, movementSpeed)) * 1000);
+    return _scaleTrailDelayForIgnoredToken(Math.round((gridsMoved / Math.max(1, movementSpeed)) * 1000), doc);
 }
 /** Reusable PRNG: minting left/right foot seeds avoids allocating Rng per probe (~2/footprint). */
 const _sideRng = new Rng(0);
@@ -1024,16 +1029,13 @@ export class TrailEngine {
                 const steps = 4 + Math.min(6, Math.round((ground.s / tsize) * 3)); // larger pools coat soles longer
                 // When a token with bloody soles (or an actively bleeding token) steps into snow,
                 // blood soaks into the carved snow track over several fading steps instead of vanishing on step 1!
-                let bloodySourceHex = null;
                 if (m === 2 && soles && (soles.m || 0) === 0 && soles.steps > 0) {
                     const bloodK = Math.min(1, soles.steps / Math.max(1, soles.total));
-                    bloodySourceHex = soles.c;
                     bloodySnowColor = bloodK >= 0.45
                         ? soles.c
                         : mixHex(SNOW_SHADOW_COLOR, soles.c, 0.35 + bloodK * 1.15);
                 }
                 else if (m === 2 && bleedingBloodHex) {
-                    bloodySourceHex = bleedingBloodHex;
                     bloodySnowColor = mixHex(SNOW_SHADOW_COLOR, bleedingBloodHex, 0.65);
                 }
                 // On snow (lv >= 2), step and drift relief is carved via 3D footprints (FOOTPRINT)

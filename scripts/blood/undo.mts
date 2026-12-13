@@ -149,16 +149,8 @@ export function patchNativeUndo() {
       return wrapped.apply(this, args);
     };
     const lw = globalThis.libWrapper;
-    if (lw?.register) {
-      lw.register('showstopper', 'foundry.canvas.layers.PlaceablesLayer.prototype.undoHistory', handler, 'MIXED');
-    } else {
-      if (proto.__ssBloodUndo) return;
-      proto.__ssBloodUndo = true;
-      const orig = proto.undoHistory;
-      proto.undoHistory = async function (...args) {
-        return handler.call(this, orig, ...args);
-      };
-    }
+    if (typeof lw?.register !== 'function') return;
+    lw.register('showstopper', 'foundry.canvas.layers.PlaceablesLayer.prototype.undoHistory', handler, 'MIXED');
     _patched = true;
   } catch { /* without the patch, brush strokes simply aren't undoable */ }
 }

@@ -40,6 +40,7 @@ import { BaseEffect } from '../base-effect.mjs';
 import { FinisherRunner, Ease } from './finisher-engine.mjs';
 import { effectRegistry } from '../registry.mjs';
 import { playFinisherSound } from './finisher-audio.mjs';
+import { warmupForFinisherRun } from './finisher-warmup.mjs';
 import { playSequencerEffects, splatterSplash, showstopperBlood } from './finisher-integrations.mjs';
 import { isRingToken } from '../../general/token-ring.mjs';
 import { getSocket } from '../../core/socket-manager.mjs';
@@ -80,13 +81,16 @@ function isVisibleCorpseAftermath(aftermath: any): boolean {
 }
 
 /**
- * Global finisher execution queue (per client): at most ONE finisher animation
- * runs on the canvas at any moment. Overlapping triggers on different tokens
- * (e.g. AoE multi-kills) execute strictly one after another instead of fighting
- * over camera/sound/flashes, while duplicate triggers for a token that is
- * already running or queued are deduplicated (awaiting the in-flight run).
+ * Finisher execution coordinator (per client):
+ * - Primary (physical & ranged) camera-driven finishers execute exclusively one
+ *   at a time (`_exclusiveTail`) so attacker lunges and camera framing never fight.
+ * - Secondary / non-camera reactive finishers (`sequential = true`, e.g. Fireball AoE)
+ *   and camera-free multi-target batches execute SIMULTANEOUSLY across all struck
+ *   tokens (`_inFlightConcurrent`), waiting only for any active exclusive finisher.
+ * - Duplicate triggers for a token that is already running or queued are deduplicated.
  */
-let _globalFinisherQueue: Promise<void> = Promise.resolve();
+let _exclusiveTail: Promise<void> = Promise.resolve();
+const _inFlightConcurrent = new Set<Promise<void>>();
 const _activeTokenPromises = new Map<string, Promise<void>>();
 const _seenRunIds = new Map<string, number>();
 const _recentAutoTokens = new Map<string, number>();
@@ -101,7 +105,8 @@ function _pruneTimestampMap(map: Map<string, number>, ttlMs: number, now: number
 }
 
 function _resetFinisherQueues(): void {
-  _globalFinisherQueue = Promise.resolve();
+  _exclusiveTail = Promise.resolve();
+  _inFlightConcurrent.clear();
   _activeTokenPromises.clear();
   _seenRunIds.clear();
   _recentAutoTokens.clear();
@@ -151,7 +156,7 @@ export class FinisherEffect extends BaseEffect {
         label: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.camera`),
         hint: game.i18n.localize(`${MODULE_ID}.cut-ins.finisher.common.settings.cameraHint`),
         group: 'unique',
-        default: true
+        default: this.playback?.camera !== false
       },
       {
         name: 'cinematic',
@@ -290,6 +295,7 @@ export class FinisherEffect extends BaseEffect {
     const targets = resolvedTargets.filter(t => !_activeTokenPromises.has(t.id));
     if (!targets.length) return;
     const settings = this.getSettings();
+    const defaultCamera = this.playback?.camera !== false;
     // Attacker = first controlled token outside `targets`: provides directional
     // vectors (side slashes, knockback, beams). Resolved once before broadcast so
     // every client renders the exact same scene.
@@ -297,7 +303,7 @@ export class FinisherEffect extends BaseEffect {
       .find(t => !targets.some(tg => tg.id === t.id)) ?? null;
     const options = {
       intensity: settings.intensity ?? 1,
-      camera: settings.camera ?? true,
+      camera: settings.camera ?? defaultCamera,
       cinematic: settings.cinematic ?? true,
       hideAfter: settings.hideToken ?? !isVisibleCorpseAftermath((this as any).aftermath),
       removeAfter: settings.removeToken ?? false,
@@ -338,6 +344,7 @@ export class FinisherEffect extends BaseEffect {
     // Preview plays the same "Token 1 executes Token 2" interaction as live combat:
     // attacker = first controlled token outside `targets`
     const settings = this.getSettings();
+    const defaultCamera = this.playback?.camera !== false;
     const attacker = [...(canvas.tokens?.controlled ?? [])]
       .find(t => !targets.some(tg => tg.id === t.id)) ?? null;
     return this.runLocal({
@@ -345,7 +352,7 @@ export class FinisherEffect extends BaseEffect {
       tokenIds: [targets[0].id],
       options: {
         intensity: settings.intensity ?? 1,
-        camera: settings.camera ?? true,
+        camera: settings.camera ?? defaultCamera,
         cinematic: settings.cinematic ?? true,
         removeAfter: false,
         attackerId: attacker?.id ?? null,
@@ -355,7 +362,11 @@ export class FinisherEffect extends BaseEffect {
     });
   }
 
-  /** Socket handler entry point: runs strictly one finisher at a time, deduplicating active tokens. */
+  /**
+   * Socket handler entry point:
+   * - Secondary / camera-free multi-target runs (e.g. Fireball AoE) execute simultaneously.
+   * - Primary camera-driven runs serialize cleanly one after another.
+   */
   static async runLocal(data: any = {}) {
     const now = Date.now();
     if (typeof data.runId === 'string' && data.runId) {
@@ -376,16 +387,70 @@ export class FinisherEffect extends BaseEffect {
     if (!tokens.length) return;
 
     const settings = this.getSettings();
+    const defaultCamera = this.playback?.camera !== false;
     const options = {
       intensity: settings.intensity ?? 1,
-      camera: settings.camera ?? true,
+      camera: settings.camera ?? defaultCamera,
       cinematic: settings.cinematic ?? true,
       hideAfter: settings.hideToken ?? !isVisibleCorpseAftermath((this as any).aftermath),
       removeAfter: false,
       ...data.options
     };
+    const wantCamera = typeof options.camera === 'boolean' ? options.camera : defaultCamera;
+    const isConcurrentRun = Boolean(
+      options.concurrent === true
+      || (options.concurrent !== false && !wantCamera && (this.sequential === true || tokens.length > 1))
+    );
+    const baseSeed = Number.isFinite(data.seed) ? (data.seed >>> 0) : null;
 
-    for (const token of tokens) {
+    if (isConcurrentRun) {
+      const waits: Promise<void>[] = [];
+      const runnable: any[] = [];
+      for (const token of tokens) {
+        const existing = _activeTokenPromises.get(token.id);
+        if (existing) {
+          waits.push(existing.catch(() => {}));
+          continue;
+        }
+        if (options.auto === true && !options.preview) {
+          const tsNow = Date.now();
+          const prevAuto = _recentAutoTokens.get(token.id) ?? 0;
+          if (tsNow - prevAuto < AUTO_TOKEN_DEDUP_MS) continue;
+          _recentAutoTokens.set(token.id, tsNow);
+          _pruneTimestampMap(_recentAutoTokens, AUTO_TOKEN_DEDUP_MS * 2, tsNow);
+        }
+        runnable.push(token);
+      }
+
+      const gate = _exclusiveTail;
+      const batchSize = runnable.length;
+      for (let i = 0; i < batchSize; i++) {
+        const token = runnable[i];
+        const tokenSeed = baseSeed !== null
+          ? (i === 0 ? baseSeed : ((baseSeed ^ Math.imul(i + 1, 0x9e3779b1)) >>> 0))
+          : null;
+        const tokenOpts = batchSize > 1
+          ? { ...options, batchIndex: i, batchSize }
+          : options;
+        let job!: Promise<void>;
+        job = gate.catch(() => {}).then(async () => {
+          if (token.destroyed) return;
+          if (tokenOpts.auto === true && !tokenOpts.preview && token.document?.hidden) return;
+          await this._runFinisher(token, tokenOpts, tokenSeed);
+        }).finally(() => {
+          _inFlightConcurrent.delete(job);
+          if (_activeTokenPromises.get(token.id) === job) _activeTokenPromises.delete(token.id);
+        });
+        _inFlightConcurrent.add(job);
+        _activeTokenPromises.set(token.id, job);
+        waits.push(job);
+      }
+      await Promise.all(waits);
+      return;
+    }
+
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
       // If a finisher is already running or queued for this exact token, do NOT launch
       // a second one on it — just await the in-flight run and move on.
       const existing = _activeTokenPromises.get(token.id);
@@ -395,21 +460,26 @@ export class FinisherEffect extends BaseEffect {
       }
 
       if (options.auto === true && !options.preview) {
+        const tsNow = Date.now();
         const prevAuto = _recentAutoTokens.get(token.id) ?? 0;
-        if (Date.now() - prevAuto < AUTO_TOKEN_DEDUP_MS) continue;
-        _recentAutoTokens.set(token.id, Date.now());
-        _pruneTimestampMap(_recentAutoTokens, AUTO_TOKEN_DEDUP_MS * 2, Date.now());
+        if (tsNow - prevAuto < AUTO_TOKEN_DEDUP_MS) continue;
+        _recentAutoTokens.set(token.id, tsNow);
+        _pruneTimestampMap(_recentAutoTokens, AUTO_TOKEN_DEDUP_MS * 2, tsNow);
       }
 
-      // Global serialization: wait for any currently playing finisher (even on another
-      // token) before starting this one so two finishers can never overlap on screen.
-      const prevGlobal = _globalFinisherQueue;
-      const job = prevGlobal.catch(() => {}).then(async () => {
+      const tokenSeed = baseSeed !== null
+        ? (i === 0 ? baseSeed : ((baseSeed ^ Math.imul(i + 1, 0x9e3779b1)) >>> 0))
+        : null;
+      // Exclusive serialization: wait for any active exclusive OR concurrent batch before running.
+      const barrier = _inFlightConcurrent.size > 0
+        ? Promise.all([_exclusiveTail, ..._inFlightConcurrent]).then(() => {})
+        : _exclusiveTail;
+      const job = barrier.catch(() => {}).then(async () => {
         if (token.destroyed) return;
         if (options.auto === true && !options.preview && token.document?.hidden) return;
-        await this._runFinisher(token, options, data.seed);
+        await this._runFinisher(token, options, tokenSeed);
       });
-      _globalFinisherQueue = job;
+      _exclusiveTail = job.catch(() => {});
       _activeTokenPromises.set(token.id, job);
       try {
         await job;
@@ -419,11 +489,13 @@ export class FinisherEffect extends BaseEffect {
     }
   }
 
-  /** Executes a single finisher on a single token; exclusivity guaranteed by `runLocal` queue. */
+  /** Executes a single finisher on a single token. */
   static async _runFinisher(token, options, seed) {
     const useCinematic = options.cinematic !== false;
     const wantBars = Boolean(this.playback.bars || useCinematic);
-    const wantCamera = options.camera !== false && this.playback.camera !== false;
+    const wantCamera = typeof options.camera === 'boolean'
+      ? options.camera
+      : (this.playback?.camera !== false);
     let hideUiSetting = true;
     try {
       const stored = game.settings?.get?.(MODULE_ID, 'finisherHideUi');
@@ -434,9 +506,15 @@ export class FinisherEffect extends BaseEffect {
       : (useCinematic && hideUiSetting);
     const skipLeadIn = Boolean(
       options.fromSequentialHit
+      || (!wantCamera && this.sequential)
       || options.leadInMs === 0
       || (!useCinematic && !wantCamera && !wantHideUi)
     );
+
+    // Priority warm-up before camera lead-in so shaders, ring frames, blood pool, and
+    // this finisher's Sequencer/audio assets are hot before choreography frame 0.
+    const warmupAttacker = options.attackerId ? canvas.tokens?.get?.(options.attackerId) : null;
+    warmupForFinisherRun(this, token, warmupAttacker);
 
     const runner = new FinisherRunner({
       effectId: this.id,
@@ -444,6 +522,7 @@ export class FinisherEffect extends BaseEffect {
       seed,
       options: {
         ...options,
+        camera: wantCamera,
         deferHide: !skipLeadIn,
         // When auto-removing, keep the token hidden across all clients so it doesn't
         // flash visible for a single frame right before deletion; if `delete()` fails,
@@ -499,10 +578,11 @@ export class FinisherEffect extends BaseEffect {
       // `synthDelay` offsets flavor start on choreographies with `dashStrike` whose
       // t=0-aligned beats would otherwise play ahead of the visuals by the lunge
       // duration — applied ONLY when an attacker is actually present
-      const soundPath = this.getSoundPath();
+      const isSecondaryBatchFollower = Number(options.batchIndex ?? 0) > 0;
+      const soundPath = isSecondaryBatchFollower ? null : this.getSoundPath();
       if (soundPath) {
         this.playSound(this.getSoundVolume());
-      } else if (this.synth && this.synth !== 'none') {
+      } else if (!isSecondaryBatchFollower && this.synth && this.synth !== 'none') {
         const synthDelay = runner.attackerCenter ? ((this as any).synthDelay ?? 0) : 0;
         if (synthDelay > 0) {
           runner.after(synthDelay, () => playFinisherSound(this.synth, this.getSoundVolume()));
@@ -622,10 +702,10 @@ export class FinisherEffect extends BaseEffect {
 
     // "Token 1 executes Token 2" interaction: short wind-up pause when no attacker
     if (ctx.attackerCenter) {
-      ctx.focusShift({ fromScale: 1.32, toScale: 1.48, focusMs: 120, holdFromMs: 40, panMs: 220, holdMs: 1450, returnMs: 650 });
+      ctx.focusShift({ fromScale: 1.12, toScale: 1.24, focusMs: 120, holdFromMs: 40, panMs: 220, holdMs: 1200, returnMs: 480 });
       await ctx.dashStrike();
     } else {
-      ctx.zoomCamera({ scale: 1.48, ms: 260, holdMs: 1450, returnMs: 650 });
+      ctx.zoomCamera({ scale: 1.24, ms: 260, holdMs: 1200, returnMs: 480 });
       await ctx.wait(200);
     }
 
@@ -633,7 +713,7 @@ export class FinisherEffect extends BaseEffect {
     ctx.shockwave({ r1: grid * 4, duration: 800, color: 0xffffff, width: 5 });
     ctx.shake({ duration: 450, strength: 12 });
     ctx.cameraPunch({
-      zoom: 0.15,
+      zoom: 0.1,
       tiltDeg: 1.8 * (ctx.dirFromAttacker.x >= 0 ? 1 : -1),
       kick: 18,
       dir: ctx.dirFromAttacker,

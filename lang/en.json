@@ -2774,7 +2774,7 @@
       },
       "RequestsSound": {
         "Name": "Request Sounds",
-        "Hint": "Play a short chime on new requests and when granted the floor"
+        "Hint": "Play a soft bell for the GM on normal requests and a slash cue on urgent ones"
       },
       "RequestsChatAnnounce": {
         "Name": "Announce in Chat",
@@ -2815,13 +2815,32 @@
     "Requests": {
       "TierNormal": "Normal",
       "TierUrgent": "Urgent",
+      "NormalWhisper": "<strong>{name}</strong> requests the floor",
       "SpotlightLabel": "Floor",
+      "SpotlightReleaseHint": "Click to end the floor",
       "TriggerTooltip": "Requests",
       "ClearQueue": "Clear queue",
       "GmBadgeHint": "LMB grant floor · RMB dismiss",
       "SelfBadgeHint": "Click to cancel",
+      "HintNormal": "Join the queue for the floor",
+      "HintUrgent": "Jump ahead of the queue",
+      "HintCancel": "Withdraw request",
       "ChatSpeaker": "Requests",
-      "ChatAnnounce": "Floor granted to <strong>{name}</strong>"
+      "ChatAnnounce": "Floor granted to <strong>{name}</strong>",
+      "CardTitleNormal": "Normal Request",
+      "CardTitleUrgent": "Urgent Request",
+      "CardTitleAnnounce": "Floor Granted",
+      "StatusPending": "Queued",
+      "StatusSpeaking": "Speaking",
+      "StatusReleased": "Finished",
+      "StatusDismissed": "Dismissed",
+      "StatusCancelled": "Withdrawn",
+      "StatusSuperseded": "Updated",
+      "StatusExpired": "Closed",
+      "ActionGrant": "Grant Floor",
+      "ActionDismiss": "Dismiss",
+      "ActionRelease": "End Floor",
+      "ActionCancel": "Withdraw"
     },
     "Keybindings": {
       "RequestNormal": {
@@ -3389,7 +3408,12 @@
       },
       "autoFinisher": {
         "label": "Auto-Finishers",
-        "hint": "Automatically play a matching finisher when an NPC drops to 0 HP (works with midi-qol and core D&D 5e)"
+        "hint": "Automatically play a finisher when an NPC drops to 0 HP. Smart mode triggers on the last enemy in combat, dangerous creatures, or critical kills",
+        "modes": {
+          "off": "Off",
+          "smart": "Smart (boss, crit, or last enemy)",
+          "always": "Always on any NPC"
+        }
       }
     },
     "tokenMovement": {
@@ -3659,10 +3683,39 @@
     },
     "TimeDilation": {
       "ToolTitle": "Time Dilation",
-      "ScaleSettingName": "Time Dilation Speed",
-      "ScaleSettingHint": "Global animation speed multiplier when Time Dilation mode is toggled (0.25 = 4x slower, 0 = full freeze).",
+      "ScaleSettingName": "Time Dilation Percentage",
+      "ScaleSettingHint": "Global animation slowdown percentage from 1 to 100 when Time Dilation mode is toggled (75 = 4x slower, 100 = complete time stop).",
       "KeybindingName": "Toggle Time Dilation",
       "KeybindingHint": "Toggles global real-time animation slow-motion for all connected clients."
+    },
+    "dragAttack": {
+      "enabled": {
+        "name": "Drag-to-Attack",
+        "hint": "Dragging a token onto an enemy triggers an attack with equipped weapons or an unarmed strike. Scroll the mouse wheel or press A and D while hovering a target to cycle weapons."
+      },
+      "combatOnly": {
+        "name": "Drag-to-Attack Only in Combat",
+        "hint": "Only activate while combat is in progress so free movement outside combat stays unaffected."
+      },
+      "mode": {
+        "melee": "Melee",
+        "ranged": "Ranged",
+        "thrown": "Thrown"
+      },
+      "status": {
+        "longRange": "Long Range",
+        "outOfRange": "Out of Range",
+        "dash": "Dash",
+        "tooFar": "Too Far",
+        "noPath": "No Path",
+        "noPathWarn": "No unobstructed path to reach the target."
+      },
+      "units": {
+        "ft": "ft",
+        "m": "m"
+      },
+      "unarmedStrike": "Unarmed Strike",
+      "fallbackWeapon": "Weapon"
     }
   }
 }

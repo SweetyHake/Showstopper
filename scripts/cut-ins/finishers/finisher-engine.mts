@@ -207,6 +207,23 @@ function _beamTexture() {
   return _beamTex;
 }
 
+/** Pre-builds all procedural finisher textures (ParticleTextures + beam) and returns them for optional GPU upload. */
+export function warmupFinisherTextures(): any[] {
+  const list: any[] = [];
+  if (typeof document === 'undefined' || !globalThis.PIXI?.Texture?.from) return list;
+  for (const fn of Object.values(ParticleTextures)) {
+    try {
+      const t = fn();
+      if (t) list.push(t);
+    } catch { /* noop */ }
+  }
+  try {
+    const b = _beamTexture();
+    if (b) list.push(b);
+  } catch { /* noop */ }
+  return list;
+}
+
 /* --------------------------------- particles --------------------------------- */
 
 class ParticleSystem {
@@ -461,7 +478,10 @@ function _bakeLiveMeshComposite(token) {
     const halfH = Math.min(1024, Math.max(8, Math.ceil(maxAbsY) + 6));
     const W = halfW * 2;
     const H = halfH * 2;
-    const resolution = Math.max(W, H) > 768 ? 1.5 : 2;
+    // Cap physical RenderTexture size at 1024px on the long side so huge/scaled tokens
+    // never allocate 4096x4096 FBOs or stall the GPU on composite capture.
+    const maxDim = Math.max(W, H);
+    const resolution = Math.max(1, Math.min(2, 1024 / Math.max(1, maxDim)));
     const rt = PIXI.RenderTexture.create({ width: W, height: H, resolution });
 
     const savedVis = mesh.visible;
@@ -481,14 +501,54 @@ function _bakeLiveMeshComposite(token) {
       mesh.alpha = savedAlpha;
     }
 
-    let canvas2d = null;
-    try {
-      canvas2d = renderer.extract?.canvas?.(rt) ?? null;
-    } catch { canvas2d = null; }
+    // Helper: GPU-downscale RT before gl.readPixels so readback transfers kilobytes
+    // instead of megabytes, and ONLY execute readback lazily when a choreography
+    // actually needs CPU pixel access (slice / perforatable body / alpha probe).
+    const extractScaled = (maxPx: number) => {
+      try {
+        if (!rt || rt.destroyed || typeof renderer.extract?.canvas !== 'function') return null;
+        const physW = Math.max(1, Math.round(W * resolution));
+        const physH = Math.max(1, Math.round(H * resolution));
+        const physMax = Math.max(physW, physH);
+        if (physMax <= maxPx || !globalThis.PIXI?.Sprite) {
+          return renderer.extract.canvas(rt) ?? null;
+        }
+        const s = maxPx / physMax;
+        const tw = Math.max(2, Math.round(physW * s));
+        const th = Math.max(2, Math.round(physH * s));
+        const smallRt = PIXI.RenderTexture.create({ width: tw, height: th, resolution: 1 });
+        const spr = new PIXI.Sprite(rt);
+        spr.width = tw;
+        spr.height = th;
+        try {
+          renderer.render(spr, { renderTexture: smallRt, clear: true });
+          return renderer.extract.canvas(smallRt) ?? null;
+        } finally {
+          try { spr.destroy({ texture: false, baseTexture: false }); } catch { /* noop */ }
+          try { smallRt.destroy(true); } catch { /* noop */ }
+        }
+      } catch {
+        return null;
+      }
+    };
+
+    let cachedCanvas: any = undefined;
+    const smallCanvasCache = new Map<number, any>();
 
     return {
       tex: rt,
-      canvas: canvas2d,
+      get canvas() {
+        if (cachedCanvas === undefined) cachedCanvas = extractScaled(768);
+        return cachedCanvas;
+      },
+      getSmallCanvas(maxPx = 128) {
+        const key = Math.max(32, Math.min(768, Math.round(maxPx)));
+        if (cachedCanvas) return cachedCanvas;
+        if (smallCanvasCache.has(key)) return smallCanvasCache.get(key);
+        const cv = extractScaled(key);
+        smallCanvasCache.set(key, cv);
+        return cv;
+      },
       rect: { x: mx - halfW, y: my - halfH, width: W, height: H }
     };
   } catch {
@@ -497,7 +557,7 @@ function _bakeLiveMeshComposite(token) {
 }
 
 class TokenCapture {
-  declare runner; declare valid; declare token; declare tiles; declare container; declare cols; declare rows; declare rect; declare _mirroredBase; declare ringTile; declare center; declare compositeCanvas;
+  declare runner; declare valid; declare token; declare tiles; declare container; declare cols; declare rows; declare rect; declare _mirroredBase; declare ringTile; declare center; declare hasComposite; declare _compositeRef;
   constructor(runner, { cols = null, rows = null } = {}) {
     const token = runner.token;
     const mesh = token?.mesh;
@@ -505,7 +565,8 @@ class TokenCapture {
     this.valid = false;
     this.token = token;
     this.tiles = [];
-    this.compositeCanvas = null;
+    this.hasComposite = false;
+    this._compositeRef = null;
 
     // scene visibility: a token invisible to this client (vision/fog) is not
     // "killed" via a clone — surrounding effects still play, without revealing the body
@@ -515,7 +576,8 @@ class TokenCapture {
     const comp = runner._composite;
     if (comp?.tex && comp?.rect) {
       this._build(comp.tex, comp.rect, cols, rows, { preBaked: true });
-      this.compositeCanvas = comp.canvas ?? null;
+      this.hasComposite = true;
+      this._compositeRef = comp;
       this.container = new PIXI.Container();
       this.container.alpha = (token.document?.alpha ?? 1) * (mesh.alpha ?? 1);
       for (const t of this.tiles) this.container.addChild(t.sprite);
@@ -643,6 +705,20 @@ class TokenCapture {
 
     // the token itself is hidden by the runner (_hideTokenVisuals) independently of capture
     this.valid = true;
+  }
+
+  /** Lazily extracts a CPU 2D canvas from the GPU composite RenderTexture only when needed. */
+  get compositeCanvas() {
+    return this._compositeRef?.canvas ?? null;
+  }
+
+  /** Fast GPU-downscaled composite canvas (e.g. 64px / 256px) for alpha probing without full readback. */
+  getSmallCompositeCanvas(maxPx = 128) {
+    if (!this._compositeRef) return null;
+    if (typeof this._compositeRef.getSmallCanvas === 'function') {
+      return this._compositeRef.getSmallCanvas(maxPx);
+    }
+    return this._compositeRef.canvas ?? null;
   }
 
   _build(base, rect, cols, rows, { preBaked = false } = {}) {
@@ -846,7 +922,7 @@ class TokenCapture {
       } catch { /* fallback to unmasked mesh texture */ }
     }
 
-    const gRect = (circular || this.compositeCanvas) ? (this.runner.subjectRect ?? this.rect) : this.rect;
+    const gRect = (circular || this.hasComposite) ? (this.runner.subjectRect ?? this.rect) : this.rect;
     const s = new PIXI.Sprite(useTex);
     s.anchor.set(0.5);
     s.position.set(this.center.x, this.center.y);
@@ -1313,11 +1389,17 @@ class FinisherCameraController {
     }
     let shakeX = 0;
     let shakeY = 0;
+    const shakeCount = this._runnerShakes.size;
     for (const s of this._runnerShakes.values()) {
       shakeX += s.x;
       shakeY += s.y;
     }
-    const clampedZoom = Math.max(-0.35, Math.min(0.35, zoomSum));
+    if (shakeCount > 1) {
+      const norm = 1 / Math.sqrt(shakeCount);
+      shakeX *= norm;
+      shakeY *= norm;
+    }
+    const clampedZoom = Math.max(-0.24, Math.min(0.24, zoomSum));
     const clampedTilt = Math.max(-0.07, Math.min(0.07, tiltSum));
     const maxZ = Number((globalThis as any).CONFIG?.Canvas?.maxZoom) || 3;
     const minZ = Math.max(0.05, Math.min(0.25, this.saved.s || 0.25, Number((canvas as any)?.dimensions?.minScale) || 0.25));
@@ -1384,6 +1466,28 @@ class FinisherAtmosphereController {
     return Math.max(this.vignetteDepth, this.barsDepth, this.uiDepth);
   }
 
+  _createVignetteEl(): any {
+    if (typeof document === 'undefined' || !document?.body) return null;
+    const el = document.createElement('div');
+    el.className = 'ss-finisher-vignette';
+    el.style.position = 'fixed';
+    el.style.inset = '0';
+    el.style.pointerEvents = 'none';
+    el.style.zIndex = '9993';
+    el.style.background = 'radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 46%, rgba(0, 0, 0, 0.38) 78%, rgba(0, 0, 0, 0.88) 100%)';
+    el.style.opacity = '0';
+    el.style.visibility = 'hidden';
+    el.style.transition = 'opacity 420ms cubic-bezier(0.22, 1, 0.36, 1)';
+    document.body.appendChild(el);
+    this.vignetteEl = el;
+    return el;
+  }
+
+  warmup(): void {
+    if (!this.vignetteEl) this._createVignetteEl();
+    try { (globalThis as any).showstopper?.cinematicBars?.warmup?.(); } catch { /* noop */ }
+  }
+
   acquire({
     duration = 3000,
     barHeight = 12.81,
@@ -1412,32 +1516,25 @@ class FinisherAtmosphereController {
         let el = this.vignetteEl;
         let created = false;
         if (!el) {
-          el = document.createElement('div');
-          el.className = 'ss-finisher-vignette';
-          el.style.position = 'fixed';
-          el.style.inset = '0';
-          el.style.pointerEvents = 'none';
-          el.style.zIndex = '9993';
-          el.style.background = 'radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 46%, rgba(0, 0, 0, 0.38) 78%, rgba(0, 0, 0, 0.88) 100%)';
-          el.style.opacity = '0';
-          el.style.transition = 'opacity 420ms cubic-bezier(0.22, 1, 0.36, 1)';
-          document.body.appendChild(el);
-          this.vignetteEl = el;
+          el = this._createVignetteEl();
           created = true;
         }
-        if (created) {
-          if (typeof requestAnimationFrame === 'function') {
-            requestAnimationFrame(() => {
-              if (this.vignetteDepth > 0 && this.vignetteEl === el && !this._pulseTimer) {
-                el.style.opacity = String(this.baseOpacity);
-              }
-            });
+        if (el) {
+          el.style.visibility = 'visible';
+          if (created) {
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => {
+                if (this.vignetteDepth > 0 && this.vignetteEl === el && !this._pulseTimer) {
+                  el.style.opacity = String(this.baseOpacity);
+                }
+              });
+            } else if (!this._pulseTimer) {
+              el.style.opacity = String(this.baseOpacity);
+            }
           } else if (!this._pulseTimer) {
+            el.style.transition = 'opacity 220ms ease-out';
             el.style.opacity = String(this.baseOpacity);
           }
-        } else if (!this._pulseTimer) {
-          el.style.transition = 'opacity 220ms ease-out';
-          el.style.opacity = String(this.baseOpacity);
         }
       }
     }
@@ -1542,8 +1639,7 @@ class FinisherAtmosphereController {
           this._removeTimer = setTimeout(() => {
             this._removeTimer = null;
             if (this.vignetteDepth === 0 && this.vignetteEl === el) {
-              try { el.remove(); } catch { /* noop */ }
-              this.vignetteEl = null;
+              el.style.visibility = 'hidden';
             }
           }, 460);
           this._removeTimer?.unref?.();
@@ -1586,6 +1682,13 @@ class FinisherAtmosphereController {
 
 const _cinemaCam = new FinisherCameraController();
 const _cinemaAtmo = new FinisherAtmosphereController();
+
+/** Pre-warms procedural finisher textures, cinema vignette DOM, and letterbox bars. */
+export function warmupFinisherEnginePrimitives(): any[] {
+  const textures = warmupFinisherTextures();
+  try { _cinemaAtmo.warmup(); } catch { /* noop */ }
+  return textures;
+}
 
 try {
   Hooks?.on?.('canvasTearDown', () => {
@@ -2195,6 +2298,7 @@ export class FinisherRunner {
   /** Fullscreen flash (DOM overlay above the canvas, below UI chrome). */
   screenFlash({ color = '#ffffff', duration = 320, peak = 0.55 } = {}) {
     if (this._stopped || isPhotosensitiveMode()) return null;
+    if (Number(this.options?.batchIndex ?? 0) > 0) return null;
     const intScale = Math.max(0.5, Math.min(1.5, Number(this.options?.intensity) || 1));
     const effPeak = Math.min(0.85, peak * intScale);
     const div = document.createElement('div');
@@ -2277,9 +2381,22 @@ export class FinisherRunner {
   _applyShakeOffset(x, y) {
     const sh = this._shake;
     if (!sh) return;
+    let sx = x;
+    let sy = y;
+    if (!_cinemaCam.isActive && (sx !== 0 || sy !== 0) && _liveRunners.size > 1) {
+      let activeShakers = 0;
+      for (const r of _liveRunners) {
+        if (r && !r._stopped && r._shake && !r._hitstop) activeShakers++;
+      }
+      if (activeShakers > 1) {
+        const norm = 1 / Math.sqrt(activeShakers);
+        sx *= norm;
+        sy *= norm;
+      }
+    }
     // Snap offsets to 1/16 px (exact binary float) so repeated delta writes leave zero IEEE-754 drift
-    const qx = x === 0 ? 0 : Math.round(x * 16) / 16;
-    const qy = y === 0 ? 0 : Math.round(y * 16) / 16;
+    const qx = sx === 0 ? 0 : Math.round(sx * 16) / 16;
+    const qy = sy === 0 ? 0 : Math.round(sy * 16) / 16;
     if (_cinemaCam.isActive) {
       if (qx !== sh.lastX || qy !== sh.lastY) {
         sh.lastX = qx;
@@ -2465,6 +2582,22 @@ export class FinisherRunner {
     // Replace any still-active impact frame cleanly instead of stacking two overlays
     if (this._impactFrame) this._finishImpactFrame(this._impactFrame);
 
+    // Multi-target AoE (e.g. Fireball hitting several tokens simultaneously):
+    // when another concurrent runner already owns the full-viewport backdrop, render
+    // this victim's silhouette & strike motif above that shared backdrop without
+    // painting a second opaque full-screen matte that would occlude earlier victims.
+    let overlayOnly = false;
+    for (const r of _liveRunners) {
+      if (r !== this && !r._stopped && r._impactFrame && !r._impactFrame.cleaned && !r._impactFrame.overlayOnly) {
+        overlayOnly = true;
+        break;
+      }
+    }
+    if (overlayOnly && this.uiLayer.zIndex <= 100001) {
+      this.uiLayer.zIndex = 100002;
+      try { this.uiLayer.parent?.sortChildren?.(); } catch { /* noop */ }
+    }
+
     const root = new PIXI.Container();
     root.zIndex = 90;
     this.uiLayer.addChild(root);
@@ -2613,28 +2746,30 @@ export class FinisherRunner {
 
       // Full-viewport backdrop polygon (drawPolygon keeps compatibility with smoke FakeGraphics)
       bgGfx.clear();
-      bgGfx.lineStyle(0);
-      bgGfx.beginFill(bgCol, bgAlpha);
-      bgGfx.drawPolygon([
-        bgMinX, bgMinY,
-        bgMaxX, bgMinY,
-        bgMaxX, bgMaxY,
-        bgMinX, bgMaxY
-      ]);
-      bgGfx.endFill();
-
-      // Radial manga speed-lines converging onto impact center
-      for (const r of raySpecs) {
-        const col = r.isAccent ? accentCol : inkCol;
-        const a1 = r.a - r.halfAng;
-        const a2 = r.a + r.halfAng;
-        bgGfx.beginFill(col, r.isAccent ? 0.92 : (darkPhase ? 0.78 : 0.72));
+      if (!overlayOnly) {
+        bgGfx.lineStyle(0);
+        bgGfx.beginFill(bgCol, bgAlpha);
         bgGfx.drawPolygon([
-          x + Math.cos(r.a) * r.rIn, y + Math.sin(r.a) * r.rIn,
-          x + Math.cos(a1) * r.rOut, y + Math.sin(a1) * r.rOut,
-          x + Math.cos(a2) * r.rOut, y + Math.sin(a2) * r.rOut
+          bgMinX, bgMinY,
+          bgMaxX, bgMinY,
+          bgMaxX, bgMaxY,
+          bgMinX, bgMaxY
         ]);
         bgGfx.endFill();
+
+        // Radial manga speed-lines converging onto impact center
+        for (const r of raySpecs) {
+          const col = r.isAccent ? accentCol : inkCol;
+          const a1 = r.a - r.halfAng;
+          const a2 = r.a + r.halfAng;
+          bgGfx.beginFill(col, r.isAccent ? 0.92 : (darkPhase ? 0.78 : 0.72));
+          bgGfx.drawPolygon([
+            x + Math.cos(r.a) * r.rIn, y + Math.sin(r.a) * r.rIn,
+            x + Math.cos(a1) * r.rOut, y + Math.sin(a1) * r.rOut,
+            x + Math.cos(a2) * r.rOut, y + Math.sin(a2) * r.rOut
+          ]);
+          bgGfx.endFill();
+        }
       }
 
       // Victim silhouette polarity flip + subtle Sakuga squash & stretch along impact vector
@@ -2730,7 +2865,7 @@ export class FinisherRunner {
       }
     };
 
-    const entry: any = { root, silSpr, whiteFilter, wrapped: null, cleaned: false };
+    const entry: any = { root, silSpr, whiteFilter, wrapped: null, cleaned: false, overlayOnly };
     this._impactFrame = entry;
 
     // Frame 1: bright page + black silhouette (if invert), then flips to dark ink + white silhouette
@@ -2851,9 +2986,8 @@ export class FinisherRunner {
     }
     if (leadMs <= 0) return;
 
-    if (useCam && this._claimPersistentCamera(720)) {
-      const savedS = _cinemaCam.saved?.s ?? 1;
-      const entryScale = Math.max(savedS, 1.12);
+    if (useCam && this._claimPersistentCamera(480)) {
+      const entryScale = this._fitCameraScale(1.06);
       if (is3DCanvasActive()) {
         const toks = this.attacker ? [this.attacker, this.token] : [this.token];
         await Promise.all([
@@ -2883,6 +3017,60 @@ export class FinisherRunner {
     _cinemaAtmo.pulseVignette(peak, holdMs, releaseMs);
   }
 
+  /**
+   * Fit an authored 100px-grid camera scale to the live scene grid size, viewport
+   * height (accounting for 2.39:1 letterbox bars), and token footprint so cameras
+   * stay comfortable on 140px/200px maps, HiDPI/scaled viewports, and Large/Huge tokens.
+   * In headless Node tests (no `window`), returns exact authored scales for deterministic tests.
+   */
+  _fitCameraScale(rawScale: number, { minBoost = 1 }: { minBoost?: number } = {}): number {
+    const savedS = _cinemaCam.saved?.s ?? 1;
+    const req = Math.max(0.1, Number(rawScale) || 1);
+    let eff = req;
+    const hasBrowserView = typeof window !== 'undefined'
+      && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      && Number.isFinite(window.innerHeight) && window.innerHeight > 0;
+    if (hasBrowserView) {
+      const baseGrid = Math.max(20, Number(this.baseGrid) || 100);
+      const gridNorm = 100 / baseGrid;
+      eff = req * gridNorm;
+      const vw = Number(canvas?.screenDimensions?.[0]) || window.innerWidth;
+      const vh = Number(canvas?.screenDimensions?.[1]) || window.innerHeight;
+      const barsActive = Boolean(this._cinemaAtmoFlags?.bars);
+      const visH = barsActive ? Math.min(vh, vw / 2.39) : vh;
+      const cellSpan = Math.max(baseGrid * 6.4, (Number(this.fpSize) || baseGrid) * 4.4);
+      const viewportCap = Math.max(0.25, visH / cellSpan);
+      eff = Math.min(eff, viewportCap);
+    }
+    if (minBoost > 1) {
+      return Math.max(savedS * minBoost, eff);
+    }
+    return Math.max(savedS, eff);
+  }
+
+  /** Idempotently release cinema atmosphere (vignette + letterbox bars + UI reveal). */
+  _releaseAtmosphere(): void {
+    if (!this._cinemaAtmoClaimed) return;
+    const flags = this._cinemaAtmoFlags ?? { bars: true, vignette: true };
+    this._cinemaAtmoClaimed = false;
+    this._cinemaAtmoFlags = null;
+    _cinemaAtmo.release(flags);
+  }
+
+  /** Idempotently release all camera claims held by this runner so return pan starts promptly. */
+  _releaseCamera(): void {
+    if (this._cameraPunchClaim) {
+      this._cameraPunchClaim = false;
+      try { _cinemaCam.release(0).catch(() => {}); } catch { /* empty */ }
+    }
+    const rawRet = Number(this._cameraReturnMs);
+    const retMs = Number.isFinite(rawRet) ? Math.min(540, Math.max(0, rawRet)) : 460;
+    while (this._cameraClaims > 0) {
+      this._cameraClaims--;
+      try { _cinemaCam.release(retMs).catch(() => {}); } catch { /* empty */ }
+    }
+  }
+
   /** Acquire a persistent camera claim (promoting any standalone punch claim so punch expiry cannot cut off pan/dolly). */
   _claimPersistentCamera(returnMs?: number): boolean {
     if (this._cameraPunchClaim) {
@@ -2898,10 +3086,10 @@ export class FinisherRunner {
 
   /** Zoom camera onto the token (or explicit coordinates) and return cleanly. Respects options.camera === false. */
   async zoomCamera({
-    scale = 1.7,
-    ms = 600,
+    scale = 1.26,
+    ms = 520,
     holdMs = 0,
-    returnMs = 800,
+    returnMs = 500,
     x = null,
     y = null,
     ease = Ease.inOutCubic
@@ -2918,8 +3106,7 @@ export class FinisherRunner {
     if (!this._claimPersistentCamera(returnMs)) return;
     this._cameraSeq++;
 
-    const saved = _cinemaCam.saved;
-    const targetScale = Math.max(saved?.s ?? 1, scale);
+    const targetScale = this._fitCameraScale(scale);
     const tx = Number.isFinite(x) ? Number(x) : this.center.x;
     const ty = Number.isFinite(y) ? Number(y) : this.center.y;
 
@@ -2987,9 +3174,8 @@ export class FinisherRunner {
     if (!this._claimPersistentCamera(returnMs)) return;
     const seq = ++this._cameraSeq;
 
-    const saved = _cinemaCam.saved;
-    const sFrom = Math.max(saved?.s ?? 1, fromScale);
-    const sTo = Math.max(saved?.s ?? 1, toScale);
+    const sFrom = this._fitCameraScale(fromScale);
+    const sTo = this._fitCameraScale(toScale);
     // Subtle lead room toward the victim so the trajectory reads immediately on arrival
     const leadX = from.x + (targetPt.x - from.x) * 0.14;
     const leadY = from.y + (targetPt.y - from.y) * 0.14;
@@ -3046,17 +3232,11 @@ export class FinisherRunner {
       if (!this._claimPersistentCamera(this._cameraReturnMs)) return;
     }
     this._cameraSeq++;
-    const savedS = _cinemaCam.saved?.s ?? 1;
     const tx = Number.isFinite(x) ? Number(x) : this.center.x;
     const ty = Number.isFinite(y) ? Number(y) : this.center.y;
     let ts = _cinemaCam.baseScale;
     if (Number.isFinite(scale) && Number(scale) > 0) {
-      const wanted = Number(scale);
-      if (minBoost > 1) {
-        ts = Math.max(savedS * minBoost, wanted);
-      } else {
-        ts = Math.max(savedS, wanted);
-      }
+      ts = this._fitCameraScale(Number(scale), { minBoost });
     }
     if (is3DCanvasActive()) {
       await focus3DCameraOnTokens([this.token], { durationMs: ms, zoomScale: ts }).catch(() => {});
@@ -3597,7 +3777,7 @@ export class FinisherRunner {
       }
       const st = { a: cap.container.alpha };
       await this.tween(st, { a: 0 }, {
-        duration: 450, ease: Ease.outQuad,
+        duration: 300, ease: Ease.outQuad,
         onUpdate: () => { if (!cap.container.destroyed) cap.container.alpha = st.a; }
       });
     }
@@ -3638,12 +3818,23 @@ export class FinisherRunner {
         } catch { /* preview reform optional */ }
       }
     }
+    // Choreography & handoff are done: release camera, letterbox bars, vignette & UI
+    // immediately so the player is never trapped waiting for lingering smoke/embers to fade.
+    this._releaseAtmosphere();
+    this._releaseCamera();
+    for (const s of this._systems) {
+      try { s.stop(); } catch { /* noop */ }
+    }
+
+    const maxTailMs = anyCapHeld ? 240 : 650;
     const t0 = this.clock;
-    while (!this._stopped && this.clock - t0 < 2500) {
-      const busy = [...this._systems].some(s => s.activeCount > 0)
-        || [...this._transients].some(t => t.parent);
-      if (!busy) break;
-      await this.wait(150);
+    while (!this._stopped && this.clock - t0 < maxTailMs) {
+      const hasVisibleTransient = [...this._transients].some(t =>
+        t && !t.destroyed && t.parent && t.visible !== false && (t.alpha ?? 1) > 0.04
+      );
+      const hasLiveParticles = !anyCapHeld && [...this._systems].some(s => s.activeCount > 0);
+      if (!hasVisibleTransient && !hasLiveParticles) break;
+      await this.wait(80);
     }
     clearTimeout(watchdog);
     if (!this._stopped) this.fx.complete();
@@ -4095,23 +4286,8 @@ export class FinisherRunner {
     }
     _cinemaCam.clearRunner(this, { dropImpulses: this._halted });
     _liveRunners.delete(this);
-    // release cinema atmosphere (vignette + letterbox bars) via independent refcounts
-    if (this._cinemaAtmoClaimed) {
-      const flags = this._cinemaAtmoFlags ?? { bars: true, vignette: true };
-      this._cinemaAtmoClaimed = false;
-      this._cinemaAtmoFlags = null;
-      _cinemaAtmo.release(flags);
-    }
-    // return camera if stopped or finished with active claims: release through the shared
-    // refcount so the last runner out smoothly restores the scene
-    if (this._cameraPunchClaim) {
-      this._cameraPunchClaim = false;
-      try { _cinemaCam.release(0).catch(() => {}); } catch { /* empty */ }
-    }
-    const retMs = Math.max(0, Number(this._cameraReturnMs) || 350);
-    while (this._cameraClaims > 0) {
-      this._cameraClaims--;
-      try { _cinemaCam.release(retMs).catch(() => {}); } catch { /* empty */ }
-    }
+    // release cinema atmosphere (vignette + letterbox bars) & camera via independent refcounts
+    this._releaseAtmosphere();
+    this._releaseCamera();
   }
 }

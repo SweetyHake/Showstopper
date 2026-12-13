@@ -10,6 +10,7 @@ import {
   hasTokenPermissionLazy
 } from './utils.mjs';
 import type { BoundlessCameraFlight } from './flight.mjs';
+import { registerCanvasAnimatePanMiddleware } from '../../core/canvas-pan-hook.mjs';
 
 const CHAR_PIN_FADE_START = 0.38;
 const CHAR_PIN_FADE_FULL = 0.20;
@@ -926,22 +927,19 @@ export function installBoundlessCharacterSwitchPatch(
 
     charPins.rememberTacticalScale();
 
-    const hadOwnAnimatePan = Object.prototype.hasOwnProperty.call(cv, 'animatePan');
-    const origAnimatePan = cv.animatePan;
     let panSuppressed = false;
-    let capturedPanArgs: any[] | null = null;
-    cv.animatePan = (...args: any[]) => {
+    let capturedPanArgs: [any, any] | null = null;
+    const unregisterPanIntercept = registerCanvasAnimatePanMiddleware((_cv, target, options) => {
       panSuppressed = true;
-      capturedPanArgs = args;
+      capturedPanArgs = [target, options];
       return Promise.resolve(false);
-    };
+    }, 100);
 
     let next: any = null;
     try {
       next = wrapped.call(this, forwards, reset);
     } finally {
-      if (hadOwnAnimatePan) cv.animatePan = origAnimatePan;
-      else delete cv.animatePan;
+      unregisterPanIntercept();
     }
 
     const targetToken = next || (panSuppressed ? this.controlled?.[0] : null);
@@ -951,8 +949,8 @@ export function installBoundlessCharacterSwitchPatch(
         Promise.resolve(charPins.focusTokenObject(targetToken)).catch(() => {});
       } else {
         flight.cancel();
-        if (capturedPanArgs) origAnimatePan.apply(cv, capturedPanArgs);
-        else if (targetToken.center) origAnimatePan.call(cv, { x: targetToken.center.x, y: targetToken.center.y });
+        if (capturedPanArgs) cv.animatePan(capturedPanArgs[0], capturedPanArgs[1]);
+        else if (targetToken.center) cv.animatePan({ x: targetToken.center.x, y: targetToken.center.y });
       }
       return next || targetToken;
     }
@@ -966,26 +964,10 @@ export function installBoundlessCharacterSwitchPatch(
     return next;
   };
 
-  const hasLibWrapper =
-    typeof (globalThis as any).libWrapper?.register === 'function' &&
-    Boolean((globalThis as any).game?.modules?.get?.('lib-wrapper')?.active);
-  if (hasLibWrapper && f?.canvas?.layers?.TokenLayer === TokenLayerCls) {
-    try {
-      (globalThis as any).libWrapper.register(
-        'showstopper',
-        'foundry.canvas.layers.TokenLayer.prototype.cycleTokens',
-        wrapCycleTokens,
-        'WRAPPER'
-      );
-      characterSwitchPatchInstalled = true;
-      return;
-    } catch { /* fall back to direct patch */ }
-  }
-
-  const origCycleTokens = TokenLayerCls.prototype.cycleTokens;
-  TokenLayerCls.prototype.cycleTokens = function (this: any, forwards = true, reset = false) {
-    return wrapCycleTokens.call(this, origCycleTokens, forwards, reset);
-  };
-
+  if (typeof (globalThis as any).libWrapper?.register !== 'function') return;
+  const target = f?.canvas?.layers?.TokenLayer === TokenLayerCls
+    ? 'foundry.canvas.layers.TokenLayer.prototype.cycleTokens'
+    : 'CONFIG.Token.layerClass.prototype.cycleTokens';
+  (globalThis as any).libWrapper.register('showstopper', target, wrapCycleTokens, 'WRAPPER');
   characterSwitchPatchInstalled = true;
 }

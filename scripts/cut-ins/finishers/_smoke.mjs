@@ -2569,10 +2569,17 @@ if (syntheticFinisherRegistered) {
             if (body.texture.baseTexture._updates <= beforeUpdates) {
               throw new Error('punchHole did not call texture.baseTexture.update()');
             }
+            if (perfRunner._transients.has(body.bodyContainer)) {
+              throw new Error('createPerforatableBody leaked bodyContainer into _transients (causes 2.5s post-finisher hang)');
+            }
             const pinNode = new PIXI.Graphics();
+            perfRunner._addTransient(pinNode);
             body.pinProjectile(pinNode, 5, 5, 0.4, { quiver: false });
             if (pinNode.parent !== body.bodyContainer || !body.bodyContainer.children.includes(pinNode)) {
               throw new Error('pinProjectile did not attach projectile node inside bodyContainer');
+            }
+            if (perfRunner._transients.has(pinNode)) {
+              throw new Error('pinProjectile left pinned node in _transients (causes post-finisher hang)');
             }
             const texRef = body.texture;
             perfRunner._halt();
@@ -3402,7 +3409,294 @@ if (syntheticFinisherRegistered) {
       }
     }
 
-    console.log('OK   audit-regressions      photosensitiveMode, empty-fade/nested, circular-ghost, bloodDisabled/color, weapon-priority, icons, piercing-queue/lockRotation, Canvas2D baking, hideToken, hitstop/impactFrame/smoothness, cinema-camera/atmosphere, concurrency-guard, audio-sync, ranged-body/world-physics, corpse-aftermath/holes');
+    // 8q. AoE simultaneous secondary finishers (Fireball multi-kill) & disabled camera panning on all secondary finishers
+      if (hasPlus) {
+        const { isSecondaryFinisher } = await import(`${root}/plus/scripts/animations/auto-finisher.mjs`);
+        const SECONDARY_IDS = new Set([
+          'fire-finisher', 'cold-finisher', 'lightning-finisher', 'thunder-finisher',
+          'acid-finisher', 'poison-finisher', 'force-finisher', 'smite-finisher',
+          'soul-finisher', 'singularity-finisher'
+        ]);
+        const SPECIAL_IDS = new Set(['blackhole-finisher', 'glitch-finisher']);
+
+        for (const cls of classes) {
+          const camDefault = cls.getSettingsSchema().find((f) => f.name === 'camera')?.default;
+          if (SECONDARY_IDS.has(cls.id)) {
+            if (cls.playback?.camera !== false || camDefault !== false) {
+              throw new Error(`Secondary finisher '${cls.id}' must disable default camera panning (playback.camera=${cls.playback?.camera}, schemaDefault=${camDefault})`);
+            }
+            if (!isSecondaryFinisher(cls, null)) {
+              throw new Error(`isSecondaryFinisher('${cls.id}') expected true`);
+            }
+          } else if (!SPECIAL_IDS.has(cls.id)) {
+            if (cls.playback?.camera === false || camDefault !== true) {
+              throw new Error(`Primary physical/ranged finisher '${cls.id}' must keep default camera enabled`);
+            }
+            if (isSecondaryFinisher(cls, null)) {
+              throw new Error(`isSecondaryFinisher('${cls.id}') expected false for physical/ranged finisher`);
+            }
+          }
+        }
+
+        // Fireball killing 3 tokens simultaneously: single multi-target runLocal executes all 3 concurrently
+        // with ZERO camera panning/zooming.
+        const g1 = makeToken('aoe-gob-1');
+        const g2 = makeToken('aoe-gob-2');
+        const g3 = makeToken('aoe-gob-3');
+        g2.center = { x: 760, y: 600 };
+        g3.center = { x: 920, y: 600 };
+        tokensById[g1.id] = g1;
+        tokensById[g2.id] = g2;
+        tokensById[g3.id] = g3;
+
+        const origPx3 = canvas.stage.pivot.x;
+        const origPy3 = canvas.stage.pivot.y;
+        const origSx3 = canvas.stage.scale.x;
+        const fireCls = classes.find((c) => c.id === 'fire-finisher');
+        const lightCls = classes.find((c) => c.id === 'lightning-finisher');
+        const origFirePlay = fireCls.play;
+        let simulNow = 0;
+        let maxSimul = 0;
+        let sawCamActive = false;
+
+        try {
+          Hooks.callAll('canvasTearDown');
+          canvas.stage.pivot.set(222, 333);
+          canvas.stage.scale.set(1, 1);
+
+          fireCls.play = async function (ctx) {
+            simulNow++;
+            if (simulNow > maxSimul) maxSimul = simulNow;
+            if (FinisherRunner._getCinemaState().cameraActive) sawCamActive = true;
+            try {
+              return await origFirePlay.call(this, ctx);
+            } finally {
+              if (FinisherRunner._getCinemaState().cameraActive) sawCamActive = true;
+              simulNow--;
+            }
+          };
+
+          // Do NOT pass `camera` in options — verify FireFinisher's own default keeps camera completely off!
+          await fireCls.runLocal({
+            id: fireCls.id,
+            tokenIds: [g1.id, g2.id, g3.id],
+            seed: 9001,
+            options: { intensity: 1, cinematic: false, removeAfter: false, preview: true, fromSequentialHit: true, skipEntryImpactSfx: true }
+          });
+          for (let i = 0; i < 40 && tickers.length; i++) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+
+          if (maxSimul !== 3) {
+            throw new Error(`Fireball AoE on 3 tokens expected simultaneous execution (maxSimul=3), got maxSimul=${maxSimul}`);
+          }
+          if (sawCamActive || FinisherRunner._getCinemaState().cameraActive || canvas.stage.scale.x !== 1) {
+            throw new Error(`Fireball secondary finisher panned/zoomed camera (sawCamActive=${sawCamActive}, scale=${canvas.stage.scale.x})`);
+          }
+          for (const gt of [g1, g2, g3]) {
+            if (!gt.visible || !gt.mesh.visible || !gt.mesh.renderable) {
+              throw new Error(`Fireball AoE victim ${gt.id} was not restored after concurrent run`);
+            }
+          }
+
+          // Cross-element secondary AoE (FireFinisher + LightningFinisher simultaneously on different tokens)
+          let crossActive = 0;
+          let crossMax = 0;
+          const origLightPlay = lightCls.play;
+          fireCls.play = async function (ctx) {
+            crossActive++;
+            if (crossActive > crossMax) crossMax = crossActive;
+            try { return await origFirePlay.call(this, ctx); }
+            finally { crossActive--; }
+          };
+          lightCls.play = async function (ctx) {
+            crossActive++;
+            if (crossActive > crossMax) crossMax = crossActive;
+            try { return await origLightPlay.call(this, ctx); }
+            finally { crossActive--; }
+          };
+          try {
+            await Promise.all([
+              fireCls.runLocal({ id: fireCls.id, tokenIds: [g1.id], seed: 11, options: { cinematic: false, preview: true } }),
+              lightCls.runLocal({ id: lightCls.id, tokenIds: [g2.id], seed: 22, options: { cinematic: false, preview: true } })
+            ]);
+            for (let i = 0; i < 40 && tickers.length; i++) await new Promise((r) => setTimeout(r, 2));
+            if (crossMax !== 2) {
+              throw new Error(`Concurrent secondary finishers (fire + lightning) serialized instead of overlapping: crossMax=${crossMax}`);
+            }
+          } finally {
+            lightCls.play = origLightPlay;
+          }
+        } finally {
+          fireCls.play = origFirePlay;
+          delete tokensById[g1.id];
+          delete tokensById[g2.id];
+          delete tokensById[g3.id];
+          canvas.stage.pivot.set(origPx3, origPy3);
+          canvas.stage.scale.set(origSx3, origSx3);
+          Hooks.callAll('canvasTearDown');
+        }
+
+        // 8r. Smart auto-finisher gates (final enemy, dangerous creature, critical kill) & modes
+        const {
+          resolveAutoFinisherMode,
+          parseNumericCR,
+          hasBossMechanics,
+          getPartyAverageLevel,
+          isDangerousCreature,
+          isFinalCombatEnemy,
+          detectCriticalRoll,
+          shouldTriggerAutoFinisher
+        } = await import(`${root}/plus/scripts/animations/auto-finisher.mjs`);
+
+        if (resolveAutoFinisherMode({ autoFinisherMode: 'off' }) !== 'off') throw new Error('mode off failed');
+        if (resolveAutoFinisherMode({ autoFinisherMode: 'smart' }) !== 'smart') throw new Error('mode smart failed');
+        if (resolveAutoFinisherMode({ autoFinisherMode: 'always' }) !== 'always') throw new Error('mode always failed');
+        if (resolveAutoFinisherMode({ autoFinisherMode: 'auto' }) !== 'smart') throw new Error('legacy auto mode should map to smart');
+        if (resolveAutoFinisherMode({ autoFinisher: false }) !== 'off') throw new Error('legacy false should map to off');
+
+        if (parseNumericCR('1/4') !== 0.25 || parseNumericCR('1/2') !== 0.5 || parseNumericCR(5) !== 5 || parseNumericCR(null) !== null) {
+          throw new Error('parseNumericCR mismatch');
+        }
+
+        const weakMob = { type: 'npc', hasPlayerOwner: false, system: { details: { cr: '1/4' }, attributes: { hp: { value: 0 } }, resources: { lair: { value: false, initiative: 0 } } } };
+        const cr5Mob = { type: 'npc', hasPlayerOwner: false, system: { details: { cr: 5 }, attributes: { hp: { value: 0 } }, resources: {} } };
+        const legBoss = { type: 'npc', hasPlayerOwner: false, system: { details: { cr: 2 }, attributes: { hp: { value: 0 } }, resources: { legact: { max: 3 } } } };
+        const lairBoss = { type: 'npc', hasPlayerOwner: false, system: { details: { cr: 3 }, attributes: { hp: { value: 0 } }, resources: { lair: { initiative: 20 } } } };
+
+        if (hasBossMechanics(weakMob) || !hasBossMechanics(legBoss) || !hasBossMechanics(lairBoss)) {
+          throw new Error('hasBossMechanics mismatch');
+        }
+        if (isDangerousCreature(weakMob, { partyLevel: 5 })) throw new Error('CR 1/4 should not be dangerous for lvl 5 party');
+        if (!isDangerousCreature(cr5Mob, { partyLevel: 5 })) throw new Error('CR 5 should be dangerous for lvl 5 party');
+        if (isDangerousCreature(cr5Mob, { partyLevel: 8 })) throw new Error('CR 5 should not be dangerous for lvl 8 party');
+        if (!isDangerousCreature(legBoss, { partyLevel: 8 })) throw new Error('legendary boss must be dangerous regardless of CR');
+        if (!isDangerousCreature(cr5Mob, { partyLevel: null })) throw new Error('CR 5 fallback threshold should mark dangerous when party level unknown');
+        if (isDangerousCreature(weakMob, { partyLevel: null })) throw new Error('CR 1/4 should not pass fallback threshold');
+
+        const pc1 = { id: 'pc1', uuid: 'Actor.pc1', type: 'character', hasPlayerOwner: true, classes: { f: { system: { levels: 4 } } }, system: { details: { level: 4 } } };
+        const pc2 = { id: 'pc2', uuid: 'Actor.pc2', type: 'character', hasPlayerOwner: true, classes: { w: { system: { levels: 6 } } }, system: { details: { level: 6 } } };
+        const mockCombat = {
+          started: true,
+          combatants: [
+            { tokenId: 't-pc1', hidden: false, isDefeated: false, actor: pc1, token: { id: 't-pc1', disposition: 1, hidden: false } },
+            { tokenId: 't-pc2', hidden: false, isDefeated: false, actor: pc2, token: { id: 't-pc2', disposition: 1, hidden: false } },
+            { tokenId: 't-e1', hidden: false, isDefeated: false, actor: weakMob, token: { id: 't-e1', disposition: -1, hidden: false } },
+            { tokenId: 't-e2', hidden: false, isDefeated: false, actor: { ...weakMob, system: { ...weakMob.system, attributes: { hp: { value: 7 } } } }, token: { id: 't-e2', disposition: -1, hidden: false } },
+            { tokenId: 't-hidden', hidden: true, isDefeated: false, actor: { ...weakMob, system: { ...weakMob.system, attributes: { hp: { value: 20 } } } }, token: { id: 't-hidden', disposition: -1, hidden: true } }
+          ]
+        };
+        if (getPartyAverageLevel(mockCombat, [], []) !== 5) throw new Error('getPartyAverageLevel combat average mismatch');
+
+        const tokE1 = { id: 't-e1', actor: weakMob, document: { id: 't-e1', disposition: -1 } };
+        const tokE2 = { id: 't-e2', actor: weakMob, document: { id: 't-e2', disposition: -1 } };
+        if (isFinalCombatEnemy(tokE1, new Set(['t-e1']), mockCombat)) {
+          throw new Error('t-e1 must not be final enemy while t-e2 is alive');
+        }
+        // Simultaneous AoE killing both visible enemies (hidden ambush enemy does not block)
+        if (!isFinalCombatEnemy(tokE1, new Set(['t-e1', 't-e2']), mockCombat)) {
+          throw new Error('simultaneous kill of all visible enemies must count as final enemy');
+        }
+        if (isFinalCombatEnemy(tokE1, new Set(['t-e1', 't-e2']), { started: false, combatants: mockCombat.combatants })) {
+          throw new Error('non-started combat must not count as final enemy');
+        }
+
+        // Critical roll detection
+        if (!detectCriticalRoll({ isCritical: true })) throw new Error('explicit isCritical roll failed');
+        if (!detectCriticalRoll({ dice: [{ faces: 20, results: [{ result: 20, active: true }] }] })) throw new Error('nat 20 attack roll failed');
+        if (!detectCriticalRoll({ options: { criticalSuccess: 19 }, dice: [{ faces: 20, results: [{ result: 19, active: true }] }] })) throw new Error('expanded crit threshold 19 failed');
+        if (detectCriticalRoll({ options: { type: 'fire' }, dice: [{ faces: 20, results: [{ result: 20, active: true }] }] })) throw new Error('damage roll d20 without isCritical flag must not false-positive');
+
+        // Gate combinations
+        const gFiltered = shouldTriggerAutoFinisher({ mode: 'smart', targetToken: tokE1, isCritical: false, killedTokenIds: new Set(['t-e1']), combat: mockCombat, partyLevel: 5 });
+        if (gFiltered.allowed || gFiltered.reason !== 'filtered') throw new Error(`expected filtered for normal mob, got ${JSON.stringify(gFiltered)}`);
+        const gCrit = shouldTriggerAutoFinisher({ mode: 'smart', targetToken: tokE1, isCritical: true, killedTokenIds: new Set(['t-e1']), combat: mockCombat, partyLevel: 5 });
+        if (!gCrit.allowed || gCrit.reason !== 'critical') throw new Error(`expected critical pass, got ${JSON.stringify(gCrit)}`);
+        const gFinal = shouldTriggerAutoFinisher({ mode: 'smart', targetToken: tokE2, isCritical: false, killedTokenIds: new Set(['t-e1', 't-e2']), combat: mockCombat, partyLevel: 5 });
+        if (!gFinal.allowed || gFinal.reason !== 'final-enemy') throw new Error(`expected final-enemy pass, got ${JSON.stringify(gFinal)}`);
+        const gBoss = shouldTriggerAutoFinisher({ mode: 'smart', targetToken: { id: 't-boss', actor: legBoss, document: { disposition: -1 } }, isCritical: false, killedTokenIds: new Set(['t-boss']), combat: mockCombat, partyLevel: 5 });
+        if (!gBoss.allowed || gBoss.reason !== 'dangerous') throw new Error(`expected dangerous pass, got ${JSON.stringify(gBoss)}`);
+        const gAlways = shouldTriggerAutoFinisher({ mode: 'always', targetToken: tokE1, isCritical: false, killedTokenIds: new Set(['t-e1']), combat: mockCombat, partyLevel: 5 });
+        if (!gAlways.allowed || gAlways.reason !== 'always') throw new Error(`expected always pass, got ${JSON.stringify(gAlways)}`);
+        const gOff = shouldTriggerAutoFinisher({ mode: 'off', targetToken: tokE1, isCritical: true, killedTokenIds: new Set(['t-e1', 't-e2']), combat: mockCombat, partyLevel: 5 });
+        if (gOff.allowed || gOff.reason !== 'off') throw new Error(`expected off block, got ${JSON.stringify(gOff)}`);
+      }
+
+      // Regression: Finisher warmup API & zero-stall lazy compositeCanvas readback
+      {
+        const wu = globalThis.showstopper?.finishers;
+        if (typeof wu?.warmup !== 'function' || typeof wu?.registerWarmup !== 'function' || typeof wu?.warmupStatus !== 'function') {
+          throw new Error('finishers warmup API missing on showstopper.finishers');
+        }
+        const st = wu.warmupStatus();
+        if (!st || typeof st.jb2aRegistered !== 'number' || typeof st.psfxRegistered !== 'number') {
+          throw new Error('warmupStatus returned invalid diagnostics');
+        }
+        if (st.jb2aRegistered < 50 || st.psfxRegistered < 40) {
+          throw new Error(`expected full Plus JB2A/PSFX warmup registration, got jb2a=${st.jb2aRegistered}, psfx=${st.psfxRegistered}`);
+        }
+
+        // Verify _bakeLiveMeshComposite does NOT invoke gl.readPixels (extract.canvas) eagerly at runner construction
+        let extractCalls = 0;
+        const origApp = globalThis.canvas.app;
+        const origRT = globalThis.PIXI.RenderTexture;
+        const origMatrix = globalThis.PIXI.Matrix;
+        const origRing = globalThis.CONFIG?.Token?.ring?.spritesheet;
+        try {
+          globalThis.CONFIG = globalThis.CONFIG || {};
+          globalThis.CONFIG.Token = globalThis.CONFIG.Token || {};
+          globalThis.CONFIG.Token.ring = { ...(globalThis.CONFIG.Token.ring || {}), spritesheet: 'mock-ring.json' };
+          globalThis.PIXI.Matrix = class FakeMatrix { translate() { return this; } };
+          globalThis.PIXI.RenderTexture = {
+            create({ width, height, resolution = 1 }) {
+              return { width, height, resolution, destroyed: false, baseTexture: { resolution }, destroy() { this.destroyed = true; } };
+            }
+          };
+          globalThis.canvas.app = {
+            ...origApp,
+            renderer: {
+              render() {},
+              extract: {
+                canvas() {
+                  extractCalls++;
+                  return { width: 64, height: 64, getContext: () => fakeCtx2d() };
+                }
+              }
+            }
+          };
+          const lazyTok = makeToken('lazy-comp-1', 200, 200);
+          lazyTok.document.ring = { enabled: true };
+          lazyTok.mesh.texture.valid = true;
+          const lazyRunner = new FinisherRunner({ effectId: 'lazy-test', token: lazyTok, options: { camera: false } });
+          const lazyCap = lazyRunner.capture({ cols: 4, rows: 4 });
+          if (extractCalls !== 0) {
+            throw new Error(`eager extract.canvas called ${extractCalls} time(s) during construction/capture`);
+          }
+          if (!lazyCap.hasComposite) throw new Error('TokenCapture.hasComposite must be true when composite baked');
+          // Accessing ghost() must NOT trigger readback either
+          lazyCap.ghost();
+          if (extractCalls !== 0) {
+            throw new Error(`ghost() triggered eager extract.canvas (${extractCalls})`);
+          }
+          // Accessing getSmallCompositeCanvas(64) or compositeCanvas triggers lazy readback once & caches it
+          const small = lazyCap.getSmallCompositeCanvas(64);
+          if (!small || extractCalls !== 1) {
+            throw new Error(`getSmallCompositeCanvas expected 1 extract call, got ${extractCalls}`);
+          }
+          lazyCap.getSmallCompositeCanvas(64);
+          if (extractCalls !== 1) {
+            throw new Error(`getSmallCompositeCanvas did not cache result (calls=${extractCalls})`);
+          }
+          lazyRunner.fx.stop();
+        } finally {
+          globalThis.canvas.app = origApp;
+          globalThis.PIXI.RenderTexture = origRT;
+          globalThis.PIXI.Matrix = origMatrix;
+          if (globalThis.CONFIG?.Token?.ring) globalThis.CONFIG.Token.ring.spritesheet = origRing;
+        }
+      }
+
+    console.log('OK   audit-regressions      photosensitiveMode, empty-fade/nested, circular-ghost, bloodDisabled/color, weapon-priority, icons, piercing-queue/lockRotation, Canvas2D baking, hideToken, hitstop/impactFrame/smoothness, cinema-camera/atmosphere, concurrency-guard, audio-sync, ranged-body/world-physics, corpse-aftermath/holes, aoe-simultaneous-secondary, warmup/lazy-composite');
   } catch (e) {
     failures++;
     console.error('FAIL audit-regressions:', e.message);

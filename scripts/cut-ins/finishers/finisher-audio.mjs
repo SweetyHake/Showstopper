@@ -980,6 +980,65 @@ export function playFinisherSound(flavor, volume = 0.6) {
         console.warn(`showstopper | finisher sound '${flavor}' failed`, e);
     }
 }
+let _audioWarmed = false;
+let _audioGestureArmed = false;
+function _tryWarmupAudioNow() {
+    if (_audioWarmed)
+        return true;
+    let c = null;
+    try {
+        const foundryCtx = globalThis.game?.audio?.interface;
+        if (isUsableSynthCtx(foundryCtx))
+            c = foundryCtx;
+        else if (isUsableSynthCtx(_ctx))
+            c = _ctx;
+    }
+    catch {
+        c = null;
+    }
+    if (!c)
+        return false;
+    try {
+        noiseBuffer(c);
+        // Pre-build the shared default reverb IR (1.8s, decay 2.5) used by flavors
+        reverb(c, 1.8, 2.5);
+        _audioWarmed = true;
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Pre-generates procedural white-noise and stereo reverb impulse AudioBuffers
+ * ahead of the first finisher so synthesis incurs zero CPU spike on impact.
+ * Never constructs an unsolicited AudioContext prior to user gesture.
+ */
+export function warmupFinisherAudio() {
+    if (_tryWarmupAudioNow())
+        return true;
+    if (!_audioGestureArmed && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        _audioGestureArmed = true;
+        const onGesture = () => {
+            window.removeEventListener('pointerdown', onGesture, true);
+            window.removeEventListener('keydown', onGesture, true);
+            if (!_tryWarmupAudioNow() && typeof AudioCtx === 'function') {
+                try {
+                    const c = ctx();
+                    if (isUsableSynthCtx(c)) {
+                        noiseBuffer(c);
+                        reverb(c, 1.8, 2.5);
+                        _audioWarmed = true;
+                    }
+                }
+                catch { /* noop */ }
+            }
+        };
+        window.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
+        window.addEventListener('keydown', onGesture, { capture: true, passive: true });
+    }
+    return false;
+}
 export const FINISHER_SOUND_FLAVORS = Object.keys(Flavors);
 // Scene teardown: stop finisher voices so they don't bleed into the next canvas
 // (same pattern as overlay-utils.mjs — Hooks is available at module top level)

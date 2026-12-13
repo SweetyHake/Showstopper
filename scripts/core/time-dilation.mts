@@ -22,12 +22,16 @@
 import { MODULE_ID } from '../config.mjs';
 import { registerAPI } from './runtime.mjs';
 import { registerRawHandler, emitRaw } from './socket-manager.mjs';
+import { registerCanvasAnimationMiddleware } from './canvas-animation-hook.mjs';
 
 const SOCKET_NS = 'ss:time-dilation';
-const SETTING_TOGGLE_SCALE = 'timeDilationScale';
+const SETTING_TOGGLE_PERCENT = 'timeDilationPercent';
+const SETTING_TOGGLE_SCALE_LEGACY = 'timeDilationScale';
 
 const MIN_SCALE = 0;
 const MAX_SCALE = 8;
+const MIN_PERCENT = 0;
+const MAX_PERCENT = 100;
 const MIN_VIDEO_PLAYBACK_RATE = 0.0625;
 const MAX_VIDEO_PLAYBACK_RATE = 16;
 const MIN_AUDIO_PLAYBACK_RATE = 0.0625;
@@ -40,6 +44,8 @@ const EFFECT_MANAGER_PATCHED = Symbol('showstopper.timeDilation.emPatched');
 const WAIT_SECTION_PATCHED = Symbol('showstopper.timeDilation.waitPatched');
 const SOUND_PATCHED = Symbol('showstopper.timeDilation.soundPatched');
 const AUDIO_CTX_PATCHED = Symbol('showstopper.timeDilation.audioCtxPatched');
+const CANVAS_ANIM_PATCHED = Symbol('showstopper.timeDilation.canvasAnimPatched');
+const CANVAS_ANIM_ENTRY_WRAPPED = Symbol('showstopper.timeDilation.canvasAnimEntryWrapped');
 
 let _fallbackAudioCtx: any = null;
 
@@ -102,6 +108,28 @@ function sanitizeScale(raw: any, fallback = 1): number {
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return clamp(n, MIN_SCALE, MAX_SCALE);
+}
+
+/**
+ * Convert a slowdown percentage (`0..100`, where `1..99` slows time by `N%`,
+ * `100` is a complete time stop / freeze `scale = 0`, and `0` is normal time `scale = 1`)
+ * into a linear speed multiplier (`1..0`).
+ */
+export function percentToScale(percent: any, fallbackPercent = 0): number {
+  const n = Number(percent);
+  const p = Number.isFinite(n) ? clamp(n, MIN_PERCENT, MAX_PERCENT) : clamp(fallbackPercent, MIN_PERCENT, MAX_PERCENT);
+  return clamp((100 - p) / 100, 0, 1);
+}
+
+/**
+ * Convert a linear speed multiplier (`scale`) into a slowdown percentage (`0..100`).
+ * `scale = 0` -> `100` (time stopped), `scale = 0.25` -> `75`, `scale >= 1` -> `0`.
+ */
+export function scaleToPercent(scale: any): number {
+  const s = Number(scale);
+  if (!Number.isFinite(s) || s >= 1) return 0;
+  if (s <= 0) return 100;
+  return clamp(Math.round((1 - s) * 10000) / 100, MIN_PERCENT, MAX_PERCENT);
 }
 
 function nowRealMs(): number {
@@ -219,7 +247,7 @@ class TimeDilationController {
   declare _lastTickMs: number;
   declare _tickerRunning: boolean;
   declare _boundTick: () => void;
-  declare _listeners: Set<(scale: number, prevScale: number) => void>;
+  declare _listeners: Set<(scale: number, prevScale: number, percent: number, prevPercent: number) => void>;
   declare _timers: Map<number, ScaledTimerEntry>;
   declare _effectTimers: WeakMap<object, Set<ScaledTimerEntry>>;
   declare _nextTimerId: number;
@@ -230,6 +258,8 @@ class TimeDilationController {
   declare _trackedAudioElements: Set<any>;
   declare _audioElementStates: WeakMap<object, TrackedAudioState>;
   declare _exemptObjects: WeakSet<object>;
+  declare _ignoredTokenIds: Set<string>;
+  declare _ignoredVideoScratch: Set<any>;
   declare _affectCamera: boolean;
   declare _affectAudio: boolean;
   declare _tintSprite: any;
@@ -263,6 +293,8 @@ class TimeDilationController {
     this._trackedAudioElements = new Set();
     this._audioElementStates = new WeakMap();
     this._exemptObjects = new WeakSet();
+    this._ignoredTokenIds = new Set();
+    this._ignoredVideoScratch = new Set();
     this._affectCamera = false;
     this._affectAudio = true;
     this._tintSprite = null;
@@ -294,6 +326,16 @@ class TimeDilationController {
 
   get targetScale(): number {
     return this._targetScale;
+  }
+
+  /** Current slowdown percentage (`0..100`, where `100` means time is completely stopped). */
+  get percent(): number {
+    return scaleToPercent(this._scale);
+  }
+
+  /** Target slowdown percentage (`0..100`, where `100` means time is completely stopped). */
+  get targetPercent(): number {
+    return scaleToPercent(this._targetScale);
   }
 
   get isActive(): boolean {
@@ -330,23 +372,30 @@ class TimeDilationController {
     return this._virtualNowMs;
   }
 
-  getLayers(): Array<{ id: string; scale: number; priority: number; affectCamera: boolean }> {
+  getLayers(): Array<{ id: string; scale: number; percent: number; priority: number; affectCamera: boolean }> {
     return [...this._layers.values()].map((l) => ({
       id: l.id,
       scale: l.scale,
+      percent: scaleToPercent(l.scale),
       priority: l.priority,
       affectCamera: l.affectCamera
     }));
   }
 
-  onChange(fn: (scale: number, prevScale: number) => void): () => void {
+  onChange(fn: (scale: number, prevScale: number, percent: number, prevPercent: number) => void): () => void {
     if (typeof fn !== 'function') return () => {};
     this._listeners.add(fn);
     return () => { this._listeners.delete(fn); };
   }
 
   markExempt(target: any, exempt = true): void {
-    if (!target || typeof target !== 'object') return;
+    if (target === null || target === undefined) return;
+    if (typeof target === 'string' || this._looksLikeTokenTarget(target)) {
+      if (exempt) this.ignoreTokens(target, { local: true, broadcast: false });
+      else this.unignoreTokens(target, { local: true, broadcast: false });
+      if (typeof target !== 'object') return;
+    }
+    if (typeof target !== 'object') return;
     if (exempt) {
       this._exemptObjects.add(target);
       // Immediately restore if it is a tracked video element
@@ -363,7 +412,372 @@ class TimeDilationController {
   }
 
   isExempt(target: any): boolean {
-    return Boolean(target && typeof target === 'object' && this._exemptObjects.has(target));
+    if (!target) return false;
+    if (typeof target === 'object' && this._exemptObjects.has(target)) return true;
+    if (this._ignoredTokenIds.size > 0) {
+      if (typeof target === 'string') return this.isTokenIgnored(target);
+      if (typeof target === 'object') {
+        if (this.isTokenIgnored(target)) return true;
+        if (this._isSequencerEffectFromIgnoredToken(target)) return true;
+      }
+    }
+    return false;
+  }
+
+  /* ── Ignored Tokens (Immune to Slow-Mo & Time Stop) ── */
+
+  _looksLikeTokenTarget(target: any): boolean {
+    if (!target || typeof target !== 'object') return false;
+    if (target.document?.documentName === 'Token' || target.documentName === 'Token') return true;
+    if (target.documentName === 'Actor' || typeof target.getActiveTokens === 'function') return true;
+    if (typeof target.id === 'string' && this._isCanvasTokenObject(target)) return true;
+    return false;
+  }
+
+  _isCanvasTokenObject(obj: any): boolean {
+    if (!obj || typeof obj !== 'object') return false;
+    if (obj.document?.documentName === 'Token' || obj.documentName === 'Token') return true;
+    const tokensLayer = (globalThis as any).canvas?.tokens;
+    if (!tokensLayer) return false;
+    if (typeof obj.id === 'string' && typeof tokensLayer.get === 'function' && tokensLayer.get(obj.id) === obj) {
+      return true;
+    }
+    if (obj.layer && obj.layer === tokensLayer) return true;
+    if (Array.isArray(tokensLayer.placeables) && tokensLayer.placeables.includes(obj)) return true;
+    return false;
+  }
+
+  _extractSingleTokenId(raw: any): string | null {
+    if (!raw) return null;
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      if (!s) return null;
+      const m = /(?:^|\.)Token\.([^.]+)$/.exec(s);
+      if (m) return m[1];
+      if (s.includes('.')) return null;
+      return s;
+    }
+    if (typeof raw === 'object') {
+      if (raw.document?.documentName === 'Token' && typeof raw.document.id === 'string' && raw.document.id) {
+        return raw.document.id;
+      }
+      if (raw.documentName === 'Token' && typeof raw.id === 'string' && raw.id) {
+        return raw.id;
+      }
+      if (this._isCanvasTokenObject(raw) && typeof raw.id === 'string' && raw.id) {
+        return raw.id;
+      }
+      if (raw.token && this._isCanvasTokenObject(raw.token) && typeof raw.token.id === 'string') {
+        return raw.token.id;
+      }
+      if (raw.object && this._isCanvasTokenObject(raw.object) && typeof raw.object.id === 'string') {
+        return raw.object.id;
+      }
+      if (typeof raw.id === 'string' && raw.id && !raw.documentName) {
+        return raw.id;
+      }
+      if (typeof raw.document?.id === 'string' && raw.document.id && !raw.document.documentName) {
+        return raw.document.id;
+      }
+    }
+    return null;
+  }
+
+  _resolveTokenIds(input: any): string[] {
+    if (input === null || input === undefined || input === false) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushId = (id: string | null) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    };
+    const visit = (item: any) => {
+      if (item === null || item === undefined || item === false) return;
+      if (Array.isArray(item) || item instanceof Set) {
+        for (const sub of item) visit(sub);
+        return;
+      }
+      if (typeof item === 'object' && (item.documentName === 'Actor' || typeof item.getActiveTokens === 'function')) {
+        try {
+          const active = item.getActiveTokens(true, true);
+          if (Array.isArray(active)) {
+            for (const t of active) pushId(this._extractSingleTokenId(t));
+          }
+        } catch {
+          try {
+            const active = item.getActiveTokens?.();
+            if (Array.isArray(active)) {
+              for (const t of active) pushId(this._extractSingleTokenId(t));
+            }
+          } catch { /* ignore */ }
+        }
+        return;
+      }
+      pushId(this._extractSingleTokenId(item));
+    };
+    visit(input);
+    return out;
+  }
+
+  isTokenIdIgnored(tokenId: any): boolean {
+    return typeof tokenId === 'string' && tokenId.length > 0 && this._ignoredTokenIds.has(tokenId);
+  }
+
+  isTokenIgnored(target: any): boolean {
+    if (!target) return false;
+    if (typeof target === 'object' && this._exemptObjects.has(target)) return true;
+    if (this._ignoredTokenIds.size === 0) return false;
+    if (typeof target === 'string') {
+      if (this._ignoredTokenIds.has(target)) return true;
+      const extracted = this._extractSingleTokenId(target);
+      return Boolean(extracted && this._ignoredTokenIds.has(extracted));
+    }
+    if (typeof target === 'object') {
+      const directId = (typeof target.id === 'string' && target.id)
+        ? target.id
+        : (typeof target.document?.id === 'string' ? target.document.id : null);
+      if (directId && target.documentName !== 'Actor' && this._ignoredTokenIds.has(directId)) {
+        return true;
+      }
+      if (target.token?.id && this._ignoredTokenIds.has(target.token.id)) return true;
+      if (target.object?.id && this._ignoredTokenIds.has(target.object.id)) return true;
+      if (target.documentName === 'Actor' || typeof target.getActiveTokens === 'function') {
+        const ids = this._resolveTokenIds(target);
+        for (let i = 0; i < ids.length; i++) {
+          if (this._ignoredTokenIds.has(ids[i])) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  ignoreToken(token: any, options: any = {}): string[] {
+    return this.ignoreTokens(token, options);
+  }
+
+  ignoreTokens(tokens: any, options: any = {}): string[] {
+    const ids = this._resolveTokenIds(tokens);
+    let changed = false;
+    for (let i = 0; i < ids.length; i++) {
+      if (!this._ignoredTokenIds.has(ids[i])) {
+        this._ignoredTokenIds.add(ids[i]);
+        changed = true;
+      }
+    }
+    if (ids.length > 0 && this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'ignoreTokens',
+        tokenIds: ids
+      });
+    }
+    if (changed) this._onIgnoredTokensChanged();
+    return this.getIgnoredTokenIds();
+  }
+
+  unignoreToken(token: any, options: any = {}): string[] {
+    return this.unignoreTokens(token, options);
+  }
+
+  unignoreTokens(tokens: any, options: any = {}): string[] {
+    const ids = this._resolveTokenIds(tokens);
+    let changed = false;
+    for (let i = 0; i < ids.length; i++) {
+      if (this._ignoredTokenIds.delete(ids[i])) {
+        changed = true;
+      }
+    }
+    if (tokens && typeof tokens === 'object' && !Array.isArray(tokens) && !(tokens instanceof Set)) {
+      this._exemptObjects.delete(tokens);
+    } else if (Array.isArray(tokens) || tokens instanceof Set) {
+      for (const item of tokens) {
+        if (item && typeof item === 'object') this._exemptObjects.delete(item);
+      }
+    }
+    if (ids.length > 0 && this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'unignoreTokens',
+        tokenIds: ids
+      });
+    }
+    if (changed) this._onIgnoredTokensChanged();
+    return this.getIgnoredTokenIds();
+  }
+
+  toggleIgnoreToken(token: any, options: any = {}): boolean {
+    const ids = this._resolveTokenIds(token);
+    if (ids.length === 0) return false;
+    const allIgnored = ids.every((id) => this._ignoredTokenIds.has(id));
+    if (allIgnored) {
+      this.unignoreTokens(ids, options);
+      return false;
+    }
+    this.ignoreTokens(ids, options);
+    return true;
+  }
+
+  setIgnoredTokens(tokens: any, options: any = {}): string[] {
+    const ids = this._resolveTokenIds(tokens);
+    this._ignoredTokenIds.clear();
+    for (let i = 0; i < ids.length; i++) {
+      this._ignoredTokenIds.add(ids[i]);
+    }
+    if (this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'setIgnoredTokens',
+        tokenIds: ids
+      });
+    }
+    this._onIgnoredTokensChanged();
+    return this.getIgnoredTokenIds();
+  }
+
+  clearIgnoredTokens(options: any = {}): string[] {
+    const hadAny = this._ignoredTokenIds.size > 0;
+    this._ignoredTokenIds.clear();
+    if (this._shouldBroadcast(options)) {
+      emitRaw(SOCKET_NS, {
+        senderId: (globalThis as any).game?.user?.id ?? null,
+        action: 'clearIgnoredTokens'
+      });
+    }
+    if (hadAny) this._onIgnoredTokensChanged();
+    return [];
+  }
+
+  getIgnoredTokenIds(): string[] {
+    return [...this._ignoredTokenIds];
+  }
+
+  getIgnoredTokens(): any[] {
+    if (this._ignoredTokenIds.size === 0) return [];
+    const tokensLayer = (globalThis as any).canvas?.tokens;
+    if (!tokensLayer) return [];
+    const result: any[] = [];
+    for (const id of this._ignoredTokenIds) {
+      let tok = typeof tokensLayer.get === 'function' ? tokensLayer.get(id) : null;
+      if (!tok && Array.isArray(tokensLayer.placeables)) {
+        tok = tokensLayer.placeables.find((t: any) => (t?.id ?? t?.document?.id) === id) ?? null;
+      }
+      if (tok) result.push(tok);
+    }
+    return result;
+  }
+
+  getTokenScale(token: any): number {
+    if (this.isTokenIgnored(token)) return 1.0;
+    return this._scale;
+  }
+
+  waitForToken(token: any, ms: number): Promise<void> {
+    if (this.isTokenIgnored(token)) return this.waitReal(ms);
+    return this.wait(ms);
+  }
+
+  _onIgnoredTokensChanged(): void {
+    if (Math.abs(this._scale - 1) > EPSILON) {
+      this._syncAllVideos(this._scale);
+    }
+  }
+
+  _isSequencerEffectFromIgnoredToken(effect: any): boolean {
+    if (!effect || typeof effect !== 'object' || this._ignoredTokenIds.size === 0) return false;
+    const candidates = [effect.source, effect._source, effect.data?.source];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c) continue;
+      if (this.isTokenIgnored(c)) return true;
+    }
+    return false;
+  }
+
+  /* ── CanvasAnimation Token Exemption Helpers ── */
+
+  _resolveCanvasAnimationTokenId(attributes: any, options: any): string | null {
+    const ctx = options?.context;
+    if (ctx && typeof ctx === 'object') {
+      if (this._isCanvasTokenObject(ctx)) {
+        const id = ctx.id ?? ctx.document?.id;
+        if (typeof id === 'string' && id) return id;
+      }
+      if (ctx.token && this._isCanvasTokenObject(ctx.token)) {
+        const id = ctx.token.id ?? ctx.token.document?.id;
+        if (typeof id === 'string' && id) return id;
+      }
+      if (ctx.object && this._isCanvasTokenObject(ctx.object)) {
+        const id = ctx.object.id ?? ctx.object.document?.id;
+        if (typeof id === 'string' && id) return id;
+      }
+    }
+    const name = options?.name;
+    if (typeof name === 'string') {
+      const m = /^Token\.([^.]+)\./.exec(name);
+      if (m) return m[1];
+    }
+    if (Array.isArray(attributes)) {
+      for (let i = 0; i < attributes.length; i++) {
+        const p = attributes[i]?.parent;
+        if (!p || typeof p !== 'object') continue;
+        if (this._isCanvasTokenObject(p)) {
+          const id = p.id ?? p.document?.id;
+          if (typeof id === 'string' && id) return id;
+        }
+        if (p.token && this._isCanvasTokenObject(p.token)) {
+          const id = p.token.id ?? p.token.document?.id;
+          if (typeof id === 'string' && id) return id;
+        }
+        if (p.object && this._isCanvasTokenObject(p.object)) {
+          const id = p.object.id ?? p.object.document?.id;
+          if (typeof id === 'string' && id) return id;
+        }
+      }
+    }
+    return null;
+  }
+
+  _isCanvasAnimationExempt(anim: any): boolean {
+    if (!anim || typeof anim !== 'object') return false;
+    if (this._exemptObjects.has(anim)) return true;
+    if (anim.context && typeof anim.context === 'object' && this._exemptObjects.has(anim.context)) return true;
+    const tokId = anim.__ssTokenId;
+    if (typeof tokId === 'string' && tokId.length > 0) {
+      return this._ignoredTokenIds.has(tokId);
+    }
+    return false;
+  }
+
+  _wrapCanvasAnimationEntry(anim: any, associatedTokenId: string | null, CanvasAnimCls: any, pendingWaitCarryMs = 0): void {
+    if (!anim || typeof anim !== 'object' || anim[CANVAS_ANIM_ENTRY_WRAPPED]) return;
+    if (typeof anim.fn !== 'function') return;
+    anim[CANVAS_ANIM_ENTRY_WRAPPED] = true;
+    anim.__ssTokenId = associatedTokenId;
+    let remainingCarryMs = pendingWaitCarryMs > 0 ? pendingWaitCarryMs : 0;
+    const origFn = anim.fn;
+
+    anim.fn = (delta: number) => {
+      if (this.isActive && this._isCanvasAnimationExempt(anim)) {
+        const tk = CanvasAnimCls?.ticker ?? (globalThis as any).canvas?.app?.ticker;
+        const fpms = Number((globalThis as any).PIXI?.Ticker?.targetFPMS) || 0.06;
+        const maxMs = Number(tk?._maxElapsedMS) > 0 ? Number(tk._maxElapsedMS) : MAX_RAW_DT_MS;
+        const rawElapsed = Number(tk?.elapsedMS);
+        let unscaledMs = Number.isFinite(rawElapsed) && rawElapsed > 0
+          ? clamp(rawElapsed, 0, maxMs)
+          : this._rawDeltaMS;
+        if (remainingCarryMs > 0) {
+          const alreadyApplied = Number(anim.time) || 0;
+          const missing = Math.max(0, remainingCarryMs - alreadyApplied);
+          remainingCarryMs = 0;
+          unscaledMs += missing;
+        }
+        return origFn(unscaledMs * fpms);
+      }
+      remainingCarryMs = 0;
+      return origFn(delta);
+    };
   }
 
   /* ── Scaled Timers ── */
@@ -436,8 +850,42 @@ class TimeDilationController {
 
   /* ── Layer & Ramp Control ── */
 
-  set(scale: number, options: any = {}): Promise<void> {
-    const cleanScale = sanitizeScale(scale, 1);
+  /**
+   * Slow time by any percentage (`0..100`, where `1..99` slows time by `N%`,
+   * `100` stops time completely `scale = 0`, and `0` restores normal `1.0x` time).
+   */
+  setPercent(percent: number, options: any = {}): Promise<void> {
+    const n = Number(percent);
+    const cleanScale = Number.isFinite(n) ? percentToScale(clamp(n, MIN_PERCENT, MAX_PERCENT), 0) : 1.0;
+    const { percent: _ignoredPercent, ...rest } = options ?? {};
+    return this.set(cleanScale, rest);
+  }
+
+  /**
+   * Slow time by `1..100%` (`100` = complete time stop, `1` = 1% slower / `0.99x`).
+   */
+  slowDown(percent = 75, options: any = {}): Promise<void> {
+    const n = Number(percent);
+    const clampedPct = Number.isFinite(n) ? clamp(n, 1, 100) : 75;
+    const { percent: _ignoredPercent, ...rest } = options ?? {};
+    return this.set(percentToScale(clampedPct, 75), rest);
+  }
+
+  slowPercent(percent = 75, options: any = {}): Promise<void> {
+    return this.slowDown(percent, options);
+  }
+
+  set(scaleOrOptions: any, options: any = {}): Promise<void> {
+    let rawScale = scaleOrOptions;
+    if (scaleOrOptions && typeof scaleOrOptions === 'object') {
+      options = scaleOrOptions;
+      rawScale = options.percent !== undefined
+        ? percentToScale(options.percent, 0)
+        : (options.scale ?? 1);
+    } else if ((rawScale === undefined || rawScale === null) && options?.percent !== undefined) {
+      rawScale = percentToScale(options.percent, 0);
+    }
+    const cleanScale = sanitizeScale(rawScale, 1);
     const id = String(options.id ?? 'default');
     const duration = options.duration !== undefined ? Math.max(0, Number(options.duration) || 0) : 260;
     const easingName = typeof options.easing === 'string' ? options.easing : 'easeOutCubic';
@@ -572,7 +1020,10 @@ class TimeDilationController {
     const gen = (this._pulseGen.get(id) ?? 0) + 1;
     this._pulseGen.set(id, gen);
 
-    const to = sanitizeScale(options.to ?? options.scale ?? TIME_PRESETS.BULLET_TIME, TIME_PRESETS.BULLET_TIME);
+    const resolvedTo = options.percent !== undefined
+      ? percentToScale(options.percent, 85)
+      : (options.to ?? options.scale ?? TIME_PRESETS.BULLET_TIME);
+    const to = sanitizeScale(resolvedTo, TIME_PRESETS.BULLET_TIME);
     const enter = Math.max(0, Number(options.enter ?? 140) || 0);
     const hold = Math.max(0, Number(options.hold ?? 500) || 0);
     const exit = Math.max(0, Number(options.exit ?? 280) || 0);
@@ -652,10 +1103,17 @@ class TimeDilationController {
   }
 
   clear(options: any = {}): Promise<void> {
+    if (options?.clearIgnored) {
+      this.clearIgnoredTokens({ local: options.local, broadcast: options.broadcast });
+    }
     return this.reset({ ...options, all: true });
   }
 
-  toggle(scale?: number, options: any = {}): boolean {
+  toggle(scale?: any, options: any = {}): boolean {
+    if (scale && typeof scale === 'object') {
+      options = scale;
+      scale = undefined;
+    }
     const id = String(options.id ?? 'gm-toggle');
     if (this._layers.has(id) || this.isActive) {
       void this.reset({
@@ -665,8 +1123,36 @@ class TimeDilationController {
       });
       return false;
     }
-    const target = scale !== undefined ? sanitizeScale(scale, 0.25) : readToggleScaleSetting();
-    void this.set(target, { ...options, id });
+    let target: number;
+    if (options?.percent !== undefined) {
+      const p = Number(options.percent);
+      target = percentToScale(Number.isFinite(p) ? clamp(p, 1, 100) : 75, 75);
+    } else if (scale !== undefined) {
+      target = sanitizeScale(scale, 0.25);
+    } else {
+      target = readToggleScaleSetting();
+    }
+    const { percent: _ignoredPercent, ...rest } = options ?? {};
+    void this.set(target, { ...rest, id });
+    return true;
+  }
+
+  togglePercent(percent?: number, options: any = {}): boolean {
+    const id = String(options.id ?? 'gm-toggle');
+    if (this._layers.has(id) || this.isActive) {
+      void this.reset({
+        ...options,
+        id: this._layers.has(id) ? id : undefined,
+        all: !this._layers.has(id)
+      });
+      return false;
+    }
+    const n = Number(percent);
+    const pct = percent !== undefined && Number.isFinite(n)
+      ? clamp(n, 1, 100)
+      : readTogglePercentSetting();
+    const { percent: _ignoredPercent, ...rest } = options ?? {};
+    void this.set(percentToScale(pct, 75), { ...rest, id });
     return true;
   }
 
@@ -703,6 +1189,24 @@ class TimeDilationController {
         break;
       case 'reset':
         void this.reset(opts);
+        break;
+      case 'ignoreTokens':
+        if (Array.isArray(payload.tokenIds)) {
+          this.ignoreTokens(payload.tokenIds, { local: true, broadcast: false });
+        }
+        break;
+      case 'unignoreTokens':
+        if (Array.isArray(payload.tokenIds)) {
+          this.unignoreTokens(payload.tokenIds, { local: true, broadcast: false });
+        }
+        break;
+      case 'setIgnoredTokens':
+        if (Array.isArray(payload.tokenIds)) {
+          this.setIgnoredTokens(payload.tokenIds, { local: true, broadcast: false });
+        }
+        break;
+      case 'clearIgnoredTokens':
+        this.clearIgnoredTokens({ local: true, broadcast: false });
         break;
     }
   }
@@ -962,8 +1466,10 @@ class TimeDilationController {
     }
 
     if (Math.abs(clean - prev) > EPSILON && this._listeners.size > 0) {
+      const nextPct = scaleToPercent(clean);
+      const prevPct = scaleToPercent(prev);
       for (const fn of [...this._listeners]) {
-        try { fn(clean, prev); } catch (err) {
+        try { fn(clean, prev, nextPct, prevPct); } catch (err) {
           console.error(`${MODULE_ID} | time.onChange listener failed:`, err);
         }
       }
@@ -989,7 +1495,7 @@ class TimeDilationController {
   }
 
   _applyVideoScale(video: any, scale: number, explicitBaseRate?: number): void {
-    if (!video || this._exemptObjects.has(video)) return;
+    if (!video || this._exemptObjects.has(video) || this._ignoredVideoScratch.has(video)) return;
     let st = this._videoStates.get(video);
     if (!st) {
       const inferred = Number.isFinite(explicitBaseRate) && (explicitBaseRate as number) > 0
@@ -1048,14 +1554,16 @@ class TimeDilationController {
   }
 
   _syncSequencerEffect(effect: any, scale = this._scale): void {
-    if (!effect || effect._ended || effect.destroyed || this._exemptObjects.has(effect)) return;
+    if (!effect || effect._ended || effect.destroyed) return;
+    const exempt = this.isExempt(effect);
     const baseRate = Number(effect.__ssTimeBaseRate ?? effect.data?.playbackRate) || 1;
     effect.__ssTimeBaseRate = baseRate;
 
     const video = this._extractEffectVideo(effect);
     if (video) {
-      if (this._exemptObjects.has(effect)) {
-        this._exemptObjects.add(video);
+      if (exempt) {
+        this._ignoredVideoScratch.add(video);
+        this._restoreSingleVideo(video);
         return;
       }
       if (Math.abs(scale - 1) <= EPSILON) {
@@ -1067,6 +1575,22 @@ class TimeDilationController {
   }
 
   _syncAllVideos(scale: number): void {
+    this._ignoredVideoScratch.clear();
+    const tokens = (globalThis as any).canvas?.tokens?.placeables;
+    if (this._ignoredTokenIds.size > 0 && Array.isArray(tokens)) {
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        const tokId = tok?.id ?? tok?.document?.id;
+        if (tokId && this._ignoredTokenIds.has(tokId)) {
+          const src = tok?.mesh?.texture?.baseTexture?.resource?.source;
+          if (this._isVideoElement(src)) {
+            this._ignoredVideoScratch.add(src);
+            this._restoreSingleVideo(src);
+          }
+        }
+      }
+    }
+
     // 1) All live Sequencer effects (JB2A, Eskie, Showstopper WebM, etc.)
     const seqEffects = (globalThis as any).Sequencer?.EffectManager?.effects;
     if (Array.isArray(seqEffects)) {
@@ -1094,13 +1618,16 @@ class TimeDilationController {
         if (this._isVideoElement(src)) this._applyVideoScale(src, scale);
       }
     }
-    const tokens = (globalThis as any).canvas?.tokens?.placeables;
     if (Array.isArray(tokens)) {
       for (let i = 0; i < tokens.length; i++) {
-        const src = tokens[i]?.mesh?.texture?.baseTexture?.resource?.source;
+        const tok = tokens[i];
+        const tokId = tok?.id ?? tok?.document?.id;
+        if (tokId && this._ignoredTokenIds.has(tokId)) continue;
+        const src = tok?.mesh?.texture?.baseTexture?.resource?.source;
         if (this._isVideoElement(src)) this._applyVideoScale(src, scale);
       }
     }
+    this._ignoredVideoScratch.clear();
   }
 
   /* ── Real-Time Audio Synchronization (WebAudio BufferSource + Foundry Sound + HTMLAudio) ── */
@@ -1392,6 +1919,8 @@ class TimeDilationController {
     }
     this._layers.clear();
     this._pulseGen.clear();
+    this._ignoredTokenIds.clear();
+    this._ignoredVideoScratch.clear();
     this._affectCamera = false;
     this._affectAudio = true;
     this._targetScale = 1.0;
@@ -1552,24 +2081,28 @@ function patchSequencerWaitSection(): void {
 
 export function installAudioBridge(): boolean {
   let installed = false;
-  // 1) Patch Foundry v14 foundry.audio.Sound.prototype._play so every Sound starts at current timeScale immediately
+  // 1) Wrap Foundry v14 foundry.audio.Sound.prototype._play via libWrapper so every Sound starts at current timeScale immediately
   const SoundCls = (globalThis as any).foundry?.audio?.Sound;
-  if (SoundCls?.prototype && !SoundCls.prototype[SOUND_PATCHED]) {
-    const origPlay = SoundCls.prototype._play;
-    if (typeof origPlay === 'function') {
+  if (SoundCls?.prototype && !SoundCls.prototype[SOUND_PATCHED] && typeof (globalThis as any).libWrapper?.register === 'function') {
+    if (typeof SoundCls.prototype._play === 'function') {
       SoundCls.prototype[SOUND_PATCHED] = true;
-      SoundCls.prototype._play = function patchedSoundPlay(...args: any[]) {
-        const res = origPlay.apply(this, args);
-        try {
-          if (this.sourceNode && timeController._isAudioBufferSourceNode(this.sourceNode)) {
-            timeController.trackAudioNode(this.sourceNode);
-          }
-          if (timeController.isActive && timeController.affectAudio) {
-            timeController._syncSoundInstance(this, timeController.scale);
-          }
-        } catch { /* never break Foundry audio playback */ }
-        return res;
-      };
+      (globalThis as any).libWrapper.register(
+        MODULE_ID,
+        'foundry.audio.Sound.prototype._play',
+        function patchedSoundPlay(this: any, wrapped: Function, ...args: any[]) {
+          const res = wrapped.apply(this, args);
+          try {
+            if (this.sourceNode && timeController._isAudioBufferSourceNode(this.sourceNode)) {
+              timeController.trackAudioNode(this.sourceNode);
+            }
+            if (timeController.isActive && timeController.affectAudio) {
+              timeController._syncSoundInstance(this, timeController.scale);
+            }
+          } catch { /* never break Foundry audio playback */ }
+          return res;
+        },
+        'WRAPPER'
+      );
       installed = true;
     }
   }
@@ -1603,33 +2136,114 @@ export function installSequencerBridge(): boolean {
     patchSequencerEffectPrototype(em.effects[0]);
   }
 
-  if (typeof em._playEffect === 'function' && !em[EFFECT_MANAGER_PATCHED]) {
+  if (typeof em._playEffect === 'function' && !em[EFFECT_MANAGER_PATCHED] && typeof (globalThis as any).libWrapper?.register === 'function') {
     em[EFFECT_MANAGER_PATCHED] = true;
-    const origPlayEffect = em._playEffect;
-    em._playEffect = function patchedPlayEffect(...args: any[]) {
-      const result = origPlayEffect.apply(this, args);
-      // `_playEffect` synchronously creates the CanvasEffect and adds it to `em.effects`
-      // before awaiting `_loadFile()`, so we can patch its prototype before the first timer/media runs.
-      try {
-        const list = em.effects;
-        if (Array.isArray(list) && list.length > 0) {
-          const newest = list[list.length - 1];
-          patchSequencerEffectPrototype(newest);
-          if (timeController.isActive) {
-            timeController._syncSequencerEffect(newest);
+    (globalThis as any).libWrapper.register(
+      MODULE_ID,
+      'Sequencer.EffectManager._playEffect',
+      function patchedPlayEffect(this: any, wrapped: Function, ...args: any[]) {
+        const result = wrapped.apply(this, args);
+        // `_playEffect` synchronously creates the CanvasEffect and adds it to `em.effects`
+        // before awaiting `_loadFile()`, so we can patch its prototype before the first timer/media runs.
+        try {
+          const list = em.effects;
+          if (Array.isArray(list) && list.length > 0) {
+            const newest = list[list.length - 1];
+            patchSequencerEffectPrototype(newest);
+            if (timeController.isActive) {
+              timeController._syncSequencerEffect(newest);
+            }
           }
-        }
-      } catch { /* never break Sequencer playback */ }
-      return result;
-    };
+        } catch { /* never break Sequencer playback */ }
+        return result;
+      },
+      'WRAPPER'
+    );
   }
   return true;
+}
+
+/* ─── Foundry v14 CanvasAnimation Bridge (Per-Token Time Ignore) ─── */
+
+export function installCanvasAnimationBridge(): boolean {
+  const CanvasAnimCls = (globalThis as any).foundry?.canvas?.animation?.CanvasAnimation
+    ?? (globalThis as any).CanvasAnimation;
+  if (!CanvasAnimCls || typeof CanvasAnimCls.animate !== 'function') return false;
+
+  // Wrap any animations already in flight before bridge installation
+  if (CanvasAnimCls.animations && typeof CanvasAnimCls.animations === 'object') {
+    for (const key of Reflect.ownKeys(CanvasAnimCls.animations)) {
+      const existing = CanvasAnimCls.animations[key];
+      if (existing && !existing[CANVAS_ANIM_ENTRY_WRAPPED]) {
+        const tokId = timeController._resolveCanvasAnimationTokenId(existing.attributes, existing);
+        const prevFn = existing.fn;
+        timeController._wrapCanvasAnimationEntry(existing, tokId, CanvasAnimCls, 0);
+        if (prevFn && existing.fn !== prevFn && CanvasAnimCls.ticker?.remove && CanvasAnimCls.ticker?.add) {
+          try {
+            CanvasAnimCls.ticker.remove(prevFn, existing.context);
+            CanvasAnimCls.ticker.add(existing.fn, existing.context);
+          } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  if (CanvasAnimCls[CANVAS_ANIM_PATCHED]) return true;
+
+  const ok = registerCanvasAnimationMiddleware((ctx: any, attributes: any, options: any = {}, next: any) => {
+    const resolvedName = options?.name || Symbol('CanvasAnimation');
+    const nextOptions = options?.name ? options : { ...options, name: resolvedName };
+    const associatedTokenId = timeController._resolveCanvasAnimationTokenId(attributes, nextOptions);
+    const hasWait = nextOptions?.wait instanceof Promise;
+    const carryTime = Number(nextOptions?.time) || 0;
+    const isExemptNow = timeController.isActive && (
+      (associatedTokenId !== null && timeController.isTokenIdIgnored(associatedTokenId))
+      || timeController.isExempt(nextOptions?.context)
+    );
+
+    const tk = ctx?.ticker;
+    const needSyncSpeedRestore = isExemptNow
+      && !hasWait
+      && carryTime > 0
+      && tk && typeof tk.speed === 'number' && tk.speed !== 1;
+    const savedSpeed = needSyncSpeedRestore ? tk.speed : 1;
+    if (needSyncSpeedRestore) tk.speed = 1;
+
+    let promise: any;
+    try {
+      promise = next(attributes, nextOptions);
+    } finally {
+      if (needSyncSpeedRestore) tk.speed = savedSpeed;
+    }
+
+    const anim = ctx?.animations?.[resolvedName];
+    if (anim) {
+      const pendingWaitCarryMs = hasWait && carryTime > 0 ? carryTime : 0;
+      timeController._wrapCanvasAnimationEntry(anim, associatedTokenId, ctx ?? CanvasAnimCls, pendingWaitCarryMs);
+    }
+    return promise;
+  });
+
+  if (ok) CanvasAnimCls[CANVAS_ANIM_PATCHED] = true;
+  return ok;
 }
 
 /* ─── Helpers Exported for Showstopper Subsystems ─── */
 
 export function getTimeScale(): number {
   return timeController.scale;
+}
+
+export function getTimePercent(): number {
+  return timeController.percent;
+}
+
+export function isTokenTimeIgnored(token: any): boolean {
+  return timeController.isTokenIgnored(token);
+}
+
+export function getTokenTimeScale(token: any): number {
+  return timeController.getTokenScale(token);
 }
 
 /**
@@ -1663,6 +2277,19 @@ export function getScaledDeltaMS(fallback = 16.6667): number {
 }
 
 /**
+ * Token-aware frame delta in ms: returns unscaled `getRawDeltaMS` when `token` is in the
+ * time-dilation ignore list so ignored tokens animate at full 1.0x speed even during a freeze.
+ */
+export function getTokenScaledDeltaMS(token: any, fallback = 16.6667): number {
+  if (timeController.isTokenIgnored(token)) return getRawDeltaMS(fallback);
+  return getScaledDeltaMS(fallback);
+}
+
+export function waitForToken(token: any, ms: number): Promise<void> {
+  return timeController.waitForToken(token, ms);
+}
+
+/**
  * Camera frame delta in seconds: stays responsive during slow-mo/freeze unless a time layer
  * explicitly sets `affectCamera: true`.
  */
@@ -1675,43 +2302,77 @@ export function getCameraDeltaSec(maxFrameDt = 0.05): number {
 
 /* ─── Settings, Controls & Public API ─── */
 
-function readToggleScaleSetting(): number {
+function readTogglePercentSetting(): number {
   try {
-    const val = (globalThis as any).game?.settings?.get?.(MODULE_ID, SETTING_TOGGLE_SCALE);
-    return sanitizeScale(val, 0.25);
-  } catch {
-    return 0.25;
-  }
+    const pct = (globalThis as any).game?.settings?.get?.(MODULE_ID, SETTING_TOGGLE_PERCENT);
+    const n = Number(pct);
+    if (Number.isFinite(n)) return clamp(n, 1, 100);
+  } catch { /* ignore */ }
+  try {
+    const legacy = (globalThis as any).game?.settings?.get?.(MODULE_ID, SETTING_TOGGLE_SCALE_LEGACY);
+    const n = Number(legacy);
+    if (Number.isFinite(n)) return clamp(scaleToPercent(n) || 75, 1, 100);
+  } catch { /* ignore */ }
+  return 75;
+}
+
+function readToggleScaleSetting(): number {
+  return percentToScale(readTogglePercentSetting(), 75);
 }
 
 export const timeAPI = {
   get scale() { return timeController.scale; },
   get targetScale() { return timeController.targetScale; },
+  get percent() { return timeController.percent; },
+  get targetPercent() { return timeController.targetPercent; },
   get isActive() { return timeController.isActive; },
   get isSlowMo() { return timeController.isSlowMo; },
   get isFrozen() { return timeController.isFrozen; },
   get rawDeltaMS() { return timeController.rawDeltaMS; },
   get scaledDeltaMS() { return timeController.scaledDeltaMS; },
   PRESETS: TIME_PRESETS,
+  percentToScale,
+  scaleToPercent,
   now: () => timeController.now(),
   simNow: () => timeController.simNow(),
-  set: (scale: number, options?: any) => timeController.set(scale, options),
+  set: (scaleOrOptions: any, options?: any) => timeController.set(scaleOrOptions, options),
+  setPercent: (percent: number, options?: any) => timeController.setPercent(percent, options),
+  slowDown: (percent = 75, options?: any) => timeController.slowDown(percent, options),
+  slowPercent: (percent = 75, options?: any) => timeController.slowPercent(percent, options),
   slowMo: (scale = TIME_PRESETS.BULLET_TIME, options?: any) => timeController.slowMo(scale, options),
   freeze: (options?: any) => timeController.freeze(options),
   snap: (peakScale = 2.25, options?: any) => timeController.snap(peakScale, options),
   pulse: (options?: any) => timeController.pulse(options),
   reset: (options?: any) => timeController.reset(options),
   clear: (options?: any) => timeController.clear(options),
-  toggle: (scale?: number, options?: any) => timeController.toggle(scale, options),
+  toggle: (scaleOrOptions?: any, options?: any) => timeController.toggle(scaleOrOptions, options),
+  togglePercent: (percent?: number, options?: any) => timeController.togglePercent(percent, options),
   wait: (ms: number) => timeController.wait(ms),
   waitReal: (ms: number) => timeController.waitReal(ms),
+  waitForToken: (token: any, ms: number) => timeController.waitForToken(token, ms),
   setTimeout: (fn: () => void, ms: number) => timeController.setTimeout(fn, ms),
   clearTimeout: (id: number) => timeController.clearTimeout(id),
-  onChange: (fn: (scale: number, prevScale: number) => void) => timeController.onChange(fn),
+  onChange: (fn: (scale: number, prevScale: number, percent: number, prevPercent: number) => void) => timeController.onChange(fn),
   markExempt: (target: any, exempt = true) => timeController.markExempt(target, exempt),
   isExempt: (target: any) => timeController.isExempt(target),
+  ignoreToken: (token: any, options?: any) => timeController.ignoreToken(token, options),
+  ignoreTokens: (tokens: any, options?: any) => timeController.ignoreTokens(tokens, options),
+  addIgnoredTokens: (tokens: any, options?: any) => timeController.ignoreTokens(tokens, options),
+  unignoreToken: (token: any, options?: any) => timeController.unignoreToken(token, options),
+  unignoreTokens: (tokens: any, options?: any) => timeController.unignoreTokens(tokens, options),
+  removeIgnoredTokens: (tokens: any, options?: any) => timeController.unignoreTokens(tokens, options),
+  toggleIgnoreToken: (token: any, options?: any) => timeController.toggleIgnoreToken(token, options),
+  toggleIgnoredToken: (token: any, options?: any) => timeController.toggleIgnoreToken(token, options),
+  setIgnoredTokens: (tokens: any, options?: any) => timeController.setIgnoredTokens(tokens, options),
+  clearIgnoredTokens: (options?: any) => timeController.clearIgnoredTokens(options),
+  isTokenIgnored: (token: any) => timeController.isTokenIgnored(token),
+  isIgnored: (token: any) => timeController.isTokenIgnored(token),
+  getIgnoredTokenIds: () => timeController.getIgnoredTokenIds(),
+  getIgnoredTokens: () => timeController.getIgnoredTokens(),
+  getTokenScale: (token: any) => timeController.getTokenScale(token),
   getLayers: () => timeController.getLayers(),
   playWarpSfx: (kind: 'enter' | 'exit' = 'enter') => playTimeWarpSfx(kind),
+  installCanvasAnimationBridge,
   installSequencerBridge,
   installAudioBridge
 };
@@ -1721,15 +2382,16 @@ registerRawHandler(SOCKET_NS, (payload) => timeController._handleRemoteMessage(p
 
 if (typeof Hooks !== 'undefined' && typeof Hooks.once === 'function') {
   Hooks.once('init', () => {
+    installCanvasAnimationBridge();
     try {
-      game.settings?.register?.(MODULE_ID, SETTING_TOGGLE_SCALE, {
+      game.settings?.register?.(MODULE_ID, SETTING_TOGGLE_PERCENT, {
         name: 'showstopper.TimeDilation.ScaleSettingName',
         hint: 'showstopper.TimeDilation.ScaleSettingHint',
         scope: 'world',
         config: true,
         type: Number,
-        range: { min: 0, max: 2, step: 0.05 },
-        default: 0.25
+        range: { min: 1, max: 100, step: 1 },
+        default: 75
       });
     } catch { /* ignore in headless tests */ }
 
@@ -1741,7 +2403,7 @@ if (typeof Hooks !== 'undefined' && typeof Hooks.once === 'function') {
         editable: [],
         onDown: () => {
           if (!game.user?.isGM) return false;
-          timeController.toggle(undefined, { duration: 280, style: 'bulletTime', sfx: true });
+          timeController.togglePercent(undefined, { duration: 280, style: 'bulletTime', sfx: true });
           return true;
         }
       });
@@ -1749,12 +2411,24 @@ if (typeof Hooks !== 'undefined' && typeof Hooks.once === 'function') {
   });
 
   Hooks.once('ready', () => {
+    installCanvasAnimationBridge();
     installSequencerBridge();
     installAudioBridge();
   });
 
+  Hooks.on('canvasReady', () => {
+    installCanvasAnimationBridge();
+  });
+
   Hooks.on('sequencerEffectManagerReady', () => {
     installSequencerBridge();
+  });
+
+  Hooks.on('deleteToken', (doc: any) => {
+    const id = doc?.id;
+    if (typeof id === 'string' && id) {
+      timeController._ignoredTokenIds.delete(id);
+    }
   });
 
   Hooks.on('canvasTearDown', () => {

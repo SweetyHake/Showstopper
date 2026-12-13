@@ -8,6 +8,7 @@ import {
   hasAnyRestriction,
   isAnimatedDoor,
   isDoorLightingEnabled,
+  readSingleMeshLiveProgress,
   registerPeekBridge,
   syncDoorPeek
 } from "./door-lighting.mjs";
@@ -48,6 +49,9 @@ const LOCKED_TEST_COOLDOWN_MS = 700;
 
 const RING_HOLD_MS = 750;
 const RING_FADE_MS = 450;
+const NATIVE_RING_HOLD_OPEN_MS = 180;
+const NATIVE_RING_FADE_OPEN_MS = 320;
+const NATIVE_RING_FADE_CLOSE_MS = 180;
 
 const COLOR_PEEK = 0xd0b8a3;
 const COLOR_PASSABLE = 0xff5500;
@@ -78,6 +82,19 @@ interface PeekEntry {
   seq: number;
 }
 
+interface NativeAnimRing {
+  wallId: string;
+  doc: any;
+  wall: any;
+  targetOpen: boolean;
+  animGen: number;
+  pendingMeshes: Set<any>;
+  active: boolean;
+  progress: number;
+  fadeStartAt: number;
+  fadeDurationMs: number;
+}
+
 let _enabled = DEFAULTS.enabled;
 let _requireAlt = DEFAULTS.requireAlt;
 let _patched = false;
@@ -94,6 +111,8 @@ let _localSeq = 0;
 let _lastTickMs = 0;
 
 const _entries = new Map<string, PeekEntry>();
+const _nativeRings = new Map<string, NativeAnimRing>();
+const _handoffMotion = new Map<string, { progress: number; velocity: number; expiresAt: number }>();
 const _remoteSeq = new Map<string, number>();
 const _soundTimers = new Set<any>();
 const _suppressNativeAnimateIds = new Set<string>();
@@ -264,7 +283,8 @@ function applySingleMeshProgress(mesh: any, doc: any, progress: number) {
   // Descending doors keep closed elevation while moving and sink behind scene only when fully open
   if (doc?.animation?.type === "descend") {
     if (p >= 0.999) {
-      mesh._animatedPosition.elevation = 0;
+      const lvlBottom = Number((globalThis as any).canvas?.level?.elevation?.bottom ?? (globalThis as any).canvas?.level?.elevation?.base ?? 0);
+      mesh._animatedPosition.elevation = Number.isFinite(lvlBottom) ? Math.min(0, lvlBottom) : 0;
       mesh._animatedPosition.sort = Infinity;
     } else {
       mesh._animatedPosition.elevation = mesh._closedPosition.elevation;
@@ -282,6 +302,34 @@ function applyDoorMeshesProgress(wall: any, doc: any, progress: number) {
   }
 }
 
+function readLiveMeshProgress(wall: any): number | null {
+  const meshes: any[] = wall?.doorMeshes?.size ? [...wall.doorMeshes] : [];
+  for (const mesh of meshes) {
+    const p = readSingleMeshLiveProgress(mesh);
+    if (p !== null) return p;
+  }
+  return null;
+}
+
+function readNativeAnimProgress(wall: any, targetOpen: boolean, fallback: number): number {
+  const live = readLiveMeshProgress(wall);
+  if (live !== null) return live;
+
+  const CA = foundry.canvas?.animation?.CanvasAnimation
+    ?? (typeof CanvasAnimation !== "undefined" ? CanvasAnimation : null);
+  const anims = CA?.animations;
+  if (anims && wall?.doorMeshes?.size) {
+    for (const mesh of wall.doorMeshes) {
+      const anim = anims[mesh?.animationId];
+      if (anim && anim.duration > 0) {
+        const t = clamp(anim.time / anim.duration, 0, 1);
+        return targetOpen ? t : (1 - t);
+      }
+    }
+  }
+  return fallback;
+}
+
 function estimateCurrentProgress(wall: any, doc: any): number {
   const existing = _entries.get(doc.id);
   if (existing) return existing.current;
@@ -290,29 +338,8 @@ function estimateCurrentProgress(wall: any, doc: any): number {
   if (saved !== null) return saved;
 
   // If the door is mid-flight in a vanilla CanvasAnimation, read its live progress directly
-  const meshes: any[] = wall?.doorMeshes?.size ? [...wall.doorMeshes] : [];
-  for (const mesh of meshes) {
-    if (!mesh || mesh.destroyed || !mesh._animatedPosition || !mesh._closedPosition) continue;
-    if (typeof mesh._getAnimationAttributes !== "function") continue;
-    try {
-      const closedAttrs = mesh._getAnimationAttributes(false) || [];
-      const openAttrs = mesh._getAnimationAttributes(true) || [];
-      for (let i = 0; i < openAttrs.length; i++) {
-        const o = openAttrs[i];
-        if (!o?.parent || !o.attribute || o.attribute === "tint") continue;
-        const c = closedAttrs[i]?.attribute === o.attribute
-          ? closedAttrs[i]
-          : closedAttrs.find((a: any) => a?.attribute === o.attribute);
-        const fromVal = Number(c?.to);
-        const toVal = Number(o.to);
-        const span = toVal - fromVal;
-        if (!Number.isFinite(span) || Math.abs(span) < 1e-4) continue;
-        const curVal = Number(foundry.utils.getProperty(o.parent, o.attribute));
-        if (!Number.isFinite(curVal)) continue;
-        return clamp((curVal - fromVal) / span, 0, 1);
-      }
-    } catch { /* fallback below */ }
-  }
+  const live = readLiveMeshProgress(wall);
+  if (live !== null) return live;
 
   return doc.isOpen ? 1 : 0;
 }
@@ -542,6 +569,8 @@ function playPeekAudio(wall: any, doc: any, mode: "creak" | "close" | "open", op
 /* ─── Entry Management & Ticker ─── */
 
 function getOrCreateEntry(wall: any, doc: any, initialProgress?: number): PeekEntry {
+  // Peek entry takes over ring ownership from any live native click animation
+  _nativeRings.delete(doc.id);
   let entry = _entries.get(doc.id);
   if (!entry) {
     const start = initialProgress !== undefined ? clamp(initialProgress, 0, 1) : estimateCurrentProgress(wall, doc);
@@ -590,9 +619,103 @@ function removeEntry(wallId: string, { clearRing = true } = {}) {
   const entry = _entries.get(wallId);
   if (!entry) return;
   clearEntryTimers(entry);
-  if (clearRing) clearControlRing(entry.wall?.doorControl);
+  if (clearRing && !_nativeRings.has(wallId)) clearControlRing(entry.wall?.doorControl);
   _entries.delete(wallId);
-  if (!_entries.size) detachTicker();
+  if (!_entries.size && !_nativeRings.size) detachTicker();
+}
+
+function removeNativeRing(wallId: string, { clearRing = true } = {}) {
+  const nr = _nativeRings.get(wallId);
+  if (!nr) return;
+  if (clearRing && !_entries.has(wallId)) clearControlRing(nr.wall?.doorControl);
+  _nativeRings.delete(wallId);
+  if (!_entries.size && !_nativeRings.size) detachTicker();
+}
+
+function computeNativeRingHighlight(nr: NativeAnimRing, now: number): number {
+  if (nr.active) return 1;
+  if (nr.fadeStartAt <= 0) return 0;
+  if (now <= nr.fadeStartAt) return 1;
+  const elapsed = now - nr.fadeStartAt;
+  if (elapsed >= nr.fadeDurationMs) {
+    nr.fadeStartAt = 0;
+    return 0;
+  }
+  return 1 - elapsed / nr.fadeDurationMs;
+}
+
+function beginNativeAnimRing(doc: any, wall: any, mesh: any, targetOpen: boolean): number | undefined {
+  if (!doc?.id || !wall || wall.destroyed || !isFeatureActive() || !isAnimatedDoor(doc)) {
+    removeEntry(doc?.id, { clearRing: true });
+    clearControlRing(wall?.doorControl);
+    return undefined;
+  }
+
+  // Hand off smoothly from an existing peek entry without flickering the ring off
+  const prevEntry = _entries.get(doc.id);
+  const handoffProgress = prevEntry ? prevEntry.current : null;
+  if (prevEntry) {
+    removeEntry(doc.id, { clearRing: false });
+  }
+
+  let nr = _nativeRings.get(doc.id);
+  if (!nr) {
+    const startP = handoffProgress ?? readNativeAnimProgress(wall, targetOpen, targetOpen ? 0 : 1);
+    nr = {
+      wallId: doc.id,
+      doc,
+      wall,
+      targetOpen,
+      animGen: 1,
+      pendingMeshes: new Set(),
+      active: true,
+      progress: startP,
+      fadeStartAt: 0,
+      fadeDurationMs: targetOpen ? NATIVE_RING_FADE_OPEN_MS : NATIVE_RING_FADE_CLOSE_MS
+    };
+    _nativeRings.set(doc.id, nr);
+  } else {
+    nr.doc = doc;
+    nr.wall = wall;
+    if (!nr.active || nr.targetOpen !== targetOpen) {
+      nr.animGen++;
+      nr.pendingMeshes.clear();
+      nr.targetOpen = targetOpen;
+      nr.active = true;
+      nr.fadeStartAt = 0;
+      nr.fadeDurationMs = targetOpen ? NATIVE_RING_FADE_OPEN_MS : NATIVE_RING_FADE_CLOSE_MS;
+      nr.progress = handoffProgress ?? readNativeAnimProgress(wall, targetOpen, nr.progress);
+    }
+  }
+
+  if (mesh) nr.pendingMeshes.add(mesh);
+  drawControlRing(wall.doorControl, nr.progress, 1);
+  attachTicker();
+  return nr.animGen;
+}
+
+function settleNativeAnimRing(doc: any, wall: any, mesh: any, targetOpen: boolean, completed: boolean, gen?: number) {
+  const wallId = doc?.id;
+  if (!wallId) return;
+  const nr = _nativeRings.get(wallId);
+  if (!nr) return;
+  if (gen !== undefined && nr.animGen !== gen) return;
+
+  if (mesh) nr.pendingMeshes.delete(mesh);
+  if (nr.pendingMeshes.size > 0) return;
+
+  if (!completed) {
+    // Skipped / interrupted animation with no replacement yet: drop ring unless a peek entry owns it
+    removeNativeRing(wallId, { clearRing: true });
+    return;
+  }
+
+  nr.active = false;
+  nr.progress = targetOpen ? 1 : 0;
+  nr.fadeDurationMs = targetOpen ? NATIVE_RING_FADE_OPEN_MS : NATIVE_RING_FADE_CLOSE_MS;
+  nr.fadeStartAt = nowMs() + (targetOpen ? NATIVE_RING_HOLD_OPEN_MS : 0);
+  drawControlRing((wall ?? nr.wall)?.doorControl, nr.progress, 1);
+  attachTicker();
 }
 
 function attachTicker() {
@@ -622,7 +745,7 @@ function computeRingHighlight(entry: PeekEntry, now: number): number {
 }
 
 function onTickerFrame() {
-  if (!_entries.size || !canvas?.ready) {
+  if ((!_entries.size && !_nativeRings.size) || !canvas?.ready) {
     detachTicker();
     return;
   }
@@ -658,6 +781,10 @@ function onTickerFrame() {
       poseChanged = true;
       entry.settled = false;
       anyActive = true;
+      if (entry.ringActiveUntil > 0) {
+        const hold = entry.target <= BOUNDARY_EPS ? 60 : NATIVE_RING_HOLD_OPEN_MS;
+        entry.ringActiveUntil = Math.max(entry.ringActiveUntil, now + hold);
+      }
     } else if (!entry.settled) {
       entry.current = entry.target;
       poseChanged = true;
@@ -701,6 +828,35 @@ function onTickerFrame() {
         }
         removeEntry(wallId, { clearRing: true });
       }
+    }
+  }
+
+  for (const [wallId, nr] of [..._nativeRings.entries()]) {
+    if (_entries.has(wallId)) {
+      _nativeRings.delete(wallId);
+      continue;
+    }
+    const doc = nr.doc;
+    const wall = nr.wall ?? doc?.object;
+    if (!doc || !wall || wall.destroyed || !isFeatureActive() || !isAnimatedDoor(doc)) {
+      removeNativeRing(wallId, { clearRing: true });
+      continue;
+    }
+    nr.wall = wall;
+
+    if (nr.active) {
+      nr.progress = readNativeAnimProgress(wall, nr.targetOpen, nr.progress);
+      drawControlRing(wall.doorControl, nr.progress, 1);
+      anyActive = true;
+      continue;
+    }
+
+    const hi = computeNativeRingHighlight(nr, now);
+    if (hi > 0) {
+      drawControlRing(wall.doorControl, nr.progress, hi);
+      anyActive = true;
+    } else {
+      removeNativeRing(wallId, { clearRing: true });
     }
   }
 
@@ -937,6 +1093,7 @@ function handleGMCommit(data: any) {
 
 function canControlDoor(control: any): boolean {
   if (!control || control.destroyed || !control.visible || !control.parent) return false;
+  if (control.eventMode === "none") return false;
   const wall = control.wall;
   const doc = wall?.document;
   if (!wall || wall.destroyed || wall.isPreview || !doc?.id) return false;
@@ -1171,12 +1328,15 @@ function installPatches() {
   if (_patched) return;
   _patched = true;
 
+  if (typeof libWrapper?.register !== "function") return;
   const DoorControlCls = foundry.canvas?.containers?.DoorControl;
   if (!DoorControlCls?.prototype) return;
 
-  const hasLibWrapper = typeof libWrapper !== "undefined" && Boolean(game.modules?.get("lib-wrapper")?.active);
-
   const wrapMouseOver = function (this: any, wrapped: Function, event: any) {
+    if (this.eventMode === "none") {
+      if (_hoveredControl === this) _hoveredControl = null;
+      return false;
+    }
     const res = wrapped.call(this, event);
     if (res !== false) {
       if (_hoveredControl !== this) {
@@ -1195,10 +1355,12 @@ function installPatches() {
   };
 
   const wrapGetTexture = function (this: any, wrapped: Function) {
+    const baseTex = wrapped.call(this);
     const doc = this?.wall?.document;
     if (doc?.id && isFeatureActive() && isAnimatedDoor(doc) && doc.ds !== CONST.WALL_DOOR_STATES.LOCKED) {
       const entry = _entries.get(doc.id);
-      const p = entry ? entry.current : readSavedFlag(doc);
+      const nr = !entry ? _nativeRings.get(doc.id) : null;
+      const p = entry ? entry.current : (nr ? nr.progress : readSavedFlag(doc));
       if (p !== null) {
         const icons = CONFIG.controlIcons;
         const getTex = foundry.canvas?.getTexture;
@@ -1211,7 +1373,7 @@ function installPatches() {
         }
       }
     }
-    return wrapped.call(this);
+    return baseTex;
   };
 
   const wrapDraw = async function (this: any, wrapped: Function) {
@@ -1224,13 +1386,21 @@ function installPatches() {
         const hi = entry ? computeRingHighlight(entry, nowMs()) : 0;
         drawControlRing(this, p, hi);
       } else {
-        clearControlRing(this);
+        const nr = _nativeRings.get(doc.id);
+        if (nr) {
+          drawControlRing(this, nr.progress, computeNativeRingHighlight(nr, nowMs()));
+        } else {
+          clearControlRing(this);
+        }
       }
     }
     return res;
   };
 
   const wrapMouseDown = function (this: any, wrapped: Function, event: any) {
+    if (this.eventMode === "none") {
+      return false;
+    }
     if (event?.button !== 0 || !isFeatureActive()) {
       return wrapped.call(this, event);
     }
@@ -1261,8 +1431,13 @@ function installPatches() {
       return true;
     }
 
-    // Document ds will change -> clear local peek state and let native DoorMesh#animate finish from current pose
-    removeEntry(doc.id, { clearRing: true });
+    // Document ds will change -> snapshot peek motion and hand off cleanly to native DoorMesh#animate
+    const activeEntry = _entries.get(doc.id);
+    if (activeEntry) {
+      const vel = activeEntry.settled ? 0 : (activeEntry.target - activeEntry.current) * activeEntry.omega;
+      _handoffMotion.set(doc.id, { progress: activeEntry.current, velocity: vel, expiresAt: nowMs() + 250 });
+    }
+    removeEntry(doc.id, { clearRing: false });
     const hasFlag = doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined;
     if (game.user?.isGM) {
       const data: Record<string, any> = { ds: wantDs };
@@ -1308,22 +1483,13 @@ function installPatches() {
   };
 
   const patchMethod = (name: string, wrapper: Function, type: "WRAPPER" | "MIXED" = "WRAPPER") => {
-    if (hasLibWrapper) {
-      libWrapper.register(MODULE_ID, `foundry.canvas.containers.DoorControl.prototype.${name}`, wrapper, type);
-      return;
-    }
-    const orig = DoorControlCls.prototype[name];
-    if (typeof orig !== "function" || orig.__showstopperDoorPeek) return;
-    const patched: any = function (this: any, ...args: any[]) {
-      return wrapper.call(this, orig, ...args);
-    };
-    patched.__showstopperDoorPeek = true;
-    DoorControlCls.prototype[name] = patched;
+    if (typeof DoorControlCls.prototype[name] !== "function") return;
+    libWrapper.register(MODULE_ID, `foundry.canvas.containers.DoorControl.prototype.${name}`, wrapper, type);
   };
 
   patchMethod("_onMouseOver", wrapMouseOver, "WRAPPER");
   patchMethod("_onMouseOut", wrapMouseOut, "WRAPPER");
-  patchMethod("_getTexture", wrapGetTexture, "MIXED");
+  patchMethod("_getTexture", wrapGetTexture, "WRAPPER");
   patchMethod("draw", wrapDraw, "WRAPPER");
   patchMethod("_onMouseDown", wrapMouseDown, "MIXED");
   patchMethod("_onRightDown", wrapRightDown, "MIXED");
@@ -1355,16 +1521,7 @@ function installPatches() {
       }
     };
 
-    if (hasLibWrapper) {
-      libWrapper.register(MODULE_ID, "foundry.canvas.placeables.Wall.prototype._onUpdate", wrapWallOnUpdate, "WRAPPER");
-    } else if (!WallCls.prototype._onUpdate.__showstopperDoorPeek) {
-      const orig = WallCls.prototype._onUpdate;
-      const patched: any = function (this: any, changed: any, options: any, userId: string) {
-        return wrapWallOnUpdate.call(this, orig, changed, options, userId);
-      };
-      patched.__showstopperDoorPeek = true;
-      WallCls.prototype._onUpdate = patched;
-    }
+    libWrapper.register(MODULE_ID, "foundry.canvas.placeables.Wall.prototype._onUpdate", wrapWallOnUpdate, "WRAPPER");
   }
 }
 
@@ -1386,6 +1543,10 @@ function restoreScenePeekDoors() {
 
 function resetAllPeekVisuals() {
   detachTicker();
+  for (const [wallId, nr] of [..._nativeRings.entries()]) {
+    clearControlRing(nr.wall?.doorControl);
+    _nativeRings.delete(wallId);
+  }
   for (const [wallId, entry] of [..._entries.entries()]) {
     clearEntryTimers(entry);
     const doc = entry.doc;
@@ -1453,6 +1614,22 @@ Hooks.once("init", () => {
 
   registerPeekBridge({
     getProgress: (doc: any) => getEffectiveProgress(doc),
+    getMotionState: (doc: any) => {
+      if (!doc?.id) return null;
+      const entry = _entries.get(doc.id);
+      if (entry) {
+        const velocity = entry.settled ? 0 : (entry.target - entry.current) * entry.omega;
+        return { progress: entry.current, velocity };
+      }
+      const handoff = _handoffMotion.get(doc.id);
+      if (handoff) {
+        if (nowMs() <= handoff.expiresAt) {
+          return { progress: handoff.progress, velocity: handoff.velocity };
+        }
+        _handoffMotion.delete(doc.id);
+      }
+      return null;
+    },
     shouldSuppressAnimate: (doc: any) => _suppressNativeAnimateIds.has(doc.id),
     onMeshInit: (doc: any, wall: any, mesh: any) => {
       if (!isFeatureActive()) return;
@@ -1462,13 +1639,11 @@ Hooks.once("init", () => {
         drawControlRing(wall?.doorControl, p, 0);
       }
     },
-    onMeshAnimate: (doc: any, wall: any, _mesh: any, _targetOpen: boolean) => {
-      const entry = _entries.get(doc.id);
-      if (entry) {
-        removeEntry(doc.id, { clearRing: true });
-      } else {
-        clearControlRing(wall?.doorControl);
-      }
+    onMeshAnimate: (doc: any, wall: any, mesh: any, targetOpen: boolean) => {
+      return beginNativeAnimRing(doc, wall, mesh, targetOpen);
+    },
+    onMeshAnimateSettled: (doc: any, wall: any, mesh: any, targetOpen: boolean, completed: boolean, gen?: number) => {
+      settleNativeAnimRing(doc, wall, mesh, targetOpen, completed, gen);
     },
     onAnimateSkipped: (doc: any, wall: any, _mesh: any, targetOpen: boolean) => {
       // If a prior threshold ds commit kept DoorMesh.#open out of sync with the live pose,
@@ -1554,7 +1729,10 @@ Hooks.on("updateWall", (doc: any, changed: any, options: any) => {
   );
 
   if ("ds" in changed && !isThresholdPeekCommit) {
-    // External door toggle/lock -> drop active peek immediately
+    // External door toggle/lock -> drop active peek immediately (preserve live native ring unless locked)
+    if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED) {
+      removeNativeRing(doc.id, { clearRing: true });
+    }
     removeEntry(doc.id, { clearRing: true });
     if (isPrimaryActiveGM() && doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined) {
       doc.update({ [`flags.${MODULE_ID}.-=${FLAG_KEY}`]: null }, { sound: false, ssDoorPeekCommit: true }).catch(() => {});
@@ -1590,6 +1768,7 @@ Hooks.on("updateWall", (doc: any, changed: any, options: any) => {
 
 Hooks.on("deleteWall", (doc: any) => {
   if (!doc?.id) return;
+  removeNativeRing(doc.id, { clearRing: false });
   removeEntry(doc.id, { clearRing: false });
 });
 
@@ -1599,6 +1778,8 @@ Hooks.on("canvasTearDown", () => {
   clearSoundTimers();
   for (const entry of _entries.values()) clearEntryTimers(entry);
   _entries.clear();
+  _nativeRings.clear();
+  _handoffMotion.clear();
   _remoteSeq.clear();
   _suppressNativeAnimateIds.clear();
   _hoveredControl = null;

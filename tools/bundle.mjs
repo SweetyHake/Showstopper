@@ -23,6 +23,7 @@ const FREE_JS_ENTRIES = [
     './scripts/general/mesh-animator.mjs',
     './scripts/general/cinematic-bars.mjs',
     './scripts/general/drag-preview.mjs',
+    './scripts/general/drag-attack.mjs',
     './scripts/player-portraits.mjs',
     './scripts/animations/attack.mjs',
     './scripts/animations/attack-triggers.mjs',
@@ -46,6 +47,7 @@ const FREE_CSS_ENTRIES = [
     './styles/stats.css',
     './styles/blood.css',
     './styles/boundless-integration.css',
+    './styles/drag-attack.css',
     './styles/smooth-ui.css',
 ];
 

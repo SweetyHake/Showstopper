@@ -109,11 +109,7 @@ const _HF_HCURVE_LUT = (() => {
   for (let i = 0; i <= 256; i++) lut[i] = Math.pow(i / 256, 0.76);
   return lut;
 })();
-// Scratch tables for continuous swept-prism 2.5D snow cliff extrusion & raymarching (zero per-call allocations)
-const _EXT_OFF_X = new Int32Array(24);
-const _EXT_OFF_Y = new Int32Array(24);
-const _EXT_OFF_IDX = new Int32Array(24);
-const _EXT_RAMP = new Float32Array(24);
+// Scratch tables for continuous swept-prism 2.5D snow cliff raymarching (zero per-call allocations)
 const _RAY_DISTS_SCENE = [2, 5, 10, 16, 24, 34, 46, 60, 76, 94, 115, 138];
 const _RAY_DX_INT = new Int32Array(12);
 const _RAY_DY_INT = new Int32Array(12);
@@ -251,7 +247,6 @@ function _isTintedCarveColor(hex: string | undefined, col: { r: number; g: numbe
   );
 }
 
-const _HF_FOOT_MARKS = new Float32Array([2.00, 5.30, 9.65, 14.45]);
 const _HF_SAMPLE_OUT = { hVal: 0, sId: 0, hIdx: 0 };
 
 /**
@@ -290,17 +285,6 @@ function _sfgCreate(w: number, h: number): SparseFloatGrid {
   const tileW = (w + 31) >> 5;
   const tileH = (h + 31) >> 5;
   return { w, h, tileW, tileH, tiles: new Array(tileW * tileH).fill(null), bytes: 0 };
-}
-
-function _sfgSet(g: SparseFloatGrid, x: number, y: number, v: number): void {
-  const tIdx = (y >> 5) * g.tileW + (x >> 5);
-  let tile = g.tiles[tIdx];
-  if (!tile) {
-    tile = new Float32Array(_SFG_TILE_FLOATS);
-    g.tiles[tIdx] = tile;
-    g.bytes += _SFG_TILE_BYTES;
-  }
-  tile[((y & 31) << 5) | (x & 31)] = v;
 }
 
 function _sfgCopyFromDense(
@@ -1162,7 +1146,6 @@ function _hfApplyIncrementalCarves(
   const baseMinGy: number = hfCache.baseMinGy;
   const baseOutW: number = hfCache.baseOutW;
   const baseOutH: number = hfCache.baseOutH;
-  const INV_255 = 1 / 255;
 
   for (let i = 0; i < newCarves.length; i++) {
     const st = newCarves[i];
@@ -2524,7 +2507,6 @@ function _hfStampBlood(
   const bWorldX0 = hiResComposer ? bodyDrawX : (gx0 - 1) * invScale;
   const bWorldY0 = hiResComposer ? bodyDrawY : (gy0 - 1) * invScale;
   const bStepHf = hiResComposer ? (bInvScale * hfScale) : 1;
-  const invBStepHf = 1 / bStepHf;
   const dropCount = BloodAtlas.kindCount('droplet');
 
   for (let i = 0; i < bloodList.length; i++) {
@@ -2612,7 +2594,6 @@ function _hfStampBlood(
       const dvxC = bInvScale * sinR * invCore;
       const duxH = bInvScale * cosR * invHalo;
       const dvxH = bInvScale * sinR * invHalo;
-      const xStartW = wxBlood0 - st.x;
       const stepWick = bInvScale * 1.15;
       const silMax = silS - 1;
       let prevByBlk = -1;
@@ -3337,7 +3318,6 @@ function _hfShadeAndRaymarchHiRes(
   const wxStartSh = worldX0 + (oxMin + outOff + 0.5) * invScale;
   const stepMacro = invScale * 0.42;
   const stepMid = invScale * 0.98;
-  const foot0 = _HF_FOOT_MARKS[0], foot1 = _HF_FOOT_MARKS[1], foot2 = _HF_FOOT_MARKS[2], foot3 = _HF_FOOT_MARKS[3];
   const maxRayDx = maxRaySteps > 0 ? rayDxInt[maxRaySteps - 1] : 0;
   const maxRayDy = maxRaySteps > 0 ? rayDyInt[maxRaySteps - 1] : 0;
   const bxMinRow = Math.max(0, (oxMin + outOff) >> 3);
@@ -3757,10 +3737,8 @@ function _hfShadeAndRaymarch(
   const shdGBase = gpuMultFallback ? 166 : 150;
   const shdBBase = gpuMultFallback ? 196 : 184;
   const sunWarmMul = gpuMultFallback ? 5.5 : 4.5;
-  const rimMul = gpuMultFallback ? 12 : 6;
   const sampleAlb = !hiResComposer && Boolean(albRgb);
   const INV_215 = 1 / 215;
-  const foot0 = _HF_FOOT_MARKS[0], foot1 = _HF_FOOT_MARKS[1], foot2 = _HF_FOOT_MARKS[2], foot3 = _HF_FOOT_MARKS[3];
 
   const maxRayDx = maxRaySteps > 0 ? rayDxInt[maxRaySteps - 1] : 0;
   const maxRayDy = maxRaySteps > 0 ? rayDyInt[maxRaySteps - 1] : 0;
@@ -7733,8 +7711,6 @@ export class BloodRenderer {
     const animated = this._fading.size > 0 && members.some(m => this._fading.has(m.i));
     const hasCarveInChunk = Boolean(chunk?.hasCarve || (this._carveMembers.get(key)?.size ?? 0) > 0);
     const hasSnowInChunk = (this._lowSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0;
-    const hasDeepSnowFast = (this._medSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0;
-    const hasNonSnowFast = (this._nonSnowCounts.get(key) || 0) > 0;
     if (chunk && !this._fullRedraw.has(key) && !animated && !hasCarveInChunk && !hasSnowInChunk && lastId > chunk.maxId) {
       const tail = [];
       for (let i = members.length - 1; i >= 0; i--) {
@@ -7924,7 +7900,6 @@ export class BloodRenderer {
       const cset = this._carveMembers.get(key);
       const hasL1Frost = !_hasRealCanvas2D() && (this._lowSnowCounts.get(key) || 0) > (this._medSnowCounts.get(key) || 0);
       const hasNonSnowInChunk = (this._nonSnowCounts.get(key) || 0) > 0;
-      const hasUnderlay = hasL1Frost || hasNonSnowInChunk;
       // Fast incremental L1-footprint path (real Canvas2D):
       // When ONLY new L1 FOOTPRINT stains arrived (`id > chunk.maxId`) on an already-baked chunk
       // without overlapping any prior FOOTPRINT in their tight bbox `fb`, composite them directly
@@ -10087,7 +10062,6 @@ export class BloodRenderer {
         const cAccTileW = carveAcc.tileW;
         const bAccTiles = bermAcc.tiles;
         const bAccTileW = bermAcc.tileW;
-        const INV_255 = 1 / 255;
 
         for (let i = 0; i < hitCarves!.length; i++) {
           const st = hitCarves![i];

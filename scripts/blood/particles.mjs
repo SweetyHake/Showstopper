@@ -335,6 +335,34 @@ export function stopAllBursts() {
     sprites.fill(null);
     _stopTicker();
 }
+/**
+ * Pre-builds the white droplet atlas, uploads it to the GPU, mounts the
+ * ParticleContainers, and pre-allocates an initial batch of hidden pooled
+ * sprites so the first combat/finisher blood burst incurs zero frame hitch.
+ */
+export function warmupBloodParticles(preallocSprites = 192) {
+    if (!_enabled() || !canvas?.ready || !canvas?.primary)
+        return false;
+    if (!_ensureTexture())
+        return false;
+    try {
+        const bind = canvas?.app?.renderer?.texture?.bind;
+        if (typeof bind === 'function' && baseTex?.baseTexture) {
+            bind.call(canvas.app.renderer.texture, baseTex.baseTexture);
+        }
+    }
+    catch { /* optional GPU upload */ }
+    _ensureContainers();
+    const limit = Math.max(0, Math.min(MAX_PARTICLES, Math.floor(preallocSprites)));
+    for (let i = 0; i < limit; i++) {
+        if (sprites[i])
+            continue;
+        const s = _spriteFor(i);
+        s.visible = false;
+        s.alpha = 0;
+    }
+    return true;
+}
 /** Pool counters for smoke tests and profiling. */
 export function debugStats() {
     return {

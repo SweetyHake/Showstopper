@@ -143,6 +143,13 @@ Hooks.on("canvasTearDown", hideBarsLocal);
 Hooks.once("init", () => {
     registerAPI("cinematicBars", {
         computeAspectBarHeight,
+        warmup() {
+            try {
+                if (typeof document !== "undefined" && document.body)
+                    ensureBars();
+            }
+            catch { /* noop */ }
+        },
         showLocal(duration = 2000, barHeight = null, opts = {}) {
             showBarsLocal({ duration, barHeight, elevated: Boolean(opts?.elevated), aspect: opts?.aspect ?? null });
         },

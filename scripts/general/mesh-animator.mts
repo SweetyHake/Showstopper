@@ -1,7 +1,7 @@
 import { registerAPI } from "../core/runtime.mjs";
 import { registerRawHandler, emitRaw } from "../core/socket-manager.mjs";
 import { CanvasEffect, canvasEffects } from "../core/effect-manager.mjs";
-import { getScaledDeltaMS } from "../core/time-dilation.mjs";
+import { getTokenScaledDeltaMS } from "../core/time-dilation.mjs";
 import { is3DCanvasActive, applyToken3DOffset, resetToken3DOffset, flashToken3D } from "../integrations/levels-3d.mjs";
 
 /* ─── Easing & Offset State ─── */
@@ -217,7 +217,7 @@ function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity =
       effect.complete();
       return;
     }
-    elapsedMs += getScaledDeltaMS(16.6667);
+    elapsedMs += getTokenScaledDeltaMS(token, 16.6667);
     const t = Math.min(1, elapsedMs / dur);
     if (t >= 1) {
       effect.complete();
@@ -374,7 +374,7 @@ function animateMeshLocal(data) {
       mesh.position.y = curCenter.y + offset.y;
     }
 
-    elapsedMs += getScaledDeltaMS(16.6667);
+    elapsedMs += getTokenScaledDeltaMS(token, 16.6667);
     const tNorm = Math.min(elapsedMs / durationMs, 1);
     const eased = tNorm >= 1 ? 1 : ease(tNorm);
     const sinT = tNorm >= 1 ? 0 : Math.sin(Math.PI * tNorm);
@@ -559,7 +559,7 @@ function resetMeshPosition(tokenId, duration = 0, options: any = {}) {
       mesh.position.y = curCenter.y + offset.y;
     }
 
-    elapsedMs += getScaledDeltaMS(16.6667);
+    elapsedMs += getTokenScaledDeltaMS(token, 16.6667);
     const tNorm = Math.min(elapsedMs / duration, 1);
     const eased = tNorm >= 1 ? 1 : ease(tNorm);
     const rem = 1 - eased;

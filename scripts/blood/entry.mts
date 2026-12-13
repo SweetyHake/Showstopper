@@ -12,20 +12,20 @@
 import { MODULE_ID } from '../config.mjs';
 import { registerAPI } from '../core/runtime.mjs';
 import { registerSocketHandler } from '../core/socket-manager.mjs';
-import { BloodStore, readBloodFlag, STAIN, MATERIAL_MAX } from './stains.mjs';
+import { BloodStore, readBloodFlag, STAIN } from './stains.mjs';
 import { BloodRenderer } from './renderer.mjs';
 import { BloodAtlas } from './textures.mjs';
 import { BloodEventHooks, SYSTEM_HP_PATHS, DEFAULT_NO_BLOOD_TYPES, isBloodlessDamage, groundStainDefs } from './events.mjs';
 import { getSnowAdapter, hasSnowAdapter, onSnowAdapter, SNOW_LEVEL, snowLevelToFeet, snowLevelAt, meltSnowAt, blastSnowAt, freezeSnowAt, sweepDoorSnow, burySnowTracksAt } from './snow-bridge.mjs';
 import { registerBloodZoneBehavior } from './zones.mjs';
-import { registerBloodiedOverlay, teardownBloodied, syncBloodiedAll, getTokenBlood, getTokenBloodColor, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
+import { registerBloodiedOverlay, teardownBloodied, getTokenBlood, getTokenBloodColor, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
 import { registerVideoMotionTrack, getVideoMotionStats } from './video-motion.mjs';
 import { RainWashEngine } from './rain-wash.mjs';
 import { clearCorpseImprints } from './corpse.mjs';
 import { BloodBrush } from './brush.mjs';
 import { BloodSettingsApp } from './settings-app.mjs';
 import { wireBloodUndo, patchNativeUndo, resetBloodUndo, pushBloodOp, undoLastBloodOp } from './undo.mjs';
-import { initBloodParticles, stopAllBursts, playBurst, debugStats as particleDebugStats } from './particles.mjs';
+import { initBloodParticles, stopAllBursts, playBurst, spawnBurstLocal, warmupBloodParticles, debugStats as particleDebugStats } from './particles.mjs';
 import { surfaceAt } from './elevation.mjs';
 import { registerTokenColorField, tokenBloodColor, registerCreatureBloodColor, unregisterCreatureBloodColor, getCreatureBloodColors } from './token-color.mjs';
 import { registerBlood3DSource, syncBlood3DFromStore } from '../integrations/levels-3d.mjs';
@@ -585,6 +585,44 @@ function _buildAPI() {
     burst: (payload = {}) => {
       if (!game.user.isGM) { _gmGate(); return; }
       playBurst({ ...payload, sceneId: _store?.sceneId });
+    },
+
+    /** Local deterministic spray burst (for already-broadcast effects like finishers — no socket echo). */
+    burstLocal: (payload = {}) => {
+      spawnBurstLocal({ ...payload, sceneId: _store?.sceneId });
+    },
+
+    /** Pre-warms blood atlas, tinted stain plates, droplet particle texture, and pooled ParticleContainer sprites. */
+    warmup: (preallocSprites = 192) => {
+      try {
+        BloodAtlas.ensure();
+        // Pre-tint primary blood stain plates for the world color (and up to 3 distinct scene token colors)
+        // so the very first combat/finisher splatter hits the hot LRU cache with 0ms Canvas2D baking.
+        const colors = new Set<string>();
+        try {
+          const worldCol = String(game.settings.get(MODULE_ID, 'bloodColor') || '#a51414ff');
+          if (worldCol) colors.add(worldCol);
+        } catch { colors.add('#a51414ff'); }
+        try {
+          const toks = canvas?.tokens?.placeables;
+          if (Array.isArray(toks)) {
+            for (const tok of toks) {
+              if (colors.size >= 4) break;
+              const c = tokenBloodColor(tok);
+              if (c) colors.add(c);
+            }
+          }
+        } catch { /* noop */ }
+        for (const col of colors) {
+          for (const kind of ['splat', 'splash', 'pool', 'droplet', 'smear']) {
+            const cnt = Math.min(3, BloodAtlas.kindCount(kind));
+            for (let i = 0; i < cnt; i++) {
+              BloodAtlas.tinted(kind, i, col, 0);
+            }
+          }
+        }
+      } catch { /* noop */ }
+      return warmupBloodParticles(preallocSprites);
     },
 
     /** Clear only snow from the scene (GM): returns the number of removed stains. */

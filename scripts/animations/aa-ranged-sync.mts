@@ -623,7 +623,7 @@ export function disposeAllRangedSyncSessions() {
   _claimedRemoteEffects = new WeakSet<object>();
 }
 
-function getAAGlobalDelayMs(): number {
+export function getAAGlobalDelayMs(): number {
   try {
     const v = Number(game.settings.get("autoanimations", "globaldelay"));
     return Number.isFinite(v) && v >= 0 ? v : 100;

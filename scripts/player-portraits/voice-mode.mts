@@ -1,5 +1,6 @@
 // AVSettings.AV_MODES.DISABLED (FVTT 14); class is not exported on globalThis.
 const AV_MODE_DISABLED = 0;
+const MODULE_ID = "showstopper";
 
 /** Connection quality values rendered by avclient-livekit (dock dots). */
 const LIVEKIT_QUALITIES = new Set(["excellent", "good", "poor", "lost", "unknown"]);
@@ -46,6 +47,10 @@ const LIVEKIT_QUALITIES = new Set(["excellent", "good", "poor", "lost", "unknown
  */
 export class VoiceModeController {
   declare panel; declare _hooks; declare _destroyed; declare _bootTimers; declare _mutedReal; declare _mutedNudged;
+  declare _peerFilterWrapperId; declare _peerFilterTarget;
+  declare _speakingTapWrapperId; declare _speakingTapTarget;
+  declare _activityTapWrapperId; declare _activityTapTarget;
+  declare _qualityTapWrapperId; declare _qualityTapTarget;
   /** @param {import('./panel.mjs').DiscordVoicePortraits} panel */
   constructor(panel) {
     this.panel = panel;
@@ -56,6 +61,14 @@ export class VoiceModeController {
     this._mutedReal = new Set();
     /** Whether the one-time truthful re-broadcast of our own muted state has run. */
     this._mutedNudged = false;
+    this._peerFilterWrapperId = null;
+    this._peerFilterTarget = null;
+    this._speakingTapWrapperId = null;
+    this._speakingTapTarget = null;
+    this._activityTapWrapperId = null;
+    this._activityTapTarget = null;
+    this._qualityTapWrapperId = null;
+    this._qualityTapTarget = null;
   }
 
   init() {
@@ -323,18 +336,27 @@ export class VoiceModeController {
    */
   _installPeerFilter() {
     const client = game.webrtc?.client;
-    if (!client || client._dvpOrigGetConnectedUsers) return;
-    client._dvpOrigGetConnectedUsers = client.getConnectedUsers;
-    client.getConnectedUsers = () => client._dvpOrigGetConnectedUsers
-      .call(client)
-      .filter((userId) => game.users.get(userId)?.active);
+    if (!client || typeof client.getConnectedUsers !== "function") return;
+    if (this._peerFilterWrapperId != null && this._peerFilterTarget === client) return;
+    if (this._peerFilterWrapperId != null) this._uninstallPeerFilter();
+    if (typeof libWrapper?.register !== "function") return;
+    this._peerFilterWrapperId = libWrapper.register(
+      MODULE_ID,
+      "game.webrtc.client.getConnectedUsers",
+      function (this: any, wrapped: Function, ...args: any[]) {
+        return wrapped.apply(this, args).filter((userId: string) => game.users.get(userId)?.active);
+      },
+      "WRAPPER"
+    );
+    this._peerFilterTarget = client;
   }
 
   _uninstallPeerFilter() {
-    const client = game.webrtc?.client;
-    if (!client?._dvpOrigGetConnectedUsers) return;
-    client.getConnectedUsers = client._dvpOrigGetConnectedUsers;
-    delete client._dvpOrigGetConnectedUsers;
+    if (this._peerFilterWrapperId != null && typeof libWrapper?.unregister === "function") {
+      try { libWrapper.unregister(MODULE_ID, this._peerFilterWrapperId); } catch { /* noop */ }
+    }
+    this._peerFilterWrapperId = null;
+    this._peerFilterTarget = null;
   }
 
   /* -------------------------------------------- */
@@ -348,21 +370,30 @@ export class VoiceModeController {
    */
   _installSpeakingTap() {
     const app = ui.webrtc;
-    if (!app || app._dvpSpeakingTap || typeof app.setUserIsSpeaking !== "function") return;
-    app._dvpOrigSetUserIsSpeaking = app.setUserIsSpeaking;
-    app.setUserIsSpeaking = (userId, speaking) => {
-      app._dvpOrigSetUserIsSpeaking.call(app, userId, speaking);
-      this._onNativeSpeaking(userId, !!speaking);
-    };
-    app._dvpSpeakingTap = true;
+    if (!app || typeof app.setUserIsSpeaking !== "function") return;
+    if (this._speakingTapWrapperId != null && this._speakingTapTarget === app) return;
+    if (this._speakingTapWrapperId != null) this._uninstallSpeakingTap();
+    if (typeof libWrapper?.register !== "function") return;
+    const self = this;
+    this._speakingTapWrapperId = libWrapper.register(
+      MODULE_ID,
+      "ui.webrtc.setUserIsSpeaking",
+      function (this: any, wrapped: Function, userId: string, speaking: boolean) {
+        const res = wrapped.call(this, userId, speaking);
+        self._onNativeSpeaking(userId, !!speaking);
+        return res;
+      },
+      "WRAPPER"
+    );
+    this._speakingTapTarget = app;
   }
 
   _uninstallSpeakingTap() {
-    const app = ui.webrtc;
-    if (!app?._dvpSpeakingTap) return;
-    app.setUserIsSpeaking = app._dvpOrigSetUserIsSpeaking;
-    delete app._dvpOrigSetUserIsSpeaking;
-    delete app._dvpSpeakingTap;
+    if (this._speakingTapWrapperId != null && typeof libWrapper?.unregister === "function") {
+      try { libWrapper.unregister(MODULE_ID, this._speakingTapWrapperId); } catch { /* noop */ }
+    }
+    this._speakingTapWrapperId = null;
+    this._speakingTapTarget = null;
   }
 
   _onNativeSpeaking(userId, speaking) {
@@ -387,22 +418,33 @@ export class VoiceModeController {
    */
   _installActivityTap() {
     const settings = game.webrtc?.settings;
-    if (!settings || settings._dvpOrigHandleUserActivity) return;
-    settings._dvpOrigHandleUserActivity = settings.handleUserActivity;
-    settings.handleUserActivity = (userId, activity) => {
-      // Muted state BEFORE merging: distinguishes the initial session flag
-      // (bogus by construction, see _resolveNativeMuted) from subsequent truthful ones.
-      const wasMuted = settings.activity?.[userId]?.muted;
-      settings._dvpOrigHandleUserActivity.call(settings, userId, activity);
-      this._onNativeActivity(userId, activity, wasMuted === true);
-    };
+    if (!settings || typeof settings.handleUserActivity !== "function") return;
+    if (this._activityTapWrapperId != null && this._activityTapTarget === settings) return;
+    if (this._activityTapWrapperId != null) this._uninstallActivityTap();
+    if (typeof libWrapper?.register !== "function") return;
+    const self = this;
+    this._activityTapWrapperId = libWrapper.register(
+      MODULE_ID,
+      "game.webrtc.settings.handleUserActivity",
+      function (this: any, wrapped: Function, userId: string, activity: any) {
+        // Muted state BEFORE merging: distinguishes the initial session flag
+        // (bogus by construction, see _resolveNativeMuted) from subsequent truthful ones.
+        const wasMuted = this.activity?.[userId]?.muted;
+        const res = wrapped.call(this, userId, activity);
+        self._onNativeActivity(userId, activity, wasMuted === true);
+        return res;
+      },
+      "WRAPPER"
+    );
+    this._activityTapTarget = settings;
   }
 
   _uninstallActivityTap() {
-    const settings = game.webrtc?.settings;
-    if (!settings?._dvpOrigHandleUserActivity) return;
-    settings.handleUserActivity = settings._dvpOrigHandleUserActivity;
-    delete settings._dvpOrigHandleUserActivity;
+    if (this._activityTapWrapperId != null && typeof libWrapper?.unregister === "function") {
+      try { libWrapper.unregister(MODULE_ID, this._activityTapWrapperId); } catch { /* noop */ }
+    }
+    this._activityTapWrapperId = null;
+    this._activityTapTarget = null;
   }
 
   _onNativeActivity(userId, activity, wasMuted) {
@@ -537,19 +579,30 @@ export class VoiceModeController {
    */
   _installQualityTap() {
     const lk = game.webrtc?.client?._liveKitClient;
-    if (!lk || lk._dvpOrigSetQuality || typeof lk.setConnectionQualityIndicator !== "function") return;
-    lk._dvpOrigSetQuality = lk.setConnectionQualityIndicator;
-    lk.setConnectionQualityIndicator = (userId, quality) => {
-      lk._dvpOrigSetQuality.call(lk, userId, quality);
-      this._onNativeQuality(userId, quality);
-    };
+    if (!lk || typeof lk.setConnectionQualityIndicator !== "function") return;
+    if (this._qualityTapWrapperId != null && this._qualityTapTarget === lk) return;
+    if (this._qualityTapWrapperId != null) this._uninstallQualityTap();
+    if (typeof libWrapper?.register !== "function") return;
+    const self = this;
+    this._qualityTapWrapperId = libWrapper.register(
+      MODULE_ID,
+      "game.webrtc.client._liveKitClient.setConnectionQualityIndicator",
+      function (this: any, wrapped: Function, userId: string, quality: any) {
+        const res = wrapped.call(this, userId, quality);
+        self._onNativeQuality(userId, quality);
+        return res;
+      },
+      "WRAPPER"
+    );
+    this._qualityTapTarget = lk;
   }
 
   _uninstallQualityTap() {
-    const lk = game.webrtc?.client?._liveKitClient;
-    if (!lk?._dvpOrigSetQuality) return;
-    lk.setConnectionQualityIndicator = lk._dvpOrigSetQuality;
-    delete lk._dvpOrigSetQuality;
+    if (this._qualityTapWrapperId != null && typeof libWrapper?.unregister === "function") {
+      try { libWrapper.unregister(MODULE_ID, this._qualityTapWrapperId); } catch { /* noop */ }
+    }
+    this._qualityTapWrapperId = null;
+    this._qualityTapTarget = null;
   }
 
   _onNativeQuality(userId, quality) {

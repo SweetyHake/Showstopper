@@ -22,7 +22,7 @@ import { getSocket, registerSocketHandler } from "../core/socket-manager.mjs";
 import { registerAPI } from "../core/runtime.mjs";
 import { getPsfxAudioProfile, playLocalPsfx } from "../core/psfx-audio.mjs";
 import { is3DCanvasActive, shake3DCamera, save3DCameraState, restore3DCameraState, focus3DCameraOnTokens } from "../integrations/levels-3d.mjs";
-import { AAMeleeSyncSession, AARangedSyncSession, clearRangedTimingCache, disposeAllRangedSyncSessions, registerRemoteCueHandlers, waitForExtraTargetAAImpact } from "./aa-ranged-sync.mjs";
+import { AAMeleeSyncSession, AARangedSyncSession, clearRangedTimingCache, disposeAllRangedSyncSessions, registerRemoteCueHandlers, waitForExtraTargetAAImpact, getAAGlobalDelayMs } from "./aa-ranged-sync.mjs";
 import { createCloseDodgeSession, playCloseDodgeGrazeVFX, playCloseDodgeLandingDust, playCloseDodgeReflexVFX, registerCloseDodgeHandlers, resetAllCloseDodgeLayers, simWait } from "./close-dodge.mjs";
 /* -------------------------------------------------------------------------- */
 /* Configuration & Asset Tables                                               */
@@ -179,16 +179,20 @@ export function getCombatPropsAdapter() {
 export function hasCombatPropsAdapter() {
     return Boolean(_combatPropsAdapter);
 }
-export function isAutoFinisherEnabled(settings) {
+export function resolveAutoFinisherMode(settings) {
     const mode = settings?.autoFinisherMode;
     if (mode === "off")
-        return false;
+        return "off";
+    if (mode === "always")
+        return "always";
+    if (mode === "smart")
+        return "smart";
     if (mode === "auto" || mode === "prompt")
-        return true;
-    return settings?.autoFinisher !== false;
+        return "smart";
+    return settings?.autoFinisher === false ? "off" : "smart";
 }
-export function resolveAutoFinisherMode(settings) {
-    return isAutoFinisherEnabled(settings) ? "auto" : "off";
+export function isAutoFinisherEnabled(settings) {
+    return resolveAutoFinisherMode(settings) !== "off";
 }
 export async function waitAttackQueue(tokenId, maxWaitMs = 1600) {
     if (!tokenId)
@@ -298,15 +302,6 @@ export function aaDefersAttackToDamage(activity, settings = getAnimSettings(), {
         return false;
     const parts = activity?.damage?.parts;
     return Array.isArray(parts) ? parts.length > 0 : (parts?.size ?? 0) > 0;
-}
-function getAAGlobalDelayMs() {
-    try {
-        const v = Number(game.settings.get("autoanimations", "globaldelay"));
-        return Number.isFinite(v) && v >= 0 ? v : 100;
-    }
-    catch {
-        return 100;
-    }
 }
 let _aaTicketSeq = 0;
 const _pendingAATickets = [];
@@ -5471,9 +5466,9 @@ async function animateRangedOrSpellBolt(token1, token2, pos, animDuration, attac
         const preWait = Math.max(0, flightMs - (isCloseDodge ? 115 : 90));
         await sleep(preWait);
         playMissSound(ctx);
-        const boomTask = simWait(isCloseDodge ? 115 : 90).then(() => scheduleBoomerangReturn());
+        const boomTask = simWait(isCloseDodge ? 115 : 90, ctx?.attacker).then(() => scheduleBoomerangReturn());
         const propImpactTask = propPlan
-            ? simWait(Math.max(0, flightMs - preWait)).then(() => {
+            ? simWait(Math.max(0, flightMs - preWait), ctx?.attacker).then(() => {
                 propPlan.execute();
                 playPropBreakSound(ctx, ctx.damageType);
                 shakeForEveryone(200, 16, ctx);
@@ -5720,7 +5715,7 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
     if (isMissLike) {
         if (wallHits.length) {
             const firstRicDelay = Math.min(...wallHits.map((w) => w.delayMs));
-            void simWait(firstRicDelay).then(() => playGunRicochetSound(ctx));
+            void simWait(firstRicDelay, ctx?.attacker).then(() => playGunRicochetSound(ctx));
         }
         if (sync) {
             const dodgeEv = await sync.waitForMissDodge();
@@ -5751,7 +5746,7 @@ async function animateFirearmShot(token1, token2, pos, animDuration, attackState
         if (!wallHits.length && !propPlan)
             playGunMissSound(ctx);
         const propImpactTask = propPlan
-            ? simWait(Math.max(0, impactMs - preWait)).then(() => {
+            ? simWait(Math.max(0, impactMs - preWait), ctx?.attacker).then(() => {
                 propPlan.execute();
                 playPropBreakSound(ctx, ctx.damageType);
                 playGunImpactVFX({ ...pos, c2: toPt }, ctx, false);
@@ -6394,7 +6389,7 @@ async function runAttackChoreography({ attacker, target, extraTargets = [], pos,
                 return hasMoreQueued();
             }
         };
-        if (settings.enableBars !== false) {
+        if (settings.enableBars === true) {
             showstopper.cinematicBars?.show(envelopeMs, null, { aspect: 2.39 });
         }
         const camTokens = extraTargets?.length ? [token1, token2, ...extraTargets.map((e) => e.target)] : [token1, token2];
@@ -6539,10 +6534,23 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         <p class="field-hint">${hint}</p>
       </div>`;
     }
+    _selectRow(key, value, options, label, hint, extraClass = "") {
+        const optsHtml = options
+            .map((o) => `<option value="${o.value}" ${o.value === value ? "selected" : ""}>${o.label}</option>`)
+            .join("");
+        return `
+      <div class="form-group ${extraClass}" data-field-type="select">
+        <label>${label}</label>
+        <div class="form-fields">
+          <select name="${key}">${optsHtml}</select>
+        </div>
+        <p class="field-hint">${hint}</p>
+      </div>`;
+    }
     async _renderHTML() {
         const settings = game.settings.get("showstopper", "sAnimSettings");
         const L = (key) => game.i18n.localize(`showstopper.sanim.${key}`);
-        const autoFinisherEnabled = isAutoFinisherEnabled(settings);
+        const autoFinisherMode = resolveAutoFinisherMode(settings);
         const propsAvailable = hasCombatPropsAdapter();
         const propEnabled = settings.enablePropDestruction !== false;
         const propChance = Math.max(5, Math.min(100, Number(settings.propDestructionChance ?? 40) || 40));
@@ -6565,7 +6573,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
       </fieldset>
       <fieldset class="settings-fieldset">
         <legend><i class="fas fa-video" aria-hidden="true"></i> ${L("scene.legend")}</legend>
-        ${this._checkboxRow("enableBars", settings.enableBars !== false, L("bars.label"), L("bars.hint"))}
+        ${this._checkboxRow("enableBars", settings.enableBars === true, L("bars.label"), L("bars.hint"))}
         ${this._checkboxRow("enableDarken", settings.enableDarken !== false, L("darken.label"), L("darken.hint"))}
         ${this._checkboxRow("enableAutoPan", settings.enableAutoPan !== false, L("autoPan.label"), L("autoPan.hint"))}
         ${this._checkboxRow("gmIgnoreCamera", settings.gmIgnoreCamera, L("gmIgnoreCamera.label"), L("gmIgnoreCamera.hint"))}
@@ -6576,7 +6584,11 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
         <legend><i class="fas fa-plug" aria-hidden="true"></i> ${L("integrations.legend")}</legend>
         ${this._checkboxRow("midiTrigger", settings.midiTrigger !== false, L("midiTrigger.label"), L("midiTrigger.hint"))}
         ${this._checkboxRow("aaSync", settings.aaSync !== false, L("aaSync.label"), L("aaSync.hint"))}
-        ${_autoFinisherAvailable ? this._checkboxRow("autoFinisher", autoFinisherEnabled, L("autoFinisher.label"), L("autoFinisher.hint")) : ""}
+        ${_autoFinisherAvailable ? this._selectRow("autoFinisherMode", autoFinisherMode, [
+            { value: "off", label: L("autoFinisher.modes.off") },
+            { value: "smart", label: L("autoFinisher.modes.smart") },
+            { value: "always", label: L("autoFinisher.modes.always") }
+        ], L("autoFinisher.label"), L("autoFinisher.hint")) : ""}
       </fieldset>
       </div>
       <footer class="form-footer">
@@ -6617,8 +6629,7 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
                 "gmIgnoreCamera",
                 "enablePropDestruction",
                 "midiTrigger",
-                "aaSync",
-                "autoFinisher"
+                "aaSync"
             ]) {
                 const input = html.querySelector(`input[name="${key}"]`);
                 if (input)
@@ -6628,7 +6639,11 @@ class sweetyAnimationsMenu extends foundry.applications.api.ApplicationV2 {
                 setting.propDestructionChance = Math.max(5, Math.min(100, Number(propRange.value) || 40));
             }
             if (_autoFinisherAvailable) {
-                setting.autoFinisherMode = setting.autoFinisher ? "auto" : "off";
+                const modeSelect = html.querySelector('select[name="autoFinisherMode"]');
+                const rawMode = String(modeSelect?.value ?? "smart");
+                const resolvedMode = (rawMode === "off" || rawMode === "always" || rawMode === "smart") ? rawMode : "smart";
+                setting.autoFinisherMode = resolvedMode;
+                setting.autoFinisher = resolvedMode !== "off";
                 delete setting.autoFinisherPromptGM;
             }
             game.settings.set("showstopper", "sAnimSettings", setting);
@@ -6667,7 +6682,7 @@ Hooks.once("init", () => {
             enableCrit: true,
             enableCloseDodge: true,
             combatOnly: false,
-            enableBars: true,
+            enableBars: false,
             enableDarken: true,
             enableAutoPan: true,
             gmIgnoreCamera: false,
@@ -6676,7 +6691,7 @@ Hooks.once("init", () => {
             midiTrigger: true,
             aaSync: true,
             autoFinisher: true,
-            autoFinisherMode: "auto"
+            autoFinisherMode: "smart"
         }
     });
     registerSocketHandler("panToFitTokens", panToFitTokensLocal);

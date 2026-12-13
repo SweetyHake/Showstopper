@@ -44,7 +44,7 @@ function resolveTokenImage(tokenData, actor = null) {
 }
 
 export class DragPreviewManager {
-  declare panel; declare draggedActor; declare dragGhost; declare _pendingWildcard; declare _pendingWildcardName; declare _pendingHeroBox; declare _pendingHeroBoxName; declare _wildcardExpireTimer; declare _dropPreviewCtx; declare _dropPreviewStarting; declare _dropPreviewPromise; declare _dragCanvasRect; declare _lastSnapped; declare _lastDragCoords; declare _activeDragController; declare _nativeDragAC; declare _nativeDragUUID; declare _nativeDragActor; declare _suppressNativeDragImage; declare _dragImagePatched; declare _origCreateDragImage; declare _wildcardPatched; declare _origGetTokenDocument; declare _heroBoxPatched; declare _heroBoxSvc; declare _origApplyRandomTokenImage; declare _dragImageEl;
+  declare panel; declare draggedActor; declare dragGhost; declare _pendingWildcard; declare _pendingWildcardName; declare _pendingHeroBox; declare _pendingHeroBoxName; declare _wildcardExpireTimer; declare _dropPreviewCtx; declare _dropPreviewStarting; declare _dropPreviewPromise; declare _dragCanvasRect; declare _lastSnapped; declare _lastDragCoords; declare _activeDragController; declare _nativeDragAC; declare _nativeDragUUID; declare _nativeDragActor; declare _suppressNativeDragImage; declare _dragImagePatched; declare _dragImageWrapperId; declare _wildcardPatched; declare _wildcardWrapperId; declare _bypassWildcardSync; declare _heroBoxPatched; declare _heroBoxSvc; declare _origApplyRandomTokenImage; declare _dragImageEl;
   constructor(panel = null) {
     this.panel = panel;
     this.draggedActor = null;
@@ -66,9 +66,10 @@ export class DragPreviewManager {
     this._nativeDragActor = null;
     this._suppressNativeDragImage = false;
     this._dragImagePatched = false;
-    this._origCreateDragImage = null;
+    this._dragImageWrapperId = null;
     this._wildcardPatched = false;
-    this._origGetTokenDocument = null;
+    this._wildcardWrapperId = null;
+    this._bypassWildcardSync = false;
     this._heroBoxPatched = false;
     this._heroBoxSvc = null;
     this._origApplyRandomTokenImage = null;
@@ -301,9 +302,13 @@ export class DragPreviewManager {
       // Calling the patched method would consume `_pendingWildcard` and lock the preview
       // onto a single variant forever. Calling the original re-rolls on EVERY drag —
       // preserving randomization while pinning the rolled variant below for the drop.
-      const orig = this._origGetTokenDocument;
       const docOpts = canvas.scene ? { parent: canvas.scene } : undefined;
-      tokenData = orig ? await orig.call(character, {}, docOpts) : await character.getTokenDocument({}, docOpts);
+      this._bypassWildcardSync = true;
+      try {
+        tokenData = await character.getTokenDocument({}, docOpts);
+      } finally {
+        this._bypassWildcardSync = false;
+      }
       // For compendium documents, `tokenData.actor` is `null` (not in `game.actors`):
       // attach the source actor so system size scaling (dnd5e Small = 0.8) and ring
       // flags/effects (Multiple Rings) resolve accurately.
@@ -732,22 +737,29 @@ export class DragPreviewManager {
    */
   _patchDragImageFactory() {
     if (this._dragImagePatched) return;
+    if (typeof libWrapper?.register !== "function") return;
     const impl = foundry.applications?.ux?.DragDrop?.implementation;
     if (typeof impl?.createDragImage !== "function") return;
+    this._dragImageWrapperId = libWrapper.register(
+      MODULE_ID,
+      "foundry.applications.ux.DragDrop.implementation.createDragImage",
+      (wrapped, ...args) => {
+        const res = wrapped(...args);
+        if (this._suppressNativeDragImage) return this._ensureDragImageEl();
+        return res;
+      },
+      "WRAPPER"
+    );
     this._dragImagePatched = true;
-    this._origCreateDragImage = impl.createDragImage;
-    impl.createDragImage = (...args) => {
-      if (this._suppressNativeDragImage) return this._ensureDragImageEl();
-      return this._origCreateDragImage.apply(impl, args);
-    };
   }
 
   _unpatchDragImageFactory() {
     if (!this._dragImagePatched) return;
-    const impl = foundry.applications?.ux?.DragDrop?.implementation;
-    if (impl && this._origCreateDragImage) impl.createDragImage = this._origCreateDragImage;
+    if (this._dragImageWrapperId != null && typeof libWrapper?.unregister === "function") {
+      libWrapper.unregister(MODULE_ID, this._dragImageWrapperId);
+    }
+    this._dragImageWrapperId = null;
     this._dragImagePatched = false;
-    this._origCreateDragImage = null;
   }
 
   /**
@@ -763,40 +775,47 @@ export class DragPreviewManager {
    */
   _installWildcardSync() {
     if (this._wildcardPatched) return;
+    if (typeof libWrapper?.register !== "function") return;
     const ActorCls = CONFIG.Actor?.documentClass;
     if (typeof ActorCls?.prototype?.getTokenDocument !== "function") return;
-    this._wildcardPatched = true;
-    this._origGetTokenDocument = ActorCls.prototype.getTokenDocument;
     const self = this;
-    ActorCls.prototype.getTokenDocument = async function (data: any = {}, options = {}) {
-      const isHeroBoxRandom = this?.flags?.["cs-hero-box"]?.tokenCriteria?.mode === "random";
-      if (this instanceof ActorCls && ((this.prototypeToken?.randomImg && !data.texture?.src) || isHeroBoxRandom)) {
-        // Fast drop: the drop handler can reach `getTokenDocument` BEFORE the async preview
-        // finishes recording its rolled variant. Await the preview promise (with a timeout
-        // so a stalled preview can never block token placement).
-        if (self._dropPreviewPromise) {
-          await Promise.race([
-            self._dropPreviewPromise.catch(() => {}),
-            new Promise(resolve => setTimeout(resolve, 1500))
-          ]);
+    this._wildcardWrapperId = libWrapper.register(
+      MODULE_ID,
+      "CONFIG.Actor.documentClass.prototype.getTokenDocument",
+      async function (wrapped, data: any = {}, options = {}) {
+        if (self._bypassWildcardSync) {
+          return wrapped.call(this, data, options);
         }
-        if (this.prototypeToken?.randomImg && !data.texture?.src) {
-          const forced = self._consumeWildcard(this);
-          if (forced) data = { ...data, texture: { ...(data.texture ?? {}), src: forced } };
+        const isHeroBoxRandom = this?.flags?.["cs-hero-box"]?.tokenCriteria?.mode === "random";
+        if (this instanceof ActorCls && ((this.prototypeToken?.randomImg && !data.texture?.src) || isHeroBoxRandom)) {
+          // Fast drop: the drop handler can reach `getTokenDocument` BEFORE the async preview
+          // finishes recording its rolled variant. Await the preview promise (with a timeout
+          // so a stalled preview can never block token placement).
+          if (self._dropPreviewPromise) {
+            await Promise.race([
+              self._dropPreviewPromise.catch(() => {}),
+              new Promise(resolve => setTimeout(resolve, 1500))
+            ]);
+          }
+          if (this.prototypeToken?.randomImg && !data.texture?.src) {
+            const forced = self._consumeWildcard(this);
+            if (forced) data = { ...data, texture: { ...(data.texture ?? {}), src: forced } };
+          }
         }
-      }
-      return self._origGetTokenDocument.call(this, data, options);
-    };
+        return wrapped.call(this, data, options);
+      },
+      "WRAPPER"
+    );
+    this._wildcardPatched = true;
   }
 
   _uninstallWildcardSync() {
     if (!this._wildcardPatched) return;
-    const ActorCls = CONFIG.Actor?.documentClass;
-    if (ActorCls && this._origGetTokenDocument) {
-      ActorCls.prototype.getTokenDocument = this._origGetTokenDocument;
+    if (this._wildcardWrapperId != null && typeof libWrapper?.unregister === "function") {
+      libWrapper.unregister(MODULE_ID, this._wildcardWrapperId);
     }
+    this._wildcardWrapperId = null;
     this._wildcardPatched = false;
-    this._origGetTokenDocument = null;
   }
 
   /**

@@ -850,27 +850,6 @@ function clipSnowCellRadius(ctx, cx = 128, cy = 128) {
     ctx.fillRect(0, 0, 256, 256);
     ctx.restore();
 }
-/**
- * Ragged sheets and granular crust patches
- * inside the body of a snowbank.
- */
-function snowDrift(ctx, rng, cx, cy, radius, n) {
-    ctx.fillStyle = '#ffffff';
-    const patches = Math.max(10, (n * 0.90) | 0);
-    for (let i = 0; i < patches; i++) {
-        const a = rng.angle();
-        const d = radius * (0.15 + 0.62 * Math.sqrt(rng.next()));
-        const wx = cx + Math.cos(a) * d;
-        const wy = cy + Math.sin(a) * d;
-        const pr = rng.range(5.5, 13.5);
-        const wob = makeWobble(rng, [[2, 0.14], [3, 0.11], [5, 0.07]]);
-        ctx.globalAlpha = rng.range(0.38, 0.65);
-        ctx.beginPath();
-        blobSubpath(ctx, wx, wy, pr, wob, { points: 28, jitter: 0.02, jitRng: rng });
-        ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-}
 /** Cluster of small crisp snow clumps. */
 function snowClump(ctx, rng, x, y, spread, n) {
     ctx.fillStyle = '#ffffff';
@@ -884,31 +863,6 @@ function snowClump(ctx, rng, x, y, spread, n) {
     }
     ctx.fill();
     ctx.globalAlpha = 1;
-}
-/**
- * Crystalline snow pellets and powder:
- * crisp, high-contrast firn grains along the transition rim and inside the sheet.
- */
-function snowPowder(ctx, rng, cx, cy, radius, n) {
-    const nAng = makeNoise(rng, [[2, 0.16], [3, 0.12], [5, 0.08]]);
-    const grainCount = Math.max(640, (n * 3.2) | 0);
-    const pts = [];
-    for (let i = 0; i < grainCount; i++) {
-        const phi = rng.angle();
-        const u = Math.pow(rng.next(), 0.58);
-        const d = radius * u * (0.92 + nAng(phi) * 0.06);
-        const rimWeight = 0.50 + 0.50 * Math.sin(Math.min(1, Math.max(0, (u - 0.15) / 0.85)) * Math.PI);
-        const dens = Math.max(0.35, rimWeight * (0.76 + nAng(phi) * 0.30));
-        if (rng.next() > dens * 1.35)
-            continue;
-        pts.push({
-            x: cx + Math.cos(phi) * d + gauss(rng) * 0.8,
-            y: cy + Math.sin(phi) * d + gauss(rng) * 0.8,
-            r: 0.55 + rng.next() * 1.20 * (0.55 + dens * 0.45),
-            a: Math.min(0.98, 0.58 + dens * 0.42 * (0.70 + rng.next() * 0.30))
-        });
-    }
-    drawGrain(ctx, pts);
 }
 /** Sparkles: crisp ice crystals and frost glints atop the snow crust. */
 function snowSparkle(ctx, rng, cx, cy, radius, n) {
