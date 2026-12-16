@@ -113,7 +113,8 @@ export const EASINGS = Object.freeze({
  * `new ActorDelta() -> prepareData()`) re-enters the `delta` getter infinitely.
  */
 export function getTokenActorSafe(token, { allowBaseFallback = false } = {}) {
-    const doc = token?.document ?? token;
+    const isDoc = token?.documentName === "Token";
+    const doc = isDoc ? token : (token?.document ?? token);
     if (!doc)
         return null;
     if (doc.isLazyDelta) {
@@ -121,5 +122,5 @@ export function getTokenActorSafe(token, { allowBaseFallback = false } = {}) {
             return null;
         return doc.baseActor ?? globalThis.game?.actors?.get?.(doc.actorId) ?? null;
     }
-    return token?.actor ?? doc.actor ?? null;
+    return (isDoc ? doc.actor : (token?.actor ?? doc.actor)) ?? null;
 }

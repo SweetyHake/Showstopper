@@ -203,7 +203,7 @@ export function isTokenInLevelChangeRegion(tokenOrDoc, positionOverride) {
     if (!tokenOrDoc)
         return false;
     try {
-        const doc = tokenOrDoc.document ?? tokenOrDoc;
+        const doc = tokenOrDoc.documentName === 'Token' ? tokenOrDoc : (tokenOrDoc.document ?? tokenOrDoc);
         const baseSrc = doc?._source ?? doc;
         const hasCustomPos = Boolean(positionOverride &&
             positionOverride !== baseSrc &&
@@ -472,7 +472,7 @@ function _getRideableApi() {
 function _getRideableFlags(tokenOrDoc) {
     if (!_isRideableModuleActive())
         return null;
-    const doc = tokenOrDoc?.document ?? tokenOrDoc;
+    const doc = tokenOrDoc?.documentName === 'Token' ? tokenOrDoc : (tokenOrDoc?.document ?? tokenOrDoc);
     if (!doc)
         return null;
     return doc.flags?.[RIDEABLE_MODULE_ID] ?? doc._source?.flags?.[RIDEABLE_MODULE_ID] ?? null;
@@ -532,7 +532,7 @@ export function isRideableInsideMovementAllowed(mountDoc) {
 export function getRideableMountDoc(tokenOrDoc) {
     if (!isRideableRider(tokenOrDoc))
         return null;
-    const doc = tokenOrDoc?.document ?? tokenOrDoc;
+    const doc = tokenOrDoc?.documentName === 'Token' ? tokenOrDoc : (tokenOrDoc?.document ?? tokenOrDoc);
     if (!doc)
         return null;
     const riderId = doc.id ?? null;
@@ -822,6 +822,7 @@ export function invalidateSupportingSurfaces() {
     _surfaceWorldVersion = (_surfaceWorldVersion + 1) | 0;
     _sceneMoveSurfacesCacheScene = null;
     _sceneMoveSurfacesCacheVer = -1;
+    _lastPanDofScale = NaN;
     return _surfaceWorldVersion;
 }
 /**
@@ -1003,7 +1004,7 @@ function _resolveRestingLevelForElevation(scene, elevation, candidateLevelIds, c
  *  3) Other tokens (`canvas.tokens.placeables`) at their upper face (`other.elevation + getTokenVerticalHeightFt(other)`).
  */
 export function resolveSupportingSurface(tokenOrDoc, positionOverride, origSceneFn, { ignoreTokens = false } = {}) {
-    const doc = tokenOrDoc?.document ?? tokenOrDoc;
+    const doc = tokenOrDoc?.documentName === 'Token' ? tokenOrDoc : (tokenOrDoc?.document ?? tokenOrDoc);
     if (!doc)
         return null;
     const baseSrc = doc._source ?? doc;
@@ -1461,6 +1462,10 @@ function _isSupportedAtElevation(token, elev, xOverride, yOverride, levelOverrid
     const e = Number(elev);
     if (!Number.isFinite(e))
         return false;
+    if (xOverride === undefined && yOverride === undefined) {
+        const surfElev = getTokenSupportElevation(token, e, { levelOverride });
+        return Number.isFinite(surfElev) && surfElev >= e - 0.05;
+    }
     const doc = token?.document ?? token;
     const basePos = doc?._source ?? doc;
     const px = Number.isFinite(Number(xOverride)) ? Number(xOverride) : Number(basePos?.x ?? doc?.x ?? 0);
@@ -4881,15 +4886,19 @@ function _syncTokenVisualHitbox(token, localX, localY, boxScale, tokenW, tokenH,
     const scaledW = tokenW * boxScale;
     const scaledH = tokenH * boxScale;
     const prevRect = token._ssHitboxRect;
+    const animMove = Boolean(token._ssActiveMoveAnim);
+    const posTol = animMove ? 6 : 0.001;
+    const sizeTol = animMove ? 6 : 0.001;
+    const scaleTol = animMove ? 0.025 : 0.0005;
     const sameGeometry = Boolean(prevRect &&
         !prevRect.occluded &&
         token._ssLastHitArea &&
         token.hitArea === token._ssLastHitArea &&
-        Math.abs(prevRect.x - localX) <= 0.001 &&
-        Math.abs(prevRect.y - localY) <= 0.001 &&
-        Math.abs(prevRect.width - scaledW) <= 0.001 &&
-        Math.abs(prevRect.height - scaledH) <= 0.001 &&
-        Math.abs(prevRect.scale - boxScale) <= 0.0005);
+        Math.abs(prevRect.x - localX) <= posTol &&
+        Math.abs(prevRect.y - localY) <= posTol &&
+        Math.abs(prevRect.width - scaledW) <= sizeTol &&
+        Math.abs(prevRect.height - scaledH) <= sizeTol &&
+        Math.abs(prevRect.scale - boxScale) <= scaleTol);
     const offX = localX + (scaledW - tokenW) * 0.5;
     const offY = localY + (scaledH - tokenH) * 0.5;
     if (token._ssHitboxOffset) {
@@ -4899,6 +4908,8 @@ function _syncTokenVisualHitbox(token, localX, localY, boxScale, tokenW, tokenH,
     else {
         token._ssHitboxOffset = { x: offX, y: offY };
     }
+    if (sameGeometry)
+        return;
     if (prevRect) {
         prevRect.x = localX;
         prevRect.y = localY;
@@ -4917,8 +4928,6 @@ function _syncTokenVisualHitbox(token, localX, localY, boxScale, tokenW, tokenH,
             occluded: false
         };
     }
-    if (sameGeometry)
-        return;
     const baseShape = token.shape;
     if (baseShape && Array.isArray(baseShape.points)) {
         const srcPts = baseShape.points;
@@ -6338,17 +6347,21 @@ function _updateSceneTokensPerspective(applyCameraZoom = true, transientTick = f
         }
     }
 }
+let _lastPanDofScale = NaN;
+let _lastPanDofObsElev = NaN;
+let _lastPanDofBaseElev = NaN;
 /** On camera pan/zoom (`canvasPan`), refresh 3D looming (`worldScale`), bokeh, altitude fade (`cameraOcclusionAlpha`), and 3D parallax. */
 function _onCanvasPanPerspective() {
     if (_inInternalAltitudePan)
         return;
     if (_syncViewedLevelIfChanged())
         return;
+    const cv = globalThis.canvas;
+    const curScaleNow = Number(cv?.stage?.scale?.x);
     if (_airborneCameraTarget) {
-        const cv = globalThis.canvas;
         const curPx = Number(cv?.stage?.pivot?.x);
         const curPy = Number(cv?.stage?.pivot?.y);
-        const curSc = Number(cv?.stage?.scale?.x);
+        const curSc = curScaleNow;
         if (_airborneCameraTarget.x !== null &&
             Number.isFinite(curPx) && Number.isFinite(curPy) &&
             Math.hypot(curPx - _airborneCameraTarget.lastPivotX, curPy - _airborneCameraTarget.lastPivotY) > 1.5) {
@@ -6365,8 +6378,19 @@ function _onCanvasPanPerspective() {
             _airborneCameraTarget = null;
         }
     }
-    if (Math.abs(_currentObserverElevation - getViewedLevelBaseElevation()) > 0.05 || _hasNonTokenSceneDof()) {
-        _updateSceneTokensPerspective(false);
+    const baseElevNow = getViewedLevelBaseElevation();
+    if (Math.abs(_currentObserverElevation - baseElevNow) > 0.05 || _hasNonTokenSceneDof()) {
+        const panOnly = Number.isFinite(curScaleNow) &&
+            Number.isFinite(_lastPanDofScale) &&
+            Math.abs(curScaleNow - _lastPanDofScale) <= 1e-4 &&
+            Math.abs(_currentObserverElevation - _lastPanDofObsElev) <= 1e-4 &&
+            Math.abs(baseElevNow - _lastPanDofBaseElev) <= 1e-4;
+        if (!panOnly) {
+            _lastPanDofScale = curScaleNow;
+            _lastPanDofObsElev = _currentObserverElevation;
+            _lastPanDofBaseElev = baseElevNow;
+        }
+        _updateSceneTokensPerspective(false, false, panOnly);
         return;
     }
     const panBatchCtx = (_hoveringTokens.size > 0 || _activeJumpTokens.size > 0 || _perspectiveTokens.size > 0)
@@ -6468,7 +6492,9 @@ export function applyJumpStateToToken(token, batchCtx) {
             cameraCenter: liveCamCenter
         })
         : _neutralElevationPerspective(tokElev, _currentObserverElevation, sceneDist);
-    const standingInfo = getTokenStandingOnTokenInfo(token, tokElev, { hoverBlendOverride: hoverBlend });
+    const standingInfo = (canAssumeBase && tokElev <= baseElev + 0.05 && !isRideableRider(token.document))
+        ? null
+        : getTokenStandingOnTokenInfo(token, tokElev, { hoverBlendOverride: hoverBlend });
     const rawGrappledCarrier = !standingInfo && isRideableGrappled(token) ? getRideableMountObject(token) : null;
     const grappledCarrier = rawGrappledCarrier && rawGrappledCarrier.document?.documentName !== 'Tile' && !rawGrappledCarrier.destroyed && rawGrappledCarrier !== token
         ? rawGrappledCarrier
@@ -9392,9 +9418,31 @@ export function installJumpAnimationPatch(TokenClass) {
                 this._ssInRefreshRot = false;
         }
     }, 'WRAPPER');
-    for (const refreshMethod of ['_refreshState', '_refreshVisibility', '_refreshShape', '_refreshNameplate']) {
+    // `_refreshVisibility` runs on every token every movement frame (via `restrictVisibility`):
+    // it only touches `mesh.visible`/`mesh.alpha`, so avoid re-running the full 200-line
+    // `applyJumpStateToToken` / `_applyStationaryPerspectiveToToken` unless occluded/faded.
+    wrapTokenMethod('_refreshVisibility', function (wrapped, ...args) {
+        const res = wrapped.apply(this, args);
+        if (!this.isPreview && (this._ssJumpState || this._ssPerspState)) {
+            const occ = this._ssOcclusionAlpha;
+            if (occ !== undefined && occ < 0.999) {
+                const mesh = this.mesh;
+                if (mesh && !mesh.destroyed) {
+                    const docAlpha = Number.isFinite(Number(this.document?.alpha)) ? Number(this.document.alpha) : 1;
+                    const hiddenFromViewer = _isTokenHiddenFromViewer(this);
+                    const hiddenAlphaMult = _getHiddenTokenAlphaMult(this);
+                    mesh.alpha = docAlpha * hiddenAlphaMult * occ;
+                    mesh.visible = occ > 0.01 && (this.visible ?? true) && !hiddenFromViewer;
+                }
+            }
+        }
+        return res;
+    }, 'WRAPPER');
+    for (const refreshMethod of ['_refreshState', '_refreshShape', '_refreshNameplate']) {
         wrapTokenMethod(refreshMethod, function (wrapped, ...args) {
             const res = wrapped.apply(this, args);
+            if (this.isPreview)
+                return res;
             if (this._ssJumpState)
                 applyJumpStateToToken(this);
             else if (this._ssPerspState)
@@ -10621,9 +10669,26 @@ if (typeof Hooks !== 'undefined') {
             invalidateSupportingSurfaces();
         }
         const geomChanged = Boolean(changed && ('x' in changed || 'y' in changed || 'elevation' in changed || 'level' in changed || 'width' in changed || 'height' in changed || 'hidden' in changed || 'rotation' in changed));
-        if (geomChanged)
-            invalidateSupportingSurfaces();
         const token = doc?.object;
+        if (geomChanged) {
+            if (token && typeof token === 'object')
+                token._ssSupportCache = null;
+            const baseElev = getViewedLevelBaseElevation();
+            const hasDependents = Boolean(_mountedDependentsBySupportId.get(doc?.id)?.size);
+            const placeables = globalThis.canvas?.tokens?.placeables;
+            let anyElevated = hasDependents || Math.abs((Number(doc?.elevation) || 0) - baseElev) > 0.05;
+            if (!anyElevated && Array.isArray(placeables)) {
+                for (let i = 0; i < placeables.length; i++) {
+                    const p = placeables[i];
+                    if (p && p !== token && Math.abs((Number(p.document?.elevation) || 0) - baseElev) > 0.05) {
+                        anyElevated = true;
+                        break;
+                    }
+                }
+            }
+            if (anyElevated)
+                invalidateSupportingSurfaces();
+        }
         if (token?.controlled) {
             const now = nowWallMs();
             if (changed && 'level' in changed) {

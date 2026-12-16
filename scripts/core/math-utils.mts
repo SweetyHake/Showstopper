@@ -120,11 +120,12 @@ export function getTokenActorSafe(
   token: any,
   { allowBaseFallback = false }: { allowBaseFallback?: boolean } = {}
 ): any {
-  const doc = token?.document ?? token;
+  const isDoc = token?.documentName === "Token";
+  const doc = isDoc ? token : (token?.document ?? token);
   if (!doc) return null;
   if (doc.isLazyDelta) {
     if (!allowBaseFallback) return null;
     return doc.baseActor ?? (globalThis as any).game?.actors?.get?.(doc.actorId) ?? null;
   }
-  return token?.actor ?? doc.actor ?? null;
+  return (isDoc ? doc.actor : (token?.actor ?? doc.actor)) ?? null;
 }

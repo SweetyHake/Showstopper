@@ -1,5 +1,8 @@
 # Changelog
 
+## 14.8.2
+- Optimize token movement FPS across drag-attack, immersive vision, door lighting, blood events/overlays, corpse holes, token movement animation, and Boundless UX character pins by removing per-frame allocations, throttling non-critical scans, and fixing deprecated `TokenDocument.document` accesses under MidiQOL
+
 ## 14.8.1
 - Add Two-Way Doors (`two-way-doors`) supporting normal/reverse direction and Shift+click override, plus Door Peek mouse-wheel opening in both directions with center snap and instant-close bugfix when clicking a swinging opposite door
 - Refine token movement animations, time dilation, cut-ins, damage numbers, and immersive vision modules

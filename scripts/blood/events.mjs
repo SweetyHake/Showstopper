@@ -2265,12 +2265,19 @@ export class BloodEventHooks {
             return;
         // stationary bleeding checks whether the token is standing still: record pose on every move
         this._lastPos.set(doc.id, { x: changes.x ?? doc.x, y: changes.y ?? doc.y, at: Date.now() });
+        // Fast skip: clean scene + clean soles + non-bleeding token cannot wash, stamp footprints, or drip
+        // (avoids expensive resolveSupportingSurface() lookups inside resolveMoveAction on elevated walks).
+        const hasSoles = this._trail.hasSoles(doc.id);
+        const bleeding = isBleeding(doc.object);
+        if (!hasSoles && !bleeding && getTokenBlood(doc) <= 0 && (this.getStore()?.stains?.length ?? 0) === 0) {
+            return;
+        }
         const moveAction = getMoveAction();
         this._checkWaterWash(doc, changes, options, false, moveAction);
         // a bleeding token does not need footprints: the bleeding trail already marks its path,
         // and per-step puffs made wounded movement visually noisy (smears + prints + fountains).
         // However, if a wounded creature crawls or is dragged through snow, its snow furrow still carves.
-        if (!isBleeding(doc.object) || moveAction === 'teleport' || moveAction === 'jump') {
+        if (!bleeding || moveAction === 'teleport' || moveAction === 'jump') {
             this._trail.footprints(doc, changes, options, { moveAction });
         }
         else if (isCrawlingOrDragged(doc)) {

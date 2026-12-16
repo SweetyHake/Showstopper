@@ -2092,6 +2092,41 @@ function testOpenLeavesVisibility(doorControl) {
         : (doc.isOpen && isAnimatedDoor(doc) ? computeAnalyticalOpenSegments(doc) : null);
     if (!segs?.length)
         return false;
+    // Cheap vision-source distance/level cull before allocating sample points and calling testVisibility.
+    const visionSources = canvas?.effects?.visionSources;
+    if (visionSources && visionSources.size > 0) {
+        const c = doc.c;
+        const midX = Array.isArray(c) ? (c[0] + c[2]) * 0.5 : (segs[0].ax + segs[0].bx) * 0.5;
+        const midY = Array.isArray(c) ? (c[1] + c[3]) * 0.5 : (segs[0].ay + segs[0].by) * 0.5;
+        const leafPad = Array.isArray(c) ? Math.hypot(c[2] - c[0], c[3] - c[1]) + 16 : 256;
+        const doorLevels = doc.levels;
+        let anyInRange = false;
+        for (const vs of visionSources) {
+            if (!vs?.hasActiveLayer || vs.isBlinded)
+                continue;
+            if (doorLevels && vs.level !== undefined && typeof doorLevels.has === "function" && !doorLevels.has(vs.level)) {
+                continue;
+            }
+            const rSight = Number(vs.radius) || 0;
+            const rLight = Number(vs.lightRadius) || 0;
+            const maxR = Math.max(rSight, rLight);
+            if (!Number.isFinite(maxR)) {
+                anyInRange = true;
+                break;
+            }
+            if (maxR <= 0)
+                continue;
+            const dx = midX - (vs.x ?? 0);
+            const dy = midY - (vs.y ?? 0);
+            const reach = maxR + leafPad;
+            if (dx * dx + dy * dy <= reach * reach) {
+                anyInRange = true;
+                break;
+            }
+        }
+        if (!anyInRange)
+            return false;
+    }
     const points = [];
     for (const s of segs) {
         const dx = s.bx - s.ax;

@@ -7,6 +7,7 @@ const GTA_MIN_WORLD_DIST_PX = 1800;
 const GTA_SCREEN_DIAG_MULT = 1.15;
 const GTA_MACRO_SCALE_THRESHOLD = 0.45;
 const MAX_GM_FALLBACK_PCS = 6;
+let _lastCharPinViewportFrame = -1;
 function isDefaultAvatar(src) {
     if (!src)
         return true;
@@ -556,8 +557,11 @@ export class BoundlessCharacterPinManager {
             e._lastPosX = pos.x;
             e._lastPosY = pos.y;
         }
-        if (anyMoved)
-            this.updateViewport();
+        if (anyMoved) {
+            const frame = globalThis.canvas?.app?.ticker?.lastTime ?? -1;
+            if (frame !== _lastCharPinViewportFrame)
+                this.updateViewport();
+        }
         if (!this.container?.visible || !anyVisible)
             return;
         const clampedDelta = Math.min(Math.max(0, Number(delta) || 1), 5);
@@ -641,6 +645,7 @@ export class BoundlessCharacterPinManager {
         const cv = globalThis.canvas;
         if (!this.enabled || !this.entries.length || !cv?.stage)
             return;
+        _lastCharPinViewportFrame = cv.app?.ticker?.lastTime ?? -1;
         const stageScale = cv.stage.scale?.x || 1;
         const viewedLevelId = cv.level?.id || null;
         const pivot = cv.stage.pivot;

@@ -1015,12 +1015,10 @@ function _clampBlood(v: number): number {
 
 function _resolveBloodCarrier(tokenOrDoc: any): { doc: any; actor: any; carrier: any; token: any } {
   if (!tokenOrDoc) return { doc: null, actor: null, carrier: null, token: null };
-  const isTokenObj = Boolean(tokenOrDoc.document && tokenOrDoc.document !== tokenOrDoc);
-  const isTokenDoc = !isTokenObj && (
-    tokenOrDoc.documentName === 'Token'
+  const isTokenDoc = tokenOrDoc.documentName === 'Token'
     || typeof tokenOrDoc.actorLink === 'boolean'
-    || Boolean(tokenOrDoc.scene)
-  );
+    || Boolean(tokenOrDoc.scene);
+  const isTokenObj = !isTokenDoc && Boolean(tokenOrDoc.document && tokenOrDoc.document !== tokenOrDoc);
   const doc = isTokenObj ? tokenOrDoc.document : (isTokenDoc ? tokenOrDoc : null);
   const token = isTokenObj ? tokenOrDoc : (doc?.object ?? null);
   // Never force Foundry v14 lazy `ActorDelta` materialization (`doc.isLazyDelta`) for unlinked NPCs:
@@ -1610,7 +1608,10 @@ export function registerBloodiedOverlay(): void {
   installTransitionBloodPatch();
   Hooks.on('canvasReady', () => updateAllSceneCoats());
   Hooks.on('drawToken', (token: any) => updateTokenWoundCoat(token, { animate: false }));
-  Hooks.on('refreshToken', (token: any) => _activeCoats.get(token)?.alignWithHostMesh());
+  Hooks.on('refreshToken', (token: any) => {
+    if (!token || token.isPreview) return;
+    _activeCoats.get(token)?.alignWithHostMesh();
+  });
   Hooks.on('destroyToken', (token: any) => {
     const coat = _activeCoats.get(token);
     if (coat) {
@@ -1627,7 +1628,10 @@ export function registerBloodiedOverlay(): void {
     const tokObj = delta?.parent?.object ?? canvas?.tokens?.get?.(delta?.parent?.id);
     if (tokObj) updateTokenWoundCoat(tokObj, { animate: true });
   });
-  Hooks.on('updateToken', (doc: any) => {
+  Hooks.on('updateToken', (doc: any, changed: any) => {
+    if (changed && !('flags' in changed || 'hidden' in changed || 'texture' in changed || 'ring' in changed || 'width' in changed || 'height' in changed || 'actorLink' in changed || 'delta' in changed || 'actorId' in changed)) {
+      return;
+    }
     const token = canvas?.tokens?.get?.(doc?.id);
     if (token) updateTokenWoundCoat(token, { animate: true });
   });

@@ -126,6 +126,10 @@ interface DragAttackState {
   pixiGraphics: any | null;
   hudEl: HTMLElement | null;
   hudRenderKey: string;
+  hudWidth: number;
+  hudHeight: number;
+  meleePlanCacheKey: string;
+  meleePlanCache: ApproachPlan | null;
   switchAnimTimer: any | null;
 }
 
@@ -162,6 +166,10 @@ const _state: DragAttackState = {
   pixiGraphics: null,
   hudEl: null,
   hudRenderKey: "",
+  hudWidth: 0,
+  hudHeight: 0,
+  meleePlanCacheKey: "",
+  meleePlanCache: null,
   switchAnimTimer: null
 };
 
@@ -1131,18 +1139,28 @@ function findMeleeApproachPosition(
 function isTokenDead(token: any): boolean {
   if (!token) return true;
   if (token.combatant?.isDefeated === true) return true;
-  const actorStatuses = token.actor?.statuses;
-  if (actorStatuses?.has?.("dead")) return true;
-  if (typeof token.document?.hasStatusEffect === "function" && token.document.hasStatusEffect("dead")) {
+  const doc = token.document;
+  if (typeof doc?.hasStatusEffect === "function" && doc.hasStatusEffect("dead")) {
     return true;
   }
+  // Avoid materializing lazy ActorDelta on unlinked Foundry v14 NPC tokens during drag hover scans.
+  if (doc?.isLazyDelta) {
+    return Boolean(doc.baseActor?.statuses?.has?.("dead"));
+  }
+  const actorStatuses = token.actor?.statuses;
+  if (actorStatuses?.has?.("dead")) return true;
   return false;
 }
 
 function isNonCombatUtilityToken(token: any): boolean {
-  const docFlags = token?.document?.flags;
-  const actorFlags = token?.actor?.flags;
-  if (docFlags?.["item-piles"]?.data?.enabled || actorFlags?.["item-piles"]?.data?.enabled) {
+  const doc = token?.document;
+  if (doc?.flags?.["item-piles"]?.data?.enabled) return true;
+  if (doc?.isLazyDelta) {
+    if (doc._source?.delta?.flags?.["item-piles"]?.data?.enabled) return true;
+    if (doc.baseActor?.flags?.["item-piles"]?.data?.enabled) return true;
+    return false;
+  }
+  if (token?.actor?.flags?.["item-piles"]?.data?.enabled) {
     return true;
   }
   return false;
@@ -1174,9 +1192,19 @@ function findAttackTargetAt(
   const aLevel = attacker.document?.level;
   const candidates: any[] = [];
 
+  const cx = canvasPos.x;
+  const cy = canvasPos.y;
   for (let i = 0; i < placeables.length; i++) {
     const tok = placeables[i];
     if (!tok || tok === attacker || tok.id === attacker.id || tok.destroyed) continue;
+
+    // Cheap cursor AABB gate FIRST before touching visibility, elevation, or actor metadata.
+    const tx = Number(tok.x ?? 0);
+    const ty = Number(tok.y ?? 0);
+    const tw = Number(tok.w ?? 0);
+    const th = Number(tok.h ?? 0);
+    if (tw <= 0 || th <= 0 || cx < tx || cx > tx + tw || cy < ty || cy > ty + th) continue;
+
     if (tok.visible === false) continue;
     if (tok.document?.hidden) continue;
     if (aLevel !== undefined && tok.document?.level !== undefined && tok.document.level !== aLevel) continue;
@@ -1186,19 +1214,11 @@ function findAttackTargetAt(
     const tElev = Number(tok.document?.elevation ?? 0) || 0;
     if (Math.abs(tElev - dragElevation) > 0.05) continue;
 
+    if (!isHostilePair(attacker, tok)) continue;
     if (isTokenDead(tok)) continue;
     if (isNonCombatUtilityToken(tok)) continue;
-    if (!isHostilePair(attacker, tok)) continue;
 
-    const tx = Number(tok.x ?? 0);
-    const ty = Number(tok.y ?? 0);
-    const tw = Number(tok.w ?? 0);
-    const th = Number(tok.h ?? 0);
-    if (tw <= 0 || th <= 0) continue;
-
-    if (canvasPos.x >= tx && canvasPos.x <= tx + tw && canvasPos.y >= ty && canvasPos.y <= ty + th) {
-      candidates.push(tok);
-    }
+    candidates.push(tok);
   }
 
   if (!candidates.length) return null;
@@ -1632,6 +1652,8 @@ function removeHudElement(): void {
   _state.hudEl?.remove();
   _state.hudEl = null;
   _state.hudRenderKey = "";
+  _state.hudWidth = 0;
+  _state.hudHeight = 0;
 }
 
 function renderHudContent(triggerSwitchAnim = false): void {
@@ -1690,6 +1712,8 @@ function renderHudContent(triggerSwitchAnim = false): void {
 
   if (renderKey !== _state.hudRenderKey) {
     _state.hudRenderKey = renderKey;
+    _state.hudWidth = 0;
+    _state.hudHeight = 0;
     el.dataset.rangeStatus = _state.rangeStatus;
 
     let dotsHtml = "";
@@ -1758,8 +1782,14 @@ function positionHudElement(): void {
   }
 
   const pad = 12;
-  const w = el.offsetWidth || 190;
-  const h = el.offsetHeight || 52;
+  let w = _state.hudWidth;
+  let h = _state.hudHeight;
+  if (w <= 0 || h <= 0) {
+    w = el.offsetWidth || 190;
+    h = el.offsetHeight || 52;
+    _state.hudWidth = w;
+    _state.hudHeight = h;
+  }
   const halfW = w * 0.5;
 
   const clampedX = clamp(clientX, pad + halfW, window.innerWidth - pad - halfW);
@@ -1903,7 +1933,17 @@ function applySelectedWeaponMode(attacker: any, target: any, ctx: any, triggerSw
     } else {
       // Melee weapon out of reach from anchor (either token start or last Ctrl waypoint):
       // find the best free reach cell at `dragElev` relative to the anchor and cursor side.
-      const meleePlan = findMeleeApproachPosition(attacker, target, option, _state.lastCursorPos, anchorRect, dragElev);
+      const qx = _state.lastCursorPos ? Math.round(_state.lastCursorPos.x / 16) : 0;
+      const qy = _state.lastCursorPos ? Math.round(_state.lastCursorPos.y / 16) : 0;
+      const cacheKey = `${attacker.id}|${target.id}|${option.id}|${option.normalRange}|${Math.round(anchorRect.x)},${Math.round(anchorRect.y)}|${Math.round(dragElev * 10)}|${qx},${qy}`;
+      let meleePlan: ApproachPlan | null;
+      if (_state.meleePlanCacheKey === cacheKey) {
+        meleePlan = _state.meleePlanCache;
+      } else {
+        meleePlan = findMeleeApproachPosition(attacker, target, option, _state.lastCursorPos, anchorRect, dragElev);
+        _state.meleePlanCacheKey = cacheKey;
+        _state.meleePlanCache = meleePlan;
+      }
       if (meleePlan) {
         plan = {
           ...meleePlan,
@@ -2115,6 +2155,8 @@ function unlockTarget(attacker: any): void {
   _state.moveDest = null;
   _state.lastAppliedDestKey = "";
   _state.lastWaypointsSig = "";
+  _state.meleePlanCacheKey = "";
+  _state.meleePlanCache = null;
   _state.pathBlocked = false;
   _state.pathSearching = false;
   stopTicker();
@@ -2153,6 +2195,8 @@ function cleanupDragState(restoreVisuals = true): void {
   _state.moveDest = null;
   _state.lastAppliedDestKey = "";
   _state.lastWaypointsSig = "";
+  _state.meleePlanCacheKey = "";
+  _state.meleePlanCache = null;
   _state.pathBlocked = false;
   _state.pathSearching = false;
   _state.lastCursorPos = null;

@@ -446,7 +446,8 @@ export function syncTokenCorpseHoles(token) {
     }
     const dmg = readCorpseDamage(token.document);
     if (!dmg) {
-        detachTokenCorpseHoles(token);
+        if (_activeFilters.has(token))
+            detachTokenCorpseHoles(token);
         return null;
     }
     const mesh = token.mesh;
@@ -581,8 +582,15 @@ export function registerCorpseHolesHooks() {
     _hooksRegistered = true;
     Hooks.on('canvasReady', () => syncAllSceneCorpseHoles());
     Hooks.on('drawToken', (token) => syncTokenCorpseHoles(token));
-    Hooks.on('refreshToken', (token) => syncTokenCorpseHoles(token));
-    Hooks.on('updateToken', (doc) => {
+    Hooks.on('refreshToken', (token) => {
+        if (!token || token.isPreview)
+            return;
+        syncTokenCorpseHoles(token);
+    });
+    Hooks.on('updateToken', (doc, changed) => {
+        if (changed && !('flags' in changed || 'texture' in changed || 'ring' in changed || 'width' in changed || 'height' in changed)) {
+            return;
+        }
         const token = doc?.object ?? canvas?.tokens?.get?.(doc?.id);
         if (token)
             syncTokenCorpseHoles(token);

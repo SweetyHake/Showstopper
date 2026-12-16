@@ -233,18 +233,31 @@ function syncCache() {
   _cfg.clientPeripheralScale = clamp(Number(readSetting("clientPeripheralScale", CLIENT_DEFAULTS.clientPeripheralScale)), 0, 150);
 }
 
+let _outdoorSpillCacheScene: any = null;
+let _outdoorSpillCacheRaw: any = undefined;
+let _outdoorSpillCacheVal: OutdoorSpillConfig | null = null;
+const _resolvedLightCurveScratch = { softEdge: 0, photo: 0 };
+
 function getSceneOutdoorSpill(scene?: any): OutdoorSpillConfig {
   if (_outdoorPreviewOverride) return _outdoorPreviewOverride;
   const s = scene ?? canvas?.scene;
   const raw = s?.flags?.[MODULE_ID]?.outdoorSpill;
-  if (!raw || typeof raw !== "object") return { ...OUTDOOR_DEFAULTS };
-  return {
-    preset: (typeof raw.preset === "string" && raw.preset in OUTDOOR_PRESETS) ? raw.preset : OUTDOOR_DEFAULTS.preset,
-    direction: OUTDOOR_DIRECTIONS.some(d => d.id === raw.direction) ? raw.direction : OUTDOOR_DEFAULTS.direction,
-    spillRadius: clamp(Number(raw.spillRadius ?? OUTDOOR_DEFAULTS.spillRadius), 3, 25),
-    intensity: clamp(Number(raw.intensity ?? OUTDOOR_DEFAULTS.intensity), 10, 100),
-    softness: clamp(Number(raw.softness ?? OUTDOOR_DEFAULTS.softness), 20, 100)
-  };
+  if (s === _outdoorSpillCacheScene && raw === _outdoorSpillCacheRaw && _outdoorSpillCacheVal) {
+    return _outdoorSpillCacheVal;
+  }
+  const val: OutdoorSpillConfig = (!raw || typeof raw !== "object")
+    ? { ...OUTDOOR_DEFAULTS }
+    : {
+        preset: (typeof raw.preset === "string" && raw.preset in OUTDOOR_PRESETS) ? raw.preset : OUTDOOR_DEFAULTS.preset,
+        direction: OUTDOOR_DIRECTIONS.some(d => d.id === raw.direction) ? raw.direction : OUTDOOR_DEFAULTS.direction,
+        spillRadius: clamp(Number(raw.spillRadius ?? OUTDOOR_DEFAULTS.spillRadius), 3, 25),
+        intensity: clamp(Number(raw.intensity ?? OUTDOOR_DEFAULTS.intensity), 10, 100),
+        softness: clamp(Number(raw.softness ?? OUTDOOR_DEFAULTS.softness), 20, 100)
+      };
+  _outdoorSpillCacheScene = s;
+  _outdoorSpillCacheRaw = raw;
+  _outdoorSpillCacheVal = val;
+  return val;
 }
 
 function refreshLightingAndVision(reinitLights = false) {
@@ -321,38 +334,37 @@ function patchAdaptiveLightingShaders() {
 }
 
 function resolveLightCurveForSource(source: any): { softEdge: number; photo: number } {
-  if (!_cfg.clientEnabled || !_cfg.lightsEnabled) return { softEdge: 0, photo: 0 };
+  _resolvedLightCurveScratch.softEdge = 0;
+  _resolvedLightCurveScratch.photo = 0;
+  if (!_cfg.clientEnabled || !_cfg.lightsEnabled) return _resolvedLightCurveScratch;
   const GlobalCls = foundry.canvas?.sources?.GlobalLightSource;
-  if (GlobalCls && source instanceof GlobalCls) return { softEdge: 0, photo: 0 };
+  if (GlobalCls && source instanceof GlobalCls) return _resolvedLightCurveScratch;
   const DarknessCls = foundry.canvas?.sources?.PointDarknessSource;
-  if (DarknessCls && source instanceof DarknessCls) return { softEdge: 0, photo: 0 };
+  if (DarknessCls && source instanceof DarknessCls) return _resolvedLightCurveScratch;
 
   // Check per-light override flag (AmbientLightDocument or TokenDocument)
   const doc = source?.object?.document;
   const ov = doc?.flags?.[MODULE_ID]?.immersiveLight;
   if (ov && typeof ov === "object") {
-    if (ov.mode === "off") return { softEdge: 0, photo: 0 };
+    if (ov.mode === "off") return _resolvedLightCurveScratch;
     if (ov.mode === "custom") {
-      return {
-        softEdge: clamp(Number(ov.softEdge ?? _cfg.lightSoftEdge), 0, 100) / 100,
-        photo: clamp(Number(ov.photometric ?? _cfg.lightPhotometric), 0, 100) / 100
-      };
+      _resolvedLightCurveScratch.softEdge = clamp(Number(ov.softEdge ?? _cfg.lightSoftEdge), 0, 100) / 100;
+      _resolvedLightCurveScratch.photo = clamp(Number(ov.photometric ?? _cfg.lightPhotometric), 0, 100) / 100;
+      return _resolvedLightCurveScratch;
     }
   }
 
   // Outdoor spill virtual sources use their own high-softness photometric tail
   if (typeof source?.sourceId === "string" && source.sourceId.startsWith(SPILL_PREFIX)) {
     const spill = getSceneOutdoorSpill();
-    return {
-      softEdge: clamp(spill.softness, 20, 100) / 100,
-      photo: 0.55
-    };
+    _resolvedLightCurveScratch.softEdge = clamp(spill.softness, 20, 100) / 100;
+    _resolvedLightCurveScratch.photo = 0.55;
+    return _resolvedLightCurveScratch;
   }
 
-  return {
-    softEdge: _cfg.lightSoftEdge / 100,
-    photo: _cfg.lightPhotometric / 100
-  };
+  _resolvedLightCurveScratch.softEdge = _cfg.lightSoftEdge / 100;
+  _resolvedLightCurveScratch.photo = _cfg.lightPhotometric / 100;
+  return _resolvedLightCurveScratch;
 }
 
 function patchLightAndVisionSources() {
@@ -596,6 +608,17 @@ function collectActiveObservers(): { tokens: any[]; primaryToken: any | null } {
   return _obsResultScratch;
 }
 
+let _cachedPostObsFrame = -1;
+let _cachedPostTokens: any[] = [];
+let _cachedPostProfile: VisionProfileDef = VISION_PROFILES.default;
+
+function _refreshCachedPostObservers() {
+  const { tokens, primaryToken } = collectActiveObservers();
+  _cachedPostTokens = tokens;
+  _cachedPostProfile = resolveTokenProfile(primaryToken);
+  _cachedPostObsFrame = Number.isFinite(canvas?.app?.ticker?.lastTime) ? canvas.app.ticker.lastTime : -1;
+}
+
 class ImmersiveVisionPostFilter extends PIXI.Filter {
   constructor() {
     super(undefined, POST_FRAG, {
@@ -648,13 +671,17 @@ class ImmersiveVisionPostFilter extends PIXI.Filter {
     u.uTexel[0] = 1 / inputW;
     u.uTexel[1] = 1 / inputH;
 
-    const { tokens, primaryToken } = collectActiveObservers();
+    const curFrame = Number.isFinite(canvas?.app?.ticker?.lastTime) ? canvas.app.ticker.lastTime : -2;
+    if (_cachedPostObsFrame !== curFrame && !_cachedPostTokens.length) {
+      _refreshCachedPostObservers();
+    }
+    const tokens = _cachedPostTokens;
     const wt = canvas?.stage?.worldTransform;
     const stageScale = canvas?.stage?.scale?.x || 1;
     const gridSize = canvas?.grid?.size || 100;
     const defaultFocusPx = Math.max(gridSize * _cfg.peripheralRange, gridSize * 3);
 
-    const profile = resolveTokenProfile(primaryToken);
+    const profile = _cachedPostProfile;
     const clientScale = _cfg.clientPeripheralScale / 100;
     const periphActive = _cfg.clientEnabled && _cfg.peripheralEnabled && clientScale > 0.001
       && profile.id !== "none" && tokens.length > 0;
@@ -709,21 +736,32 @@ class ImmersiveVisionPostFilter extends PIXI.Filter {
 
 function updatePostFilterState() {
   if (!_postFilter || !canvas?.environment) return;
-  if (!_cfg.clientEnabled) {
-    _postFilter.enabled = false;
-    return;
+  let shouldEnable = false;
+  if (_cfg.clientEnabled) {
+    _refreshCachedPostObservers();
+    if (_cachedPostTokens.length) {
+      const profile = _cachedPostProfile;
+      const clientScale = _cfg.clientPeripheralScale / 100;
+      const needPeriph = _cfg.peripheralEnabled && clientScale > 0.001 && profile.id !== "none"
+        && (_cfg.peripheralBlur > 0 || _cfg.peripheralDesat > 0 || _cfg.peripheralDim > 0);
+      const needProfile = _cfg.profilesEnabled && profile.id !== "default" && profile.id !== "none";
+      shouldEnable = needPeriph || needProfile;
+    }
+  } else {
+    _cachedPostTokens = [];
+    _cachedPostProfile = VISION_PROFILES.default;
   }
-  const { tokens, primaryToken } = collectActiveObservers();
-  if (!tokens.length) {
-    _postFilter.enabled = false;
-    return;
+  _postFilter.enabled = shouldEnable;
+  const cur = Array.isArray(canvas.environment.filters) ? canvas.environment.filters : null;
+  if (shouldEnable) {
+    if (!cur || !cur.includes(_postFilter)) {
+      if (canvas.app?.screen) canvas.environment.filterArea = canvas.app.screen;
+      canvas.environment.filters = cur ? [...cur, _postFilter] : [_postFilter];
+    }
+  } else if (cur && cur.includes(_postFilter)) {
+    const next = cur.filter((f: any) => f !== _postFilter);
+    canvas.environment.filters = next.length ? next : null;
   }
-  const profile = resolveTokenProfile(primaryToken);
-  const clientScale = _cfg.clientPeripheralScale / 100;
-  const needPeriph = _cfg.peripheralEnabled && clientScale > 0.001 && profile.id !== "none"
-    && (_cfg.peripheralBlur > 0 || _cfg.peripheralDesat > 0 || _cfg.peripheralDim > 0);
-  const needProfile = _cfg.profilesEnabled && profile.id !== "default" && profile.id !== "none";
-  _postFilter.enabled = needPeriph || needProfile;
 }
 
 function attachPostFilter() {
@@ -1400,7 +1438,7 @@ function getActiveLightCurve() {
     getLightCurve: getActiveLightCurve,
     getProfiles: () => Object.values(VISION_PROFILES).map(p => ({ ...p })),
     resolveTokenProfile: (token: any) => ({ ...resolveTokenProfile(token) }),
-    getOutdoorSpill: (scene?: any) => getSceneOutdoorSpill(scene),
+    getOutdoorSpill: (scene?: any) => ({ ...getSceneOutdoorSpill(scene) }),
     toggleTokenEyePreview: (token?: any) => toggleTokenEyePreview(token),
     refresh: () => {
       syncCache();
@@ -1432,9 +1470,18 @@ Hooks.on("controlToken", (token: any, controlled: boolean) => {
   updatePostFilterState();
 });
 
-Hooks.on("visibilityRefresh", updatePostFilterState);
-Hooks.on("sightRefresh", updatePostFilterState);
-Hooks.on("lightingRefresh", updatePostFilterState);
+let _lastPostFilterHookFrame = -1;
+
+function updatePostFilterStateFromHook() {
+  const frame = canvas?.app?.ticker?.lastTime;
+  if (Number.isFinite(frame) && frame === _lastPostFilterHookFrame) return;
+  _lastPostFilterHookFrame = Number.isFinite(frame) ? frame : -1;
+  updatePostFilterState();
+}
+
+Hooks.on("visibilityRefresh", updatePostFilterStateFromHook);
+Hooks.on("sightRefresh", updatePostFilterStateFromHook);
+Hooks.on("lightingRefresh", updatePostFilterStateFromHook);
 
 Hooks.on("updateScene", (scene: any, changed: any) => {
   if (scene?.id !== canvas?.scene?.id) return;
