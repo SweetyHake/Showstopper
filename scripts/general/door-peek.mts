@@ -1,4 +1,5 @@
 import { registerAPI } from "../core/runtime.mjs";
+import { clamp, nowWallMs as nowMs } from "../core/math-utils.mjs";
 import { emitGM, emitRaw, registerRawHandler } from "../core/socket-manager.mjs";
 import { getTimeScale } from "../core/time-dilation.mjs";
 import {
@@ -12,6 +13,18 @@ import {
   registerPeekBridge,
   syncDoorPeek
 } from "./door-lighting.mjs";
+import {
+  BIDI_DOOR_FLAG,
+  applyBidirectionalDirectionOnServer,
+  applyLocalDoorDirectionInstant,
+  getDoorObserverSideSign,
+  getNormalizedWallDirection,
+  isBidirectionalDoor,
+  openBidirectionalDoor,
+  registerTwoWayDoors,
+  resolveTwoWayDoorDirection,
+  setFlagDeletion
+} from "./two-way-doors.mjs";
 
 /* ─── Configuration & Constants ─── */
 
@@ -40,6 +53,8 @@ const CLICK_OMEGA = 10;
 const HOVER_DWELL_MS = 140;
 const ZOOM_GUARD_MS = 350;
 const ACTIVE_SCROLL_GRACE_MS = 700;
+const CENTER_SNAP_HOLD_MS = 280;
+const CENTER_SNAP_EPS = 0.035;
 
 const COMMIT_DEBOUNCE_MS = 380;
 const NET_THROTTLE_MS = 40;
@@ -95,6 +110,23 @@ interface NativeAnimRing {
   fadeDurationMs: number;
 }
 
+interface BidiScrollState {
+  targetSigned: number;
+  snappedAt: number;
+  snapWheelSign: number;
+  updatedAt: number;
+}
+
+interface PendingDirSwitch {
+  doc: any;
+  wall: any;
+  desiredDir: 1 | -1;
+  targetProgress: number;
+  openClick: boolean;
+  sound: boolean;
+  omega: number;
+}
+
 let _enabled = DEFAULTS.enabled;
 let _requireAlt = DEFAULTS.requireAlt;
 let _patched = false;
@@ -116,16 +148,8 @@ const _handoffMotion = new Map<string, { progress: number; velocity: number; exp
 const _remoteSeq = new Map<string, number>();
 const _soundTimers = new Set<any>();
 const _suppressNativeAnimateIds = new Set<string>();
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
-
-function nowMs(): number {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now()
-    : Date.now();
-}
+const _bidiScrollStates = new Map<string, BidiScrollState>();
+const _pendingDirSwitches = new Map<string, PendingDirSwitch>();
 
 function readEnabled(): boolean {
   try { return Boolean(game.settings.get(MODULE_ID, `${SK}.enabled`)); }
@@ -477,6 +501,13 @@ function drawControlRing(control: any, progress: number, highlight: number) {
   ring.clear();
   ring.visible = true;
 
+  const doc = control?.wall?.document;
+  const reverseRing = Boolean(doc && isBidirectionalDoor(doc) && getNormalizedWallDirection(doc) === -1);
+  const targetScaleX = reverseRing ? -1 : 1;
+  const targetRingX = reverseRing ? (40 * s) : 0;
+  if (ring.scale.x !== targetScaleX) ring.scale.x = targetScaleX;
+  if (Math.abs(ring.position.x - targetRingX) > 0.01) ring.position.x = targetRingX;
+
   // Native dark frame track matching DoorControl rounded square
   ring.lineStyle({ width: (strokeWidth + 1.0 * s), color: COLOR_TRACK, alpha: 0.55 * alpha });
   ring.drawRoundedRect(x, y, w, h, r);
@@ -512,6 +543,8 @@ function clearControlRing(control: any) {
   const ring = control.__ssPeekRing;
   if (ring && !ring.destroyed) {
     ring.clear();
+    ring.scale.x = 1;
+    ring.position.x = 0;
     ring.visible = false;
   }
   syncControlIconTexture(control);
@@ -768,6 +801,28 @@ function onTickerFrame() {
     }
     entry.wall = wall;
 
+    const pend = _pendingDirSwitches.get(wallId);
+    if (pend && entry.current <= 0.012) {
+      _pendingDirSwitches.delete(wallId);
+      if (pend.openClick) {
+        removeEntry(wallId, { clearRing: false });
+        if (!game.user?.isGM) {
+          applyLocalDoorDirectionInstant(wall, doc, pend.desiredDir);
+        }
+        openBidirectionalDoor(wall, doc, pend.desiredDir, pend.sound);
+        anyActive = true;
+        continue;
+      }
+      applyLocalDoorDirectionInstant(wall, doc, pend.desiredDir);
+      applyBidirectionalDirectionOnServer(doc, pend.desiredDir);
+      entry.target = pend.targetProgress;
+      entry.omega = pend.omega;
+      entry.localOrigin = true;
+      entry.settled = false;
+      entry.ringActiveUntil = now + RING_HOLD_MS;
+      sendNetworkUpdate(entry, "none", true, pend.omega, pend.desiredDir);
+    }
+
     const diff = entry.target - entry.current;
     const moving = Math.abs(diff) > SETTLE_EPS;
     let poseChanged = false;
@@ -867,7 +922,13 @@ function onTickerFrame() {
 
 /* ─── Networking & Persistence ─── */
 
-function sendNetworkUpdate(entry: PeekEntry, soundMode: "none" | "creak" | "close" | "open", opening: boolean, omega = SPRING_OMEGA) {
+function sendNetworkUpdate(
+  entry: PeekEntry,
+  soundMode: "none" | "creak" | "close" | "open",
+  opening: boolean,
+  omega = SPRING_OMEGA,
+  direction?: 1 | -1
+) {
   const sceneId = canvas?.scene?.id;
   if (!sceneId) return;
   const now = nowMs();
@@ -877,7 +938,7 @@ function sendNetworkUpdate(entry: PeekEntry, soundMode: "none" | "creak" | "clos
     entry.lastNetSentAt = nowMs();
     entry.lastNetProgress = entry.target;
     entry.seq = ++_localSeq;
-    emitRaw(NET_NS, {
+    const payload: Record<string, any> = {
       sceneId,
       wallId: entry.wallId,
       progress: Math.round(entry.target * 1000) / 1000,
@@ -886,7 +947,9 @@ function sendNetworkUpdate(entry: PeekEntry, soundMode: "none" | "creak" | "clos
       soundMode,
       opening,
       omega
-    });
+    };
+    if (direction === 1 || direction === -1) payload.direction = direction;
+    emitRaw(NET_NS, payload);
   };
 
   if (soundMode !== "none" || (now - entry.lastNetSentAt) >= NET_THROTTLE_MS) {
@@ -1000,13 +1063,13 @@ async function applyWallCommit(sceneId: string, wallId: string, progress: number
 
   if (clearFlagOnly) {
     if (existingFlag !== undefined) {
-      updateData[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+      setFlagDeletion(updateData, MODULE_ID, FLAG_KEY);
     }
   } else if (progress <= BOUNDARY_EPS) {
-    if (existingFlag !== undefined) updateData[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+    if (existingFlag !== undefined) setFlagDeletion(updateData, MODULE_ID, FLAG_KEY);
     if (doc.ds !== states.CLOSED) updateData.ds = states.CLOSED;
   } else if (progress >= (1 - BOUNDARY_EPS)) {
-    if (existingFlag !== undefined) updateData[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+    if (existingFlag !== undefined) setFlagDeletion(updateData, MODULE_ID, FLAG_KEY);
     if (doc.ds !== states.OPEN) updateData.ds = states.OPEN;
   } else {
     const rounded = Math.round(progress * 1000) / 1000;
@@ -1057,6 +1120,9 @@ function handleRemotePeek(data: any) {
   const progress = clamp(Number(data.progress) || 0, 0, 1);
   const entry = getOrCreateEntry(wall, doc);
   clearEntryTimers(entry);
+  if ((data.direction === 1 || data.direction === -1) && isBidirectionalDoor(doc) && entry.current <= 0.03) {
+    applyLocalDoorDirectionInstant(wall, doc, data.direction);
+  }
   entry.localOrigin = false;
   entry.pendingCommit = false;
   entry.target = progress;
@@ -1205,11 +1271,12 @@ function onCanvasWheelCapture(event: any) {
   event.stopPropagation();
   event.stopImmediatePropagation?.();
 
-  const dir = rawDeltaY < 0 ? 1 : -1; // wheel up -> open more, wheel down -> close more
+  const wheelSign = rawDeltaY < 0 ? 1 : -1; // wheel up -> pull / open more, wheel down -> push / close
+  const isBidi = isBidirectionalDoor(doc);
 
   // Locked doors cannot be scrolled open; play localized lock rattle on open attempt
   if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED) {
-    if (dir > 0 && (now - _lastLockedTestAt) >= LOCKED_TEST_COOLDOWN_MS) {
+    if ((isBidi || wheelSign > 0) && (now - _lastLockedTestAt) >= LOCKED_TEST_COOLDOWN_MS) {
       _lastLockedTestAt = now;
       try { wall._playDoorSound("test"); } catch { /* noop */ }
     }
@@ -1225,12 +1292,96 @@ function onCanvasWheelCapture(event: any) {
   const springOmega = getDoorSpringOmega(doc);
   const step = (useFine ? FINE_STEP : NORMAL_STEP) * stepScale * normalizeWheelMagnitude(event);
   const snapEps = Math.min(SNAP_EPS, Math.max(0.008, step * 0.65));
-  let nextTarget = clamp(entry.target + dir * step, 0, 1);
-
-  if (dir < 0 && nextTarget <= snapEps) nextTarget = 0;
-  else if (dir > 0 && nextTarget >= (1 - snapEps)) nextTarget = 1;
 
   const prevTarget = entry.target;
+  let nextTarget = prevTarget;
+  let dir = wheelSign;
+  let sentDirection: 1 | -1 | undefined = undefined;
+
+  if (isBidi) {
+    const sideSign = getDoorObserverSideSign(wall, event);
+    const curDir = getNormalizedWallDirection(doc);
+    const liveSide = curDir === sideSign ? 1 : -1;
+    const liveSigned = entry.current <= 0.005 ? 0 : liveSide * entry.target;
+
+    let st = _bidiScrollStates.get(doc.id);
+    if (!st || (now - st.updatedAt) > ACTIVE_SCROLL_GRACE_MS) {
+      st = { targetSigned: liveSigned, snappedAt: 0, snapWheelSign: 0, updatedAt: now };
+      _bidiScrollStates.set(doc.id, st);
+    } else {
+      st.updatedAt = now;
+    }
+
+    // Center snap hold at 0 absorbs inertial ticks before crossing to opposite side
+    if (Math.abs(st.targetSigned) <= 1e-4 && st.snappedAt > 0) {
+      if (wheelSign === st.snapWheelSign && (now - st.snappedAt) < CENTER_SNAP_HOLD_MS) {
+        entry.ringActiveUntil = now + RING_HOLD_MS;
+        attachTicker();
+        return;
+      }
+      st.snappedAt = 0;
+    }
+
+    const centerSnap = Math.max(CENTER_SNAP_EPS, step * 0.85);
+    const prevSigned = st.targetSigned;
+    let nextSigned = clamp(prevSigned + wheelSign * step, -1, 1);
+
+    const crossingZero = (prevSigned > 0.005 && nextSigned <= 0) || (prevSigned < -0.005 && nextSigned >= 0);
+    const closingIntoCenter = (prevSigned > 0.005 && wheelSign < 0 && nextSigned <= centerSnap)
+      || (prevSigned < -0.005 && wheelSign > 0 && nextSigned >= -centerSnap);
+
+    if (crossingZero || closingIntoCenter) {
+      nextSigned = 0;
+      st.targetSigned = 0;
+      st.snappedAt = now;
+      st.snapWheelSign = wheelSign;
+      _pendingDirSwitches.delete(doc.id);
+      nextTarget = 0;
+      dir = -1;
+    } else {
+      if (wheelSign > 0 && nextSigned >= 1 - snapEps) nextSigned = 1;
+      else if (wheelSign < 0 && nextSigned <= -1 + snapEps) nextSigned = -1;
+
+      st.targetSigned = nextSigned;
+      const nextAbs = Math.abs(nextSigned);
+      const desiredDir: 1 | -1 = nextSigned >= 0 ? sideSign : (sideSign === 1 ? -1 : 1);
+
+      if (entry.current > 0.02 && curDir !== desiredDir) {
+        _pendingDirSwitches.set(doc.id, {
+          doc,
+          wall,
+          desiredDir,
+          targetProgress: nextAbs,
+          openClick: false,
+          sound: false,
+          omega: springOmega
+        });
+        entry.target = 0;
+        entry.omega = springOmega;
+        entry.localOrigin = true;
+        entry.settled = false;
+        entry.ringActiveUntil = now + RING_HOLD_MS;
+        sendNetworkUpdate(entry, "none", false, springOmega);
+        attachTicker();
+        return;
+      }
+
+      _pendingDirSwitches.delete(doc.id);
+      if (curDir !== desiredDir && nextAbs > 0.005) {
+        applyLocalDoorDirectionInstant(wall, doc, desiredDir);
+        applyBidirectionalDirectionOnServer(doc, desiredDir);
+        sentDirection = desiredDir;
+      }
+
+      nextTarget = nextAbs;
+      dir = nextAbs >= prevTarget ? 1 : -1;
+    }
+  } else {
+    nextTarget = clamp(prevTarget + dir * step, 0, 1);
+    if (dir < 0 && nextTarget <= snapEps) nextTarget = 0;
+    else if (dir > 0 && nextTarget >= (1 - snapEps)) nextTarget = 1;
+  }
+
   if (Math.abs(nextTarget - prevTarget) < 1e-6) {
     if (entry.current > 0.005 && entry.current < 0.995) {
       entry.ringActiveUntil = now + RING_HOLD_MS;
@@ -1250,8 +1401,6 @@ function onCanvasWheelCapture(event: any) {
   let soundMode: "none" | "creak" | "close" | "open" = "none";
   if (nextTarget === 0 && prevTarget > 0) {
     entry.commitSoundMode = "close";
-  } else if (nextTarget === 1 && prevTarget < 1) {
-    entry.commitSoundMode = "none";
   } else {
     entry.commitSoundMode = "none";
   }
@@ -1271,7 +1420,7 @@ function onCanvasWheelCapture(event: any) {
     playPeekAudio(wall, doc, "creak", dir > 0);
   }
 
-  sendNetworkUpdate(entry, soundMode, dir > 0, springOmega);
+  sendNetworkUpdate(entry, soundMode, dir > 0, springOmega, sentDirection);
   const openThreshold = getDoorOpenThreshold(doc);
   const crossesOpenState = Boolean(doc.isOpen) !== (nextTarget >= openThreshold);
   scheduleCommit(entry, (nextTarget === 0 || nextTarget === 1 || crossesOpenState) ? 220 : COMMIT_DEBOUNCE_MS);
@@ -1401,17 +1550,92 @@ function installPatches() {
     if (this.eventMode === "none") {
       return false;
     }
-    if (event?.button !== 0 || !isFeatureActive()) {
+    if (event?.button !== 0) {
       return wrapped.call(this, event);
     }
     const wall = this.wall;
     const doc = wall?.document;
+    const isBidi = Boolean(doc?.id && isBidirectionalDoor(doc));
+    const activePeek = isFeatureActive();
+    if (!activePeek && !isBidi) {
+      return wrapped.call(this, event);
+    }
     if (!doc?.id || !isAnimatedDoor(doc)) {
       return wrapped.call(this, event);
     }
     if (!game.user?.can?.("WALL_DOORS")) return wrapped.call(this, event);
     if (game.paused && !game.user?.isGM) return wrapped.call(this, event);
     if (doc.ds === CONST.WALL_DOOR_STATES.LOCKED) return wrapped.call(this, event);
+
+    const sound = !(game.user?.isGM && game.keyboard?.isModifierActive?.("ALT"));
+    if (isBidi) {
+      const pEff = activePeek ? getEffectiveProgress(doc) : null;
+      const liveP = readLiveMeshProgress(wall);
+      const curProgress = pEff !== null ? pEff : (liveP !== null ? liveP : (doc.isOpen ? 1 : 0));
+      const openThreshold = activePeek ? getDoorOpenThreshold(doc) : 0.5;
+      const isClosingNatively = !doc.isOpen && pEff === null && liveP !== null && liveP > 0.03;
+      const isClosedLike = isClosingNatively || (curProgress < openThreshold);
+
+      if (!isClosedLike) {
+        _bidiScrollStates.delete(doc.id);
+        _pendingDirSwitches.delete(doc.id);
+        if (!activePeek) return wrapped.call(this, event);
+      } else {
+        const wantToward = Boolean(event?.shiftKey || game.keyboard?.isModifierActive?.("SHIFT"));
+        const desiredDir = resolveTwoWayDoorDirection(wall, wantToward, event);
+        const curDir = getNormalizedWallDirection(doc);
+        if (curDir !== desiredDir) {
+          event.stopPropagation();
+          if (curProgress > 0.03) {
+            if (activePeek) {
+              const entry = getOrCreateEntry(wall, doc, curProgress);
+              _pendingDirSwitches.set(doc.id, {
+                doc,
+                wall,
+                desiredDir,
+                targetProgress: 1,
+                openClick: true,
+                sound,
+                omega: getDoorClickOmega(doc)
+              });
+              entry.target = 0;
+              entry.omega = getDoorClickOmega(doc);
+              entry.localOrigin = true;
+              entry.settled = false;
+              entry.ringActiveUntil = nowMs() + 250;
+              attachTicker();
+              return true;
+            }
+            // Wait for any active native closing animation to finish smoothly before flipping direction
+            const CA = foundry.canvas?.animation?.CanvasAnimation
+              ?? (typeof CanvasAnimation !== "undefined" ? CanvasAnimation : null);
+            const activeAnims: Promise<any>[] = [];
+            if (CA?.animations && wall?.doorMeshes?.size) {
+              for (const mesh of wall.doorMeshes) {
+                const anim = CA.animations[mesh?.animationId];
+                if (anim?.promise) activeAnims.push(anim.promise);
+              }
+            }
+            if (activeAnims.length) {
+              Promise.allSettled(activeAnims).then(() => {
+                if (!wall.destroyed && !doc.isOpen) {
+                  openBidirectionalDoor(wall, doc, desiredDir, sound);
+                }
+              });
+              return true;
+            }
+          }
+          if (activePeek) {
+            removeEntry(doc.id, { clearRing: false });
+          }
+          if (!game.user?.isGM) {
+            applyLocalDoorDirectionInstant(wall, doc, desiredDir);
+          }
+          return openBidirectionalDoor(wall, doc, desiredDir, sound);
+        }
+        if (!activePeek) return wrapped.call(this, event);
+      }
+    }
 
     const p = getEffectiveProgress(doc);
     if (p === null) {
@@ -1420,7 +1644,6 @@ function installPatches() {
 
     event.stopPropagation();
     const states = CONST.WALL_DOOR_STATES;
-    const sound = !(game.user?.isGM && game.keyboard?.isModifierActive?.("ALT"));
     // Below open threshold (considered closed) -> open fully; at/above threshold (considered open) -> close fully
     const wantOpen = p < getDoorOpenThreshold(doc);
     const wantDs = wantOpen ? states.OPEN : states.CLOSED;
@@ -1441,7 +1664,7 @@ function installPatches() {
     const hasFlag = doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined;
     if (game.user?.isGM) {
       const data: Record<string, any> = { ds: wantDs };
-      if (hasFlag) data[`flags.${MODULE_ID}.-=${FLAG_KEY}`] = null;
+      if (hasFlag) setFlagDeletion(data, MODULE_ID, FLAG_KEY);
       return doc.update(data, { sound });
     }
     if (hasFlag && game.users?.some((u: any) => u.isGM && u.active)) {
@@ -1472,10 +1695,9 @@ function installPatches() {
         if (hasFlag) {
           event?.stopPropagation?.();
           const sound = !(game.user.isGM && game.keyboard?.isModifierActive?.("ALT"));
-          return doc.update({
-            ds: CONST.WALL_DOOR_STATES.LOCKED,
-            [`flags.${MODULE_ID}.-=${FLAG_KEY}`]: null
-          }, { sound });
+          const lockData: Record<string, any> = { ds: CONST.WALL_DOOR_STATES.LOCKED };
+          setFlagDeletion(lockData, MODULE_ID, FLAG_KEY);
+          return doc.update(lockData, { sound });
         }
       }
     }
@@ -1611,6 +1833,7 @@ Hooks.once("init", () => {
 
   syncCache();
   installPatches();
+  registerTwoWayDoors();
 
   registerPeekBridge({
     getProgress: (doc: any) => getEffectiveProgress(doc),
@@ -1708,7 +1931,9 @@ Hooks.once("init", () => {
       if (commit) scheduleCommit(entry, 250);
       attachTicker();
       return true;
-    }
+    },
+    isBidirectional: (wallOrDoc: any) => isBidirectionalDoor(wallOrDoc),
+    resolveDirection: (wall: any, wantToward: boolean, event: any = null) => resolveTwoWayDoorDirection(wall, wantToward, event)
   });
 });
 
@@ -1735,9 +1960,23 @@ Hooks.on("updateWall", (doc: any, changed: any, options: any) => {
     }
     removeEntry(doc.id, { clearRing: true });
     if (isPrimaryActiveGM() && doc.getFlag?.(MODULE_ID, FLAG_KEY) !== undefined) {
-      doc.update({ [`flags.${MODULE_ID}.-=${FLAG_KEY}`]: null }, { sound: false, ssDoorPeekCommit: true }).catch(() => {});
+      const clearPatch: Record<string, any> = {};
+      setFlagDeletion(clearPatch, MODULE_ID, FLAG_KEY);
+      doc.update(clearPatch, { sound: false, ssDoorPeekCommit: true }).catch(() => {});
     }
     return;
+  }
+
+  if ("animation" in changed || flagChanged?.[BIDI_DOOR_FLAG] !== undefined || changed?.flags?.["empyrea-api"]?.[BIDI_DOOR_FLAG] !== undefined) {
+    const ctrl = wall?.doorControl;
+    if (ctrl) {
+      const entry = _entries.get(doc.id);
+      const nr = _nativeRings.get(doc.id);
+      const saved = readSavedFlag(doc);
+      if (entry) drawControlRing(ctrl, entry.current, computeRingHighlight(entry, nowMs()));
+      else if (nr) drawControlRing(ctrl, nr.progress, computeNativeRingHighlight(nr, nowMs()));
+      else if (saved !== null) drawControlRing(ctrl, saved, 0);
+    }
   }
 
   if (flagChanged && (FLAG_KEY in flagChanged || `-=${FLAG_KEY}` in flagChanged)) {
@@ -1782,6 +2021,8 @@ Hooks.on("canvasTearDown", () => {
   _handoffMotion.clear();
   _remoteSeq.clear();
   _suppressNativeAnimateIds.clear();
+  _bidiScrollStates.clear();
+  _pendingDirSwitches.clear();
   _hoveredControl = null;
   _activeScrollWallId = null;
 });

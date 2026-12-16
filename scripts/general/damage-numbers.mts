@@ -16,6 +16,7 @@
  */
 
 import { MODULE_ID } from "../config.mjs";
+import { clamp01, nowWallMs } from "../core/math-utils.mjs";
 import { registerAPI } from "../core/runtime.mjs";
 import { emitAll, registerRawHandler } from "../core/socket-manager.mjs";
 import { getTimeScale, timeController } from "../core/time-dilation.mjs";
@@ -90,7 +91,75 @@ const _preVitals = new Map<string, { hp: number; temp: number }>();
 const _muteUntil = new Map<string, number>();
 const _burstSlots = new Map<string, { nextSlot: number; lastAt: number }>();
 const _livePopups = new Set<FloatingCombatPopup>();
+const _active2DPopups = new Set<FloatingCombatPopup>();
+const _active3DPopups = new Set<FloatingCombatPopup>();
+let _shared2DTicker: any = null;
+let _shared3DRafId: number | null = null;
+let _shared3DLastMs = 0;
 let _overlay3DRoot: any = null;
+
+function _tickAll2DPopups(): void {
+  if (!_active2DPopups.size) {
+    _stopShared2DTicker();
+    return;
+  }
+  const rawDms = _shared2DTicker?.deltaMS;
+  const dtSec = Math.min(Math.max((Number.isFinite(rawDms) ? rawDms : 16.67) / 1000, 0), 0.1);
+  for (const popup of _active2DPopups) {
+    popup._stepFrame(dtSec);
+  }
+  if (!_active2DPopups.size) _stopShared2DTicker();
+}
+
+function _ensureShared2DTicker(): void {
+  if (_shared2DTicker) return;
+  const ticker = canvas?.app?.ticker ?? canvas?.ticker ?? PIXI?.Ticker?.shared;
+  if (!ticker || typeof ticker.add !== "function") return;
+  _shared2DTicker = ticker;
+  ticker.add(_tickAll2DPopups);
+}
+
+function _stopShared2DTicker(): void {
+  if (!_shared2DTicker) return;
+  try { _shared2DTicker.remove(_tickAll2DPopups); } catch { /* ticker already torn down */ }
+  _shared2DTicker = null;
+}
+
+function _tickAll3DPopups(nowMs: number): void {
+  _shared3DRafId = null;
+  if (!_active3DPopups.size || !is3DCanvasActive()) {
+    for (const popup of _active3DPopups) popup.dispose();
+    _shared3DLastMs = 0;
+    return;
+  }
+  const ts = Number.isFinite(nowMs) ? nowMs : nowWallMs();
+  const dtSec = _shared3DLastMs > 0
+    ? Math.min(Math.max((ts - _shared3DLastMs) / 1000, 0), 0.1) * getTimeScale()
+    : 0;
+  _shared3DLastMs = ts;
+  for (const popup of _active3DPopups) {
+    popup._stepFrame3D(dtSec);
+  }
+  if (_active3DPopups.size && typeof requestAnimationFrame === "function") {
+    _shared3DRafId = requestAnimationFrame(_tickAll3DPopups);
+  } else {
+    _shared3DLastMs = 0;
+  }
+}
+
+function _ensureShared3DRaf(): void {
+  if (_shared3DRafId !== null || typeof requestAnimationFrame !== "function") return;
+  _shared3DLastMs = nowWallMs();
+  _shared3DRafId = requestAnimationFrame(_tickAll3DPopups);
+}
+
+function _stopShared3DRaf(): void {
+  if (_shared3DRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(_shared3DRafId);
+  }
+  _shared3DRafId = null;
+  _shared3DLastMs = 0;
+}
 
 function ensure3DOverlayRoot(): any {
   if (typeof document === "undefined") return null;
@@ -223,10 +292,6 @@ function resolvePopupColor(category: string | number, modifier: ModifierKind): n
 // Math Curves & Burst Cascade Slots
 // ─────────────────────────────────────────────────────────────────────────────
 
-function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
-
 /** Continuous power-curve alpha decay: solid start and smooth fade-out at the end of flight. */
 function computePopupAlpha(u: number): number {
   return Math.max(0, 1 - Math.pow(clamp01(u), 2.2));
@@ -258,10 +323,7 @@ class FloatingCombatPopup {
   declare root: any;
   declare labelNode: any;
   declare domEl: any;
-  declare ticker: any;
   declare timerId: any;
-  declare rafId: any;
-  declare lastRafMs: number;
   declare anchor3D: { x: number; y: number; z: number } | null;
   declare disposed: boolean;
   declare originX: number;
@@ -272,8 +334,6 @@ class FloatingCombatPopup {
   declare ay: number;
   declare spinVel: number;
   declare elapsedSec: number;
-  declare _onTick: () => void;
-  declare _onRaf3D: (nowMs: number) => void;
 
   constructor(token: any, item: PopupItem, slot = 0) {
     this.token = token;
@@ -281,10 +341,7 @@ class FloatingCombatPopup {
     this.root = null;
     this.labelNode = null;
     this.domEl = null;
-    this.ticker = null;
     this.timerId = null;
-    this.rafId = null;
-    this.lastRafMs = 0;
     this.anchor3D = null;
     this.disposed = false;
     this.elapsedSec = 0;
@@ -305,8 +362,6 @@ class FloatingCombatPopup {
     this.ay = (38 + Math.random() * 26) * gridScale;
     this.spinVel = side * (1.8 + Math.random() * 2.6);
 
-    this._onTick = () => this._stepFrame();
-    this._onRaf3D = (nowMs: number) => this._stepFrame3D(nowMs);
     _livePopups.add(this);
 
     const delayMs = slot === 0
@@ -353,9 +408,8 @@ class FloatingCombatPopup {
     this.labelNode = textObj;
     canvas.interface.addChild(root);
 
-    const ticker = canvas.app?.ticker ?? canvas.ticker ?? PIXI.Ticker.shared;
-    this.ticker = ticker;
-    ticker.add(this._onTick);
+    _active2DPopups.add(this);
+    _ensureShared2DTicker();
   }
 
   _resolveLabelSpec(): {
@@ -449,22 +503,19 @@ class FloatingCombatPopup {
 
     this.domEl = el;
     this.anchor3D = this._resolveAnchor3D();
-    this.lastRafMs = performance.now();
-    this._stepFrame3D(this.lastRafMs);
-    if (!this.disposed && typeof requestAnimationFrame === "function") {
-      this.rafId = requestAnimationFrame(this._onRaf3D);
+    this._stepFrame3D(0);
+    if (!this.disposed) {
+      _active3DPopups.add(this);
+      _ensureShared3DRaf();
     }
   }
 
-  _stepFrame3D(nowMs: number): void {
-    this.rafId = null;
+  _stepFrame3D(dtSec: number): void {
     if (this.disposed || !this.domEl || !is3DCanvasActive()) {
       this.dispose();
       return;
     }
 
-    const dtSec = this.lastRafMs > 0 ? Math.min(Math.max((nowMs - this.lastRafMs) / 1000, 0), 0.1) * getTimeScale() : 0;
-    this.lastRafMs = nowMs;
     this.elapsedSec += dtSec;
 
     const s = this.elapsedSec;
@@ -492,20 +543,14 @@ class FloatingCombatPopup {
       this.domEl.style.opacity = String(computePopupAlpha(u));
       this.domEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%) scale(${proj.scale.toFixed(3)}) rotate(${rot.toFixed(3)}rad)`;
     }
-
-    if (typeof requestAnimationFrame === "function") {
-      this.rafId = requestAnimationFrame(this._onRaf3D);
-    }
   }
 
-  _stepFrame(): void {
+  _stepFrame(dtSec: number): void {
     if (this.disposed || !this.root || this.root.destroyed) {
       this.dispose();
       return;
     }
 
-    const rawDms = this.ticker?.deltaMS;
-    const dtSec = Math.min(Math.max((Number.isFinite(rawDms) ? rawDms : 16.67) / 1000, 0), 0.1);
     this.elapsedSec += dtSec;
 
     const s = this.elapsedSec;
@@ -532,22 +577,18 @@ class FloatingCombatPopup {
     if (this.disposed) return;
     this.disposed = true;
     _livePopups.delete(this);
+    _active2DPopups.delete(this);
+    _active3DPopups.delete(this);
+    if (!_active2DPopups.size) _stopShared2DTicker();
+    if (!_active3DPopups.size) _stopShared3DRaf();
 
     if (this.timerId !== null) {
       timeController.clearTimeout(this.timerId);
       this.timerId = null;
     }
-    if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
     if (this.domEl) {
       try { this.domEl.remove(); } catch { /* noop */ }
       this.domEl = null;
-    }
-    if (this.ticker) {
-      try { this.ticker.remove(this._onTick); } catch { /* ticker already torn down */ }
-      this.ticker = null;
     }
     if (this.root && !this.root.destroyed) {
       try { this.root.parent?.removeChild?.(this.root); } catch { /* noop */ }
@@ -1141,6 +1182,8 @@ Hooks.once("ready", () => {
 
 Hooks.on("canvasTearDown", () => {
   for (const popup of [..._livePopups]) popup.dispose();
+  _stopShared2DTicker();
+  _stopShared3DRaf();
   _burstSlots.clear();
   remove3DOverlayRoot();
 });

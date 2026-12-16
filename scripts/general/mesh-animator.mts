@@ -1,33 +1,11 @@
 import { registerAPI } from "../core/runtime.mjs";
 import { registerRawHandler, emitRaw } from "../core/socket-manager.mjs";
 import { CanvasEffect, canvasEffects } from "../core/effect-manager.mjs";
+import { EASINGS as MESH_EASING, parseHexRgb } from "../core/math-utils.mjs";
 import { getTokenScaledDeltaMS } from "../core/time-dilation.mjs";
 import { is3DCanvasActive, applyToken3DOffset, resetToken3DOffset, flashToken3D } from "../integrations/levels-3d.mjs";
 
 /* ─── Easing & Offset State ─── */
-
-const MESH_EASING = {
-  linear: (t) => t,
-  easeIn: (t) => t * t,
-  easeOut: (t) => t * (2 - t),
-  easeInOut: (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t),
-  easeInQuad: (t) => t * t,
-  easeOutQuad: (t) => t * (2 - t),
-  easeInOutQuad: (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t),
-  easeOutCubic: (t) => { t--; return t * t * t + 1; },
-  easeInCubic: (t) => t * t * t,
-  easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
-  easeOutQuart: (t) => { t--; return 1 - t * t * t * t; },
-  easeInQuart: (t) => t * t * t * t,
-  easeInOutQuart: (t) => (t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2),
-  easeOutQuint: (t) => 1 - Math.pow(1 - t, 5),
-  easeInSine: (t) => 1 - Math.cos((t * Math.PI) / 2),
-  easeOutSine: (t) => Math.sin((t * Math.PI) / 2),
-  easeInOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
-  easeOutExpo: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t)),
-  easeInBack: (t) => { const s = 1.70158; return t * t * ((s + 1) * t - s); },
-  easeOutBack: (t) => { const s = 1.70158; t--; return t * t * ((s + 1) * t + s) + 1; }
-};
 
 function unwrapShortestAngle(deg) {
   if (!Number.isFinite(deg)) return 0;
@@ -126,33 +104,6 @@ function applyDeformToMesh(token, mesh, written, offset) {
   }
 }
 
-function parseHexRgb(color) {
-  if (typeof color === "number" && Number.isFinite(color)) {
-    return [
-      ((color >> 16) & 0xff) / 255,
-      ((color >> 8) & 0xff) / 255,
-      (color & 0xff) / 255
-    ];
-  }
-  if (typeof color === "string") {
-    const clean = color.trim().replace(/^#/, "");
-    if (clean.length === 3) {
-      return [
-        parseInt(clean[0] + clean[0], 16) / 255,
-        parseInt(clean[1] + clean[1], 16) / 255,
-        parseInt(clean[2] + clean[2], 16) / 255
-      ];
-    }
-    if (clean.length >= 6) {
-      const n = parseInt(clean.slice(0, 6), 16);
-      if (Number.isFinite(n)) {
-        return [((n >> 16) & 0xff) / 255, ((n >> 8) & 0xff) / 255, (n & 0xff) / 255];
-      }
-    }
-  }
-  return [1, 1, 1];
-}
-
 function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity = 0.72 }: any = {}) {
   if (!canvas?.ready) return;
   const token = canvas.tokens?.get(tokenId);
@@ -182,16 +133,20 @@ function flashMeshLocal({ tokenId, color = "#ffffff", duration = 90, intensity =
   }
 
   const filter = new PIXI.ColorMatrixFilter();
+  const mat = [
+    1, 0, 0, 0, 0,
+    0, 1, 0, 0, 0,
+    0, 0, 1, 0, 0,
+    0, 0, 0, 1, 0
+  ];
+  filter.matrix = mat;
   const applyStrength = (k) => {
     const boost = 1 + k * 1.15;
     const tintMix = k * 0.38;
     const keep = boost * (1 - tintMix * 0.35);
-    filter.matrix = [
-      keep, 0,    0,    0, r * tintMix,
-      0,    keep, 0,    0, g * tintMix,
-      0,    0,    keep, 0, b * tintMix,
-      0,    0,    0,    1, 0
-    ];
+    mat[0] = keep; mat[4] = r * tintMix;
+    mat[6] = keep; mat[9] = g * tintMix;
+    mat[12] = keep; mat[14] = b * tintMix;
   };
   applyStrength(effIntensity);
 

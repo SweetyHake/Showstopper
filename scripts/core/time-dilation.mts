@@ -23,6 +23,7 @@ import { MODULE_ID } from '../config.mjs';
 import { registerAPI } from './runtime.mjs';
 import { registerRawHandler, emitRaw } from './socket-manager.mjs';
 import { registerCanvasAnimationMiddleware } from './canvas-animation-hook.mjs';
+import { clamp, EASINGS, nowWallMs as nowRealMs, parseColorHex } from './math-utils.mjs';
 
 const SOCKET_NS = 'ss:time-dilation';
 const SETTING_TOGGLE_PERCENT = 'timeDilationPercent';
@@ -58,18 +59,6 @@ export const TIME_PRESETS = Object.freeze({
   FAST: 2.0
 });
 
-const EASINGS: Record<string, (t: number) => number> = {
-  linear: (t) => t,
-  easeInQuad: (t) => t * t,
-  easeOutQuad: (t) => 1 - (1 - t) * (1 - t),
-  easeInOutQuad: (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2),
-  easeInCubic: (t) => t * t * t,
-  easeOutCubic: (t) => 1 - Math.pow(1 - t, 3),
-  easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
-  easeInOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
-  easeOutExpo: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t))
-};
-
 const VISUAL_STYLES: Record<string, { tint: number; alpha: number }> = {
   none: { tint: 0xffffff, alpha: 0 },
   bulletTime: { tint: 0x467cd4, alpha: 0.50 },
@@ -77,31 +66,10 @@ const VISUAL_STYLES: Record<string, { tint: number; alpha: number }> = {
   freeze: { tint: 0x6ea8e0, alpha: 0.56 }
 };
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
 function resolveEasing(easing: any): (t: number) => number {
   if (typeof easing === 'function') return easing;
   if (typeof easing === 'string' && EASINGS[easing]) return EASINGS[easing];
   return EASINGS.easeOutCubic;
-}
-
-function parseColorHex(raw: any): number | null {
-  if (raw === null || raw === undefined || raw === false) return null;
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw & 0xffffff;
-  if (typeof raw === 'string') {
-    const clean = raw.trim().replace(/^#/, '');
-    if (clean.length === 3) {
-      const n = parseInt(clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2], 16);
-      return Number.isFinite(n) ? n : null;
-    }
-    if (clean.length >= 6) {
-      const n = parseInt(clean.slice(0, 6), 16);
-      return Number.isFinite(n) ? n : null;
-    }
-  }
-  return null;
 }
 
 function sanitizeScale(raw: any, fallback = 1): number {
@@ -130,12 +98,6 @@ export function scaleToPercent(scale: any): number {
   if (!Number.isFinite(s) || s >= 1) return 0;
   if (s <= 0) return 100;
   return clamp(Math.round((1 - s) * 10000) / 100, MIN_PERCENT, MAX_PERCENT);
-}
-
-function nowRealMs(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
 }
 
 /* ─── Procedural Time-Warp Audio (Zero External Assets) ─── */
@@ -231,8 +193,12 @@ interface TrackedAudioState {
   baseRate: number;
   pausedByUs: boolean;
   origPreservesPitch?: boolean;
+  pitchDisabled?: boolean;
+  lastAppliedRate?: number;
   cleanupBound?: boolean;
 }
+
+const VIDEO_FULL_SCAN_INTERVAL_MS = 250;
 
 /* ─── Core Controller ─── */
 
@@ -270,6 +236,8 @@ class TimeDilationController {
   declare _lastControlActive: boolean;
   declare _simAnchorReal: number;
   declare _simAnchorValue: number;
+  declare _videoFullScanAccumMs: number;
+  declare _syncedMediaInTick: boolean;
 
   constructor() {
     this._layers = new Map();
@@ -306,6 +274,8 @@ class TimeDilationController {
     const t0 = nowRealMs();
     this._simAnchorReal = t0;
     this._simAnchorValue = t0;
+    this._videoFullScanAccumMs = 0;
+    this._syncedMediaInTick = false;
   }
 
   /**
@@ -1351,6 +1321,10 @@ class TimeDilationController {
     }
     this._lastTickMs = now;
     this._rawDeltaMS = rawDtMs;
+    this._syncedMediaInTick = false;
+    if (Math.abs(this._scale - 1) > EPSILON || this._ramp) {
+      this._videoFullScanAccumMs += rawDtMs;
+    }
 
     // 1) Expire TTL layers if any
     if (this._layers.size > 0) {
@@ -1371,12 +1345,13 @@ class TimeDilationController {
       const r = this._ramp;
       r.elapsedMs += rawDtMs;
       const p = r.durationMs > 0 ? clamp(r.elapsedMs / r.durationMs, 0, 1) : 1;
-      const nextScale = r.from + (r.to - r.from) * r.ease(p);
-      this._applyScaleImmediate(nextScale);
       if (p >= 1) {
         this._ramp = null;
         this._applyScaleImmediate(r.to);
         for (const res of r.resolvers) res();
+      } else {
+        const nextScale = r.from + (r.to - r.from) * r.ease(p);
+        this._applyScaleImmediate(nextScale);
       }
     }
 
@@ -1386,7 +1361,7 @@ class TimeDilationController {
     this._virtualNowMs += scaledDt;
 
     if (this._timers.size > 0 && scaledDt >= 0) {
-      const ready: ScaledTimerEntry[] = [];
+      let ready: ScaledTimerEntry[] | null = null;
       for (const entry of this._timers.values()) {
         if (entry.cancelled) {
           this._timers.delete(entry.id);
@@ -1394,31 +1369,41 @@ class TimeDilationController {
         }
         entry.remainingMs -= scaledDt;
         if (entry.remainingMs <= 0) {
+          if (!ready) ready = [];
           ready.push(entry);
         }
       }
-      for (const entry of ready) {
-        if (entry.cancelled) continue;
-        this._timers.delete(entry.id);
-        if (entry.ownerEffect) {
-          this._effectTimers.get(entry.ownerEffect)?.delete(entry);
-        }
-        try {
-          entry.fn();
-        } catch (err) {
-          console.error(`${MODULE_ID} | time-dilation scaled timer failed:`, err);
+      if (ready) {
+        for (let i = 0; i < ready.length; i++) {
+          const entry = ready[i];
+          if (entry.cancelled) continue;
+          this._timers.delete(entry.id);
+          if (entry.ownerEffect) {
+            this._effectTimers.get(entry.ownerEffect)?.delete(entry);
+          }
+          try {
+            entry.fn();
+          } catch (err) {
+            console.error(`${MODULE_ID} | time-dilation scaled timer failed:`, err);
+          }
         }
       }
     }
 
-    // 4) Keep all live canvas videos, Sequencer effects & active audio synchronized when active
-    if (Math.abs(this._scale - 1) > EPSILON) {
-      this._syncAllVideos(this._scale);
-      if (this._affectAudio) this._syncAllAudio(this._scale);
-      else if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
-    } else {
-      if (this._trackedVideos.size > 0) this._restoreAllVideos();
-      if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+    // 4) Keep live canvas videos, Sequencer effects & active audio synchronized when active
+    //    (skip duplicate pass if step 2 already synced media during a ramp on this same frame)
+    if (!this._syncedMediaInTick) {
+      if (Math.abs(this._scale - 1) > EPSILON) {
+        const doFullScan = this._videoFullScanAccumMs >= VIDEO_FULL_SCAN_INTERVAL_MS;
+        if (doFullScan) this._videoFullScanAccumMs = 0;
+        this._syncAllVideos(this._scale, doFullScan);
+        if (this._affectAudio) this._syncAllAudio(this._scale);
+        else if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+      } else {
+        this._videoFullScanAccumMs = 0;
+        if (this._trackedVideos.size > 0) this._restoreAllVideos();
+        if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
+      }
     }
 
     // 5) Update optional 1-pass GPU tint overlay
@@ -1455,12 +1440,16 @@ class TimeDilationController {
       sharedTicker.speed = clean;
     }
 
-    // Immediately sync videos & audio on scale changes
+    // Immediately sync videos & audio on scale changes (full scan on first entry, when ramp finishes, or every 250ms during long ramps)
+    this._syncedMediaInTick = true;
     if (Math.abs(clean - 1) > EPSILON) {
-      this._syncAllVideos(clean);
+      const needFull = Math.abs(prev - 1) <= EPSILON || !this._ramp || this._videoFullScanAccumMs >= VIDEO_FULL_SCAN_INTERVAL_MS;
+      if (needFull) this._videoFullScanAccumMs = 0;
+      this._syncAllVideos(clean, needFull);
       if (this._affectAudio) this._syncAllAudio(clean);
       else if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
     } else {
+      this._videoFullScanAccumMs = 0;
       if (this._trackedVideos.size > 0) this._restoreAllVideos();
       if (this._trackedAudioNodes.size > 0 || this._trackedAudioElements.size > 0) this._restoreAllAudio();
     }
@@ -1547,7 +1536,7 @@ class TimeDilationController {
   }
 
   _restoreAllVideos(): void {
-    for (const video of [...this._trackedVideos]) {
+    for (const video of this._trackedVideos) {
       this._restoreSingleVideo(video);
     }
     this._trackedVideos.clear();
@@ -1574,18 +1563,30 @@ class TimeDilationController {
     }
   }
 
-  _syncAllVideos(scale: number): void {
+  _syncAllVideos(scale: number, fullScan = true): void {
     this._ignoredVideoScratch.clear();
-    const tokens = (globalThis as any).canvas?.tokens?.placeables;
-    if (this._ignoredTokenIds.size > 0 && Array.isArray(tokens)) {
-      for (let i = 0; i < tokens.length; i++) {
-        const tok = tokens[i];
-        const tokId = tok?.id ?? tok?.document?.id;
-        if (tokId && this._ignoredTokenIds.has(tokId)) {
+    const tokensLayer = (globalThis as any).canvas?.tokens;
+    const tokens = tokensLayer?.placeables;
+    if (this._ignoredTokenIds.size > 0) {
+      if (typeof tokensLayer?.get === 'function') {
+        for (const tokId of this._ignoredTokenIds) {
+          const tok = tokensLayer.get(tokId);
           const src = tok?.mesh?.texture?.baseTexture?.resource?.source;
           if (this._isVideoElement(src)) {
             this._ignoredVideoScratch.add(src);
             this._restoreSingleVideo(src);
+          }
+        }
+      } else if (Array.isArray(tokens)) {
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
+          const tokId = tok?.id ?? tok?.document?.id;
+          if (tokId && this._ignoredTokenIds.has(tokId)) {
+            const src = tok?.mesh?.texture?.baseTexture?.resource?.source;
+            if (this._isVideoElement(src)) {
+              this._ignoredVideoScratch.add(src);
+              this._restoreSingleVideo(src);
+            }
           }
         }
       }
@@ -1597,6 +1598,15 @@ class TimeDilationController {
       for (let i = 0; i < seqEffects.length; i++) {
         this._syncSequencerEffect(seqEffects[i], scale);
       }
+    }
+
+    if (!fullScan) {
+      // Fast steady-state path: update only already-discovered video elements (O(active videos) instead of O(all textures))
+      for (const video of this._trackedVideos) {
+        this._applyVideoScale(video, scale);
+      }
+      this._ignoredVideoScratch.clear();
+      return;
     }
 
     // 2) PIXI BaseTextureCache video resources (covers scene background, tiles, tokens, FXMaster, etc.)
@@ -1692,8 +1702,15 @@ class TimeDilationController {
     }
     // WebAudio AudioBufferSourceNode natively supports playbackRate === 0 (true audio freeze)
     const desired = clamp(st.baseRate * scale, 0, MAX_AUDIO_PLAYBACK_RATE);
+    const param = node.playbackRate;
+    if (
+      st.lastAppliedRate !== undefined &&
+      Math.abs(st.lastAppliedRate - desired) <= 0.002 &&
+      Math.abs(param.value - desired) <= 0.002
+    ) {
+      return;
+    }
     try {
-      const param = node.playbackRate;
       const now = node.context?.currentTime;
       if (Number.isFinite(now) && typeof param.cancelScheduledValues === 'function' && typeof param.setValueAtTime === 'function') {
         param.cancelScheduledValues(now);
@@ -1702,6 +1719,7 @@ class TimeDilationController {
       if (Math.abs(param.value - desired) > 0.002) {
         param.value = desired;
       }
+      st.lastAppliedRate = desired;
     } catch { /* ignore stopped or detached AudioBufferSourceNode */ }
   }
 
@@ -1711,7 +1729,7 @@ class TimeDilationController {
     if (!st) {
       const baseRate = Number.isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1;
       const origPreservesPitch = typeof el.preservesPitch === 'boolean' ? el.preservesPitch : true;
-      st = { baseRate, pausedByUs: false, origPreservesPitch, cleanupBound: false };
+      st = { baseRate, pausedByUs: false, origPreservesPitch, pitchDisabled: false, cleanupBound: false };
       this._audioElementStates.set(el, st);
       this._trackedAudioElements.add(el);
       if (typeof el.addEventListener === 'function') {
@@ -1724,12 +1742,15 @@ class TimeDilationController {
       }
     }
 
-    // Disable pitch preservation during dilation so slow-mo / speed-up shifts pitch naturally like cinema tape
-    try {
-      if ('preservesPitch' in el) el.preservesPitch = false;
-      if ('mozPreservesPitch' in el) el.mozPreservesPitch = false;
-      if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = false;
-    } catch { /* ignore */ }
+    // Disable pitch preservation once on dilation entry so slow-mo / speed-up shifts pitch naturally like cinema tape
+    if (!st.pitchDisabled) {
+      st.pitchDisabled = true;
+      try {
+        if ('preservesPitch' in el) el.preservesPitch = false;
+        if ('mozPreservesPitch' in el) el.mozPreservesPitch = false;
+        if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = false;
+      } catch { /* ignore */ }
+    }
 
     const desired = st.baseRate * scale;
     if (desired < MIN_AUDIO_PLAYBACK_RATE) {
@@ -1792,11 +1813,11 @@ class TimeDilationController {
   }
 
   _restoreAllAudio(): void {
-    for (const node of [...this._trackedAudioNodes]) {
+    for (const node of this._trackedAudioNodes) {
       this._restoreSingleAudioNode(node);
     }
     this._trackedAudioNodes.clear();
-    for (const el of [...this._trackedAudioElements]) {
+    for (const el of this._trackedAudioElements) {
       this._restoreSingleAudioElement(el);
     }
     this._trackedAudioElements.clear();
@@ -1824,11 +1845,11 @@ class TimeDilationController {
       }
     }
     // 2) All tracked WebAudio BufferSource nodes (covers direct WebAudio playback & Sound buffer nodes)
-    for (const node of [...this._trackedAudioNodes]) {
+    for (const node of this._trackedAudioNodes) {
       this._applyAudioBufferNodeScale(node, scale);
     }
     // 3) All tracked HTMLAudioElements
-    for (const el of [...this._trackedAudioElements]) {
+    for (const el of this._trackedAudioElements) {
       if (el?.ended) {
         this._restoreSingleAudioElement(el);
       } else {

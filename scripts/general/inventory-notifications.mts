@@ -199,6 +199,18 @@ function readItemQuantity(item: any): number {
   return Number.isFinite(q) ? q : 1;
 }
 
+function isContainerItem(item: any): boolean {
+  const type = String(item?.type ?? "").toLowerCase();
+  return isPf2e() ? type === "backpack" : type === "container";
+}
+
+function readItemContainerId(item: any): string | null {
+  const raw = isPf2e()
+    ? (item?.system?.containerId ?? item?.container?.id ?? null)
+    : (item?.system?.container ?? null);
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
 let _paletteCache: Record<RarityKey, string> | null = null;
 
 function getPalette(): Record<RarityKey, string> {
@@ -297,28 +309,104 @@ interface ItemSnapshot {
   img: string;
   quantity: number;
   rarities: RarityKey[];
+  containerId: string | null;
+}
+
+type InventoryAction = "gained" | "lost" | "bought" | "sold" | "dropped" | "given" | "stored";
+
+const GAIN_ACTIONS: ReadonlySet<InventoryAction> = new Set(["gained", "bought"]);
+const LOSS_ACTIONS: ReadonlySet<InventoryAction> = new Set(["lost", "sold", "dropped", "given", "stored"]);
+
+const FALLBACK_ACTION_LABELS: Readonly<Record<InventoryAction, string>> = Object.freeze({
+  gained: "Получено",
+  lost: "Утеряно",
+  bought: "Куплено",
+  sold: "Продано",
+  dropped: "Выброшено",
+  given: "Передано",
+  stored: "Убрано"
+});
+
+function isGainAction(action: InventoryAction): boolean {
+  return GAIN_ACTIONS.has(action);
+}
+
+function isValidInventoryAction(value: unknown): value is InventoryAction {
+  return typeof value === "string" && value in FALLBACK_ACTION_LABELS;
+}
+
+interface PendingContribution {
+  itemId: string;
+  containerId: string | null;
+  delta: number;
 }
 
 interface PendingDelta {
+  actor: any;
   name: string;
+  cleanName: string;
   img: string;
   rarities: RarityKey[];
   delta: number;
+  action: InventoryAction | null;
+  contributions: PendingContribution[];
   timer: number;
+}
+
+interface RecentContainerEvent {
+  sign: 1 | -1;
+  containerId: string | null;
+  expiresAt: number;
+}
+
+interface ActionHintEntry {
+  action: InventoryAction;
+  expiresAt: number;
+  token: number;
+}
+
+function getActorSnapshotKey(actor: any): string {
+  return String(actor?.uuid || actor?.id || "");
+}
+
+function isAssignedActorItem(actor: any, item: any): boolean {
+  const parent = item?.parent;
+  if (!actor || !parent) return false;
+  if (parent === actor) return true;
+  if (Boolean(parent.isToken) !== Boolean(actor.isToken)) return false;
+  if (actor.uuid && parent.uuid) return parent.uuid === actor.uuid;
+  return parent.id === actor.id;
+}
+
+function isSuppressedOperation(options: any): boolean {
+  return Boolean(options?.showstopper?.silent || options?.showstopperSuppress);
 }
 
 class InventoryNotificationFeed {
   declare _snapshots: Map<string, Map<string, ItemSnapshot>>;
   declare _pending: Map<string, PendingDelta>;
+  declare _activeToasts: Map<string, HTMLElement>;
+  declare _suppressedActors: Map<string, number>;
+  declare _actionHints: Map<string, ActionHintEntry>;
+  declare _recentContainers: Map<string, RecentContainerEvent>;
+  declare _hintSeq: number;
   declare _initialized: boolean;
   static readonly DISPLAY_MS = 4000;
   static readonly MAX_VISIBLE = 10;
-  /** Changes to the same item within this window are netted (splits and stack merges cancel out). */
-  static readonly SETTLE_MS = 450;
+  /** Short batching window to coalesce multi-item pickups/splits without perceptible delay. */
+  static readonly SETTLE_MS = 120;
+  static readonly ACTION_HINT_TAIL_MS = 350;
+  /** Window to suppress nested item toasts when their parent container is created or deleted. */
+  static readonly CONTAINER_EVENT_TTL_MS = 300;
 
   constructor() {
     this._snapshots = new Map();
     this._pending = new Map();
+    this._activeToasts = new Map();
+    this._suppressedActors = new Map();
+    this._actionHints = new Map();
+    this._recentContainers = new Map();
+    this._hintSeq = 0;
     this._initialized = false;
   }
 
@@ -345,8 +433,101 @@ class InventoryNotificationFeed {
     return el;
   }
 
+  _resolveSuppressKey(actorOrId: any): string {
+    if (!actorOrId) return "*";
+    if (typeof actorOrId === "string") return actorOrId;
+    return getActorSnapshotKey(actorOrId) || "*";
+  }
+
+  isActorSuppressed(actor?: any): boolean {
+    if ((this._suppressedActors.get("*") ?? 0) > 0) return true;
+    if (!actor) return false;
+    const key = getActorSnapshotKey(actor);
+    if (key && (this._suppressedActors.get(key) ?? 0) > 0) return true;
+    if (actor.id && actor.id !== key && (this._suppressedActors.get(actor.id) ?? 0) > 0) return true;
+    return false;
+  }
+
+  suppress<T>(actorOrId: any, fn: () => T): T {
+    const key = this._resolveSuppressKey(actorOrId);
+    this._suppressedActors.set(key, (this._suppressedActors.get(key) ?? 0) + 1);
+    const release = () => {
+      const next = (this._suppressedActors.get(key) ?? 1) - 1;
+      if (next <= 0) this._suppressedActors.delete(key);
+      else this._suppressedActors.set(key, next);
+    };
+    try {
+      const res = fn();
+      if (res && typeof (res as any).then === "function") {
+        return (res as unknown as Promise<unknown>).finally(release) as unknown as T;
+      }
+      release();
+      return res;
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
+
+  setActionHint(actorOrId: any, action: InventoryAction, ttlMs = 1500): void {
+    if (!isValidInventoryAction(action)) return;
+    const key = this._resolveSuppressKey(actorOrId);
+    const token = ++this._hintSeq;
+    this._actionHints.set(key, { action, expiresAt: Date.now() + Math.max(50, ttlMs), token });
+  }
+
+  withAction<T>(actorOrId: any, action: InventoryAction, fn: () => T): T {
+    if (!isValidInventoryAction(action)) return fn();
+    const key = this._resolveSuppressKey(actorOrId);
+    const token = ++this._hintSeq;
+    const prev = this._actionHints.get(key);
+    this._actionHints.set(key, { action, expiresAt: Number.POSITIVE_INFINITY, token });
+    const release = () => {
+      const cur = this._actionHints.get(key);
+      if (cur && cur.token === token) {
+        if (prev && prev.expiresAt > Date.now()) {
+          this._actionHints.set(key, prev);
+        } else {
+          cur.expiresAt = Date.now() + InventoryNotificationFeed.ACTION_HINT_TAIL_MS;
+        }
+      }
+    };
+    try {
+      const res = fn();
+      if (res && typeof (res as any).then === "function") {
+        return (res as unknown as Promise<unknown>).finally(release) as unknown as T;
+      }
+      release();
+      return res;
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
+
+  _resolveActionHint(actor: any, delta: number): InventoryAction | null {
+    if (!this._actionHints.size) return null;
+    const now = Date.now();
+    const wantGain = delta > 0;
+    const keys = [getActorSnapshotKey(actor), actor?.id, "*"];
+    for (const key of keys) {
+      if (!key) continue;
+      const entry = this._actionHints.get(key);
+      if (!entry) continue;
+      if (entry.expiresAt < now) {
+        this._actionHints.delete(key);
+        continue;
+      }
+      if (wantGain ? GAIN_ACTIONS.has(entry.action) : LOSS_ACTIONS.has(entry.action)) {
+        return entry.action;
+      }
+    }
+    return null;
+  }
+
   captureActor(actor: any): void {
-    if (!actor?.id) return;
+    const actorKey = getActorSnapshotKey(actor);
+    if (!actorKey) return;
     const snap = new Map<string, ItemSnapshot>();
     for (const item of actor.items ?? []) {
       if (!isTrackableItem(item)) continue;
@@ -354,42 +535,111 @@ class InventoryNotificationFeed {
         name: readItemDisplayName(item),
         img: readItemDisplayImg(item),
         quantity: readItemQuantity(item),
-        rarities: readItemRarities(item)
+        rarities: readItemRarities(item),
+        containerId: readItemContainerId(item)
       });
     }
-    this._snapshots.set(actor.id, snap);
+    this._snapshots.set(actorKey, snap);
   }
 
   /** Snapshot entry for an item, capturing the whole actor first if it was never tracked. */
   _setSnapshot(actor: any, item: any, quantity: number): void {
-    let snap = this._snapshots.get(actor.id);
+    const actorKey = getActorSnapshotKey(actor);
+    if (!actorKey) return;
+    let snap = this._snapshots.get(actorKey);
     if (!snap) {
       this.captureActor(actor);
-      snap = this._snapshots.get(actor.id);
+      snap = this._snapshots.get(actorKey);
     }
     snap?.set(item.id, {
       name: readItemDisplayName(item),
       img: readItemDisplayImg(item),
       quantity,
-      rarities: readItemRarities(item)
+      rarities: readItemRarities(item),
+      containerId: readItemContainerId(item)
     });
   }
 
+  _recordContainerEvent(actor: any, item: any, sign: 1 | -1, containerId: string | null): void {
+    const actorKey = getActorSnapshotKey(actor);
+    if (!actorKey || !item?.id) return;
+    const now = Date.now();
+    if (this._recentContainers.size > 32) {
+      for (const [k, rec] of this._recentContainers.entries()) {
+        if (rec.expiresAt < now) this._recentContainers.delete(k);
+      }
+    }
+    this._recentContainers.set(`${actorKey}|${item.id}`, {
+      sign,
+      containerId,
+      expiresAt: now + InventoryNotificationFeed.CONTAINER_EVENT_TTL_MS
+    });
+  }
+
+  _isInsideRecentContainer(actor: any, containerId: string | null, sign: 1 | -1): boolean {
+    if (!containerId || !this._recentContainers.size) return false;
+    const actorKey = getActorSnapshotKey(actor);
+    if (!actorKey) return false;
+    const snap = this._snapshots.get(actorKey);
+    const now = Date.now();
+    const visited = new Set<string>();
+    let cur: string | null = containerId;
+    for (let depth = 0; depth < 12 && cur && !visited.has(cur); depth++) {
+      visited.add(cur);
+      const mapKey = `${actorKey}|${cur}`;
+      const rec = this._recentContainers.get(mapKey);
+      if (rec) {
+        if (rec.expiresAt < now) {
+          this._recentContainers.delete(mapKey);
+        } else if (rec.sign === sign) {
+          return true;
+        } else {
+          cur = rec.containerId;
+          continue;
+        }
+      }
+      const liveParent = actor?.items?.get?.(cur);
+      cur = (liveParent ? readItemContainerId(liveParent) : null) ?? snap?.get(cur)?.containerId ?? null;
+    }
+    return false;
+  }
+
   /**
-   * Accumulate a quantity change per item name and show only the net result once things settle.
-   * Splitting 3 torches into 3 stacks, merging stacks or moving between containers nets to zero and stays silent.
+   * Accumulate a quantity change per item identity and show only the net result once things settle.
+   * Multi-stack pickups coalesce into one toast, while any uncaught split/merge nets to zero.
    */
-  _queueDelta(item: any, delta: number): void {
+  _queueDelta(
+    actor: any,
+    item: any,
+    delta: number,
+    explicitAction?: InventoryAction | null,
+    containerId?: string | null
+  ): void {
     if (!Number.isFinite(delta) || delta === 0) return;
     const name = readItemDisplayName(item);
-    const key = name.replace(/\s*\[[^\]]*\]/g, "").trim();
+    const cleanName = name.replace(/\s*\[[^\]]*\]/g, "").trim();
+    const img = readItemDisplayImg(item);
+    const rarities = readItemRarities(item);
+    const hinted = explicitAction ?? this._resolveActionHint(actor, delta);
+    const key = `${cleanName}|${img}|${rarities.join(",")}|${hinted ?? ""}`;
     let entry = this._pending.get(key);
     if (!entry) {
-      entry = { name, img: readItemDisplayImg(item), rarities: readItemRarities(item), delta: 0, timer: 0 };
+      entry = { actor, name, cleanName, img, rarities, delta: 0, action: hinted ?? null, contributions: [], timer: 0 };
       this._pending.set(key, entry);
+    } else if (hinted && !entry.action) {
+      entry.action = hinted;
     }
     entry.delta += delta;
+    entry.contributions.push({
+      itemId: String(item?.id ?? ""),
+      containerId: containerId !== undefined ? containerId : readItemContainerId(item),
+      delta
+    });
     clearTimeout(entry.timer);
+    if (entry.delta === 0) {
+      this._pending.delete(key);
+      return;
+    }
     entry.timer = window.setTimeout(() => this._flushDelta(key), InventoryNotificationFeed.SETTLE_MS);
   }
 
@@ -397,60 +647,105 @@ class InventoryNotificationFeed {
     const entry = this._pending.get(key);
     this._pending.delete(key);
     if (!entry || entry.delta === 0 || !isNotificationsOn()) return;
+
+    let effectiveDelta = 0;
+    for (const c of entry.contributions) {
+      if (c.delta === 0) continue;
+      const sign: 1 | -1 = c.delta > 0 ? 1 : -1;
+      const liveItem = sign > 0 && c.itemId ? entry.actor?.items?.get?.(c.itemId) : null;
+      const cid = (liveItem ? readItemContainerId(liveItem) : null) ?? c.containerId;
+      if (this._isInsideRecentContainer(entry.actor, cid, sign)) continue;
+      effectiveDelta += c.delta;
+    }
+    if (effectiveDelta === 0) return;
+
+    const defaultAction: InventoryAction = effectiveDelta > 0 ? "gained" : "lost";
+    const resolvedAction: InventoryAction =
+      entry.action && (effectiveDelta > 0 ? GAIN_ACTIONS.has(entry.action) : LOSS_ACTIONS.has(entry.action))
+        ? entry.action
+        : defaultAction;
     this.pushToast({
-      action: entry.delta > 0 ? "gained" : "lost",
+      action: resolvedAction,
       name: entry.name,
       img: entry.img,
-      quantity: Math.abs(entry.delta),
+      quantity: Math.abs(effectiveDelta),
       rarities: entry.rarities
     });
   }
 
-  onCreateItem(item: any): void {
-    if (!isNotificationsOn()) return;
+  onCreateItem(item: any, options?: any): void {
     const actor = this._assignedActor();
-    if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item)) return;
+    if (!actor || !isAssignedActorItem(actor, item) || !isTrackableItem(item)) return;
 
     const qty = Math.max(0, readItemQuantity(item));
+    const containerId = readItemContainerId(item);
     this._setSnapshot(actor, item, qty);
-    this._queueDelta(item, qty);
+    if (!isNotificationsOn() || isSuppressedOperation(options) || this.isActorSuppressed(actor)) return;
+    if (isContainerItem(item) && qty > 0) {
+      this._recordContainerEvent(actor, item, 1, containerId);
+    }
+    const optAction = isValidInventoryAction(options?.showstopper?.action) ? options.showstopper.action : null;
+    this._queueDelta(actor, item, qty, optAction, containerId);
   }
 
-  onDeleteItem(item: any): void {
-    if (!isNotificationsOn()) return;
+  onDeleteItem(item: any, options?: any): void {
     const actor = this._assignedActor();
-    if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item)) return;
+    if (!actor || !isAssignedActorItem(actor, item) || !isTrackableItem(item)) return;
 
-    const snap = this._snapshots.get(actor.id);
-    const prevQty = snap?.get(item.id)?.quantity;
+    const snap = this._snapshots.get(getActorSnapshotKey(actor));
+    const prevSnap = snap?.get(item.id);
+    const prevQty = prevSnap?.quantity;
     const qty = typeof prevQty === "number" ? prevQty : readItemQuantity(item);
+    const containerId = readItemContainerId(item) ?? prevSnap?.containerId ?? null;
     snap?.delete(item.id);
-    if (qty > 0) this._queueDelta(item, -qty);
+    if (!isNotificationsOn() || isSuppressedOperation(options) || this.isActorSuppressed(actor)) return;
+    if (isContainerItem(item) && qty > 0) {
+      this._recordContainerEvent(actor, item, -1, containerId);
+    }
+    const optAction = isValidInventoryAction(options?.showstopper?.action) ? options.showstopper.action : null;
+    if (qty > 0) this._queueDelta(actor, item, -qty, optAction, containerId);
   }
 
-  onUpdateItem(item: any, changes: any): void {
-    if (!isNotificationsOn()) return;
-    const actor = this._assignedActor();
-    if (!actor || item?.parent?.id !== actor.id || !isTrackableItem(item)) return;
-
+  onUpdateItem(item: any, changes: any, options?: any): void {
+    const containerChanged =
+      changes?.system !== undefined &&
+      ("container" in changes.system || "containerId" in changes.system);
     const nextQty = changes?.system?.quantity;
-    if (nextQty === undefined) return;
+    if (nextQty === undefined && !containerChanged) return;
 
-    const prevMap = this._snapshots.get(actor.id);
+    const actor = this._assignedActor();
+    if (!actor || !isAssignedActorItem(actor, item) || !isTrackableItem(item)) return;
+
+    const actorKey = getActorSnapshotKey(actor);
+    const prevMap = this._snapshots.get(actorKey);
     if (!prevMap) {
       this.captureActor(actor);
       return;
+    }
+
+    if (containerChanged) {
+      const nextCid = readItemContainerId(item);
+      const prev = prevMap.get(item.id);
+      if (prev) prev.containerId = nextCid;
+      for (const entry of this._pending.values()) {
+        for (const c of entry.contributions) {
+          if (c.itemId === item.id) c.containerId = nextCid;
+        }
+      }
+      if (nextQty === undefined) return;
     }
 
     const oldQty = prevMap.get(item.id)?.quantity ?? 0;
     const next = Number(nextQty);
     if (!Number.isFinite(next)) return;
     this._setSnapshot(actor, item, next);
-    this._queueDelta(item, next - oldQty);
+    if (!isNotificationsOn() || isSuppressedOperation(options) || this.isActorSuppressed(actor)) return;
+    const optAction = isValidInventoryAction(options?.showstopper?.action) ? options.showstopper.action : null;
+    this._queueDelta(actor, item, next - oldQty, optAction, readItemContainerId(item));
   }
 
   pushToast({ action, name, img, quantity, rarities }: {
-    action: "gained" | "lost";
+    action: InventoryAction;
     name: string;
     img: string;
     quantity: number;
@@ -459,28 +754,34 @@ class InventoryNotificationFeed {
     if (!isNotificationsOn()) return;
     const cleanName = name.replace(/\s*\[[^\]]*\]/g, "").trim();
     const container = this._ensureContainer();
+    const sign = isGainAction(action) ? "+" : "-";
+    const toastKey = `${action}|${cleanName}`;
 
-    // Coalesce repeated notifications for the same item and direction
-    const active = Array.from(container.querySelectorAll(".inventory-notification:not(.fade-out)")) as any[];
-    const match = active.find(el => el.dataset.itemName === cleanName && el.dataset.action === action);
-    if (match) {
-      const qtyNode = match.querySelector(".item-quantity");
+    // O(1) coalescing of repeated notifications for the same item and action
+    const existing = this._activeToasts.get(toastKey) as any;
+    if (existing && existing.isConnected && !existing.classList.contains("fade-out")) {
+      const qtyNode = existing._ssQtyNode ?? existing.querySelector(".item-quantity");
       if (qtyNode) {
-        const cur = parseInt(String(qtyNode.textContent || "").replace(/^[+-]/, ""), 10) || 0;
-        qtyNode.textContent = `${action === "gained" ? "+" : "-"}${cur + quantity}`;
+        const cur = Number(existing._ssQty) || parseInt(String(qtyNode.textContent || "").replace(/^[+-]/, ""), 10) || 0;
+        const nextTotal = cur + quantity;
+        existing._ssQty = nextTotal;
+        qtyNode.textContent = `${sign}${nextTotal}`;
       }
-      this._armDismiss(match);
+      this._armDismiss(existing);
       return;
     }
 
-    if (active.length >= InventoryNotificationFeed.MAX_VISIBLE) {
-      this._dismissToast(active[0]);
+    if (this._activeToasts.size >= InventoryNotificationFeed.MAX_VISIBLE) {
+      const oldest = this._activeToasts.values().next().value;
+      if (oldest) this._dismissToast(oldest);
     }
 
-    const toast = document.createElement("div");
+    const toast = document.createElement("div") as any;
     toast.className = "inventory-notification";
     toast.dataset.itemName = cleanName;
     toast.dataset.action = action;
+    toast._ssToastKey = toastKey;
+    toast._ssQty = quantity;
 
     const palette = getPalette();
     const multi = rarities.length > 1;
@@ -505,9 +806,7 @@ class InventoryNotificationFeed {
 
     const actionEl = document.createElement("span");
     actionEl.className = "item-action";
-    actionEl.textContent = action === "gained"
-      ? locFallback(LS("action.gained"), "Получено")
-      : locFallback(LS("action.lost"), "Утеряно");
+    actionEl.textContent = locFallback(LS(`action.${action}`), FALLBACK_ACTION_LABELS[action]);
 
     const nameEl = document.createElement("span");
     nameEl.className = "item-name";
@@ -518,10 +817,12 @@ class InventoryNotificationFeed {
 
     const qtyEl = document.createElement("span");
     qtyEl.className = "item-quantity";
-    qtyEl.textContent = `${action === "gained" ? "+" : "-"}${quantity}`;
+    qtyEl.textContent = `${sign}${quantity}`;
+    toast._ssQtyNode = qtyEl;
 
     toast.append(icon, info, qtyEl);
     container.appendChild(toast);
+    this._activeToasts.set(toastKey, toast);
     this._armDismiss(toast);
   }
 
@@ -533,11 +834,20 @@ class InventoryNotificationFeed {
 
   _dismissToast(el: any): void {
     if (!el || el.classList.contains("fade-out")) return;
+    if (el._ssToastKey && this._activeToasts.get(el._ssToastKey) === el) {
+      this._activeToasts.delete(el._ssToastKey);
+    }
     el.classList.add("fade-out");
     setTimeout(() => { el.remove(); }, 300);
   }
 
   clearAll(): void {
+    for (const entry of this._pending.values()) {
+      clearTimeout(entry.timer);
+    }
+    this._pending.clear();
+    this._activeToasts.clear();
+    this._recentContainers.clear();
     const container = document.getElementById(CONTAINER_ID);
     if (!container) return;
     for (const el of Array.from(container.querySelectorAll(".inventory-notification")) as any[]) {
@@ -569,7 +879,7 @@ const ITEM_SHEET_TITLE_SELECTOR = [
 
 function highlightActorSheet(root: any, actor: any): void {
   if (!isColorizeOn() || !root || !actor?.items) return;
-  const rows = root.querySelectorAll("[data-item-id]");
+  const rows = root.querySelectorAll("[data-item-id]:not(.gv-item-tile):not(.gv-slot-item)");
   for (const row of rows) {
     const id = row.dataset.itemId;
     if (!id) continue;
@@ -593,11 +903,13 @@ class TooltipRarityObserver {
   declare _observer: any;
   declare _activeUuid: string | null;
   declare _requestSeq: number;
+  declare _applying: boolean;
 
   constructor() {
     this._observer = null;
     this._activeUuid = null;
     this._requestSeq = 0;
+    this._applying = false;
   }
 
   attach(): void {
@@ -613,10 +925,11 @@ class TooltipRarityObserver {
     this._observer?.disconnect();
     this._observer = null;
     this._activeUuid = null;
+    this._applying = false;
   }
 
   _onMutate(tipEl: any): void {
-    if (!isTooltipColorizeOn()) return;
+    if (this._applying || !isTooltipColorizeOn()) return;
 
     if (!tipEl.childElementCount) {
       this._activeUuid = null;
@@ -629,20 +942,21 @@ class TooltipRarityObserver {
       return;
     }
 
-    const targets = tipEl.querySelectorAll(
-      ".name-stacked .title, .effects-element .conditions-list .condition .name-stacked .title, .item-summary h4"
-    );
-    if (!targets.length) return;
-
     // Fallback for synchronous tooltips without a loading section: check only direct root
     // wrapper and never match nested @Embed / @UUID links inside the item description.
     if (!this._activeUuid) {
       const rootWithUuid = tipEl.querySelector(":scope > [data-uuid]:not(.content-embed):not(.content-link)");
       if (rootWithUuid?.dataset.uuid) {
         this._activeUuid = rootWithUuid.dataset.uuid;
+      } else {
+        return;
       }
     }
-    if (!this._activeUuid) return;
+
+    const targets = tipEl.querySelectorAll(
+      ".name-stacked .title, .effects-element .conditions-list .condition .name-stacked .title, .item-summary h4"
+    );
+    if (!targets.length) return;
 
     const uuid = this._activeUuid;
     this._activeUuid = null;
@@ -653,8 +967,13 @@ class TooltipRarityObserver {
       if (!isTrackableItem(doc)) return;
       const rarities = readItemRarities(doc);
       if (!rarities.length) return;
-      for (const el of targets) {
-        if (el.isConnected) applyRarityStyle(el, rarities);
+      this._applying = true;
+      try {
+        for (const el of targets) {
+          if (el.isConnected) applyRarityStyle(el, rarities);
+        }
+      } finally {
+        this._applying = false;
       }
     }).catch(() => { /* invalid or unreachable UUID */ });
   }
@@ -787,6 +1106,14 @@ function handleRenderedSheet(app: any, el: any): void {
   if (!isSupportedSystem()) return;
   const root = el instanceof HTMLElement ? el : el?.[0];
   if (!root) return;
+  if (
+    root.classList.contains("gridventory-pile-app") ||
+    root.classList.contains("gridventory-merchant-app") ||
+    root.classList.contains("gridventory-container-app") ||
+    root.classList.contains("gridventory-coin-editor-app")
+  ) {
+    return;
+  }
   const doc = app?.document ?? app?.actor ?? app?.item ?? app?.object;
   if (doc?.documentName === "Actor") highlightActorSheet(root, doc);
   else if (doc?.documentName === "Item") highlightItemSheet(root, doc);
@@ -797,11 +1124,12 @@ Hooks.once("init", () => {
   registerInventorySettings();
   registerAPI("inventoryNotifications", {
     isEnabled: () => isNotificationsOn(),
-    notify(itemOrPayload: any, opts: { action?: "gained" | "lost"; quantity?: number; force?: boolean } = {}) {
+    notify(itemOrPayload: any, opts: { action?: InventoryAction; quantity?: number; force?: boolean } = {}) {
       if (!itemOrPayload) return;
       if (!opts.force && !isNotificationsOn()) return;
       const isDoc = typeof itemOrPayload === "object" && ("documentName" in itemOrPayload || "system" in itemOrPayload);
-      const action: "gained" | "lost" = (opts.action ?? itemOrPayload.action) === "lost" ? "lost" : "gained";
+      const rawAction = opts.action ?? itemOrPayload.action;
+      const action: InventoryAction = isValidInventoryAction(rawAction) ? rawAction : "gained";
       const name = isDoc ? readItemDisplayName(itemOrPayload) : String(itemOrPayload.name ?? "");
       if (!name) return;
       const img = isDoc ? readItemDisplayImg(itemOrPayload) : String(itemOrPayload.img ?? "");
@@ -819,6 +1147,11 @@ Hooks.once("init", () => {
       _feed.pushToast({ action, name, img, quantity, rarities });
     },
     clear: () => _feed.clearAll(),
+    suppress: <T,>(actorOrId: any, fn: () => T): T => _feed.suppress(actorOrId, fn),
+    isSuppressed: (actor?: any) => _feed.isActorSuppressed(actor),
+    withAction: <T,>(actorOrId: any, action: InventoryAction, fn: () => T): T => _feed.withAction(actorOrId, action, fn),
+    setActionHint: (actorOrId: any, action: InventoryAction, ttlMs?: number) => _feed.setActionHint(actorOrId, action, ttlMs),
+    syncActor: (actor: any) => _feed.captureActor(actor),
     getPalette: () => ({ ...getPalette() }),
     getItemRarities: (item: any) => readItemRarities(item),
     openSettings: () => new InventoryNotificationsConfig().render(true)
@@ -839,9 +1172,9 @@ Hooks.once("ready", () => {
     }
   });
 
-  Hooks.on("createItem", (item: any) => _feed.onCreateItem(item));
-  Hooks.on("deleteItem", (item: any) => _feed.onDeleteItem(item));
-  Hooks.on("updateItem", (item: any, changes: any) => _feed.onUpdateItem(item, changes));
+  Hooks.on("createItem", (item: any, options: any) => _feed.onCreateItem(item, options));
+  Hooks.on("deleteItem", (item: any, options: any) => _feed.onDeleteItem(item, options));
+  Hooks.on("updateItem", (item: any, changes: any, options: any) => _feed.onUpdateItem(item, changes, options));
   Hooks.on("updateUser", (user: any, changes: any) => {
     if (user?.id === game.user?.id && changes?.character !== undefined) {
       const actor = _feed._assignedActor();

@@ -18,6 +18,7 @@
  */
 
 import { registerAPI } from "../core/runtime.mjs";
+import { clamp, nowWallMs as nowMs } from "../core/math-utils.mjs";
 
 const MODULE_ID = "showstopper";
 const SETTING_NS = "smoothScroll";
@@ -70,16 +71,6 @@ const NAV_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", 
 
 let _previewOverride: Partial<SmoothScrollSettings> | null = null;
 const _folderAnims = new WeakMap<any, any>();
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-function nowMs(): number {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now()
-    : Date.now();
-}
 
 function readSetting<K extends keyof SmoothScrollSettings>(key: K): SmoothScrollSettings[K] {
   if (_previewOverride && key in _previewOverride && _previewOverride[key] !== undefined) {

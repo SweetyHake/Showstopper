@@ -1,4 +1,5 @@
 import { registerAPI } from "../core/runtime.mjs";
+import { clamp, getTokenActorSafe } from "../core/math-utils.mjs";
 import { registerBaseLightUniformsHook } from "../core/light-uniforms-hook.mjs";
 import { registerLightingShaderUniformsHook, registerLightingShaderCreateHook } from "../core/lighting-shader-hook.mjs";
 
@@ -210,10 +211,6 @@ let _outdoorPreviewOverride: OutdoorSpillConfig | null = null;
 let _tokenEyePreviewTokenId: string | null = null;
 let _tokenEyePreviewActive = false;
 
-function clamp(v: number, min: number, max: number): number {
-  return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : min;
-}
-
 function readSetting(key: string, fallback: any) {
   try { return game.settings.get(MODULE_ID, `${SK}.${key}`); }
   catch { return fallback; }
@@ -393,45 +390,41 @@ function patchLightAndVisionSources() {
 
 /* ─── Subsystem 2 & 3: Creature Vision Profiles + Peripheral Vision Filter ─── */
 
-function getTokenActorSafe(token: any): any {
-  const doc = token?.document ?? token;
-  if (!doc) return null;
-  // Guard against Foundry v14 lazy ActorDelta getter recursion
-  if (doc.isLazyDelta) return doc.baseActor ?? game.actors?.get(doc.actorId) ?? null;
-  return doc.actor ?? null;
-}
+const _autoProfileCache = new WeakMap<object, { key: string; profileId: string }>();
 
 function autoDetectProfileId(token: any): string {
-  const actor = getTokenActorSafe(token);
+  const actor = getTokenActorSafe(token, { allowBaseFallback: true });
   if (!actor) return "default";
 
   const sys = actor.system ?? {};
-  const typeVal = String(sys.details?.type?.value ?? sys.details?.type ?? "").toLowerCase();
-  const raceRaw = String(
-    sys.details?.race?.name ?? sys.details?.race ?? sys.details?.species?.name ?? sys.details?.species ?? ""
-  ).toLowerCase();
-  const subtype = String(sys.details?.type?.subtype ?? "").toLowerCase();
+  const rawType = sys.details?.type?.value ?? sys.details?.type ?? "";
+  const rawRace = sys.details?.race?.name ?? sys.details?.race ?? sys.details?.species?.name ?? sys.details?.species ?? "";
+  const rawSubtype = sys.details?.type?.subtype ?? "";
+  const cacheKey = `${rawType}|${rawRace}|${rawSubtype}`;
+  const cached = _autoProfileCache.get(actor);
+  if (cached && cached.key === cacheKey) return cached.profileId;
+
+  const typeVal = String(rawType).toLowerCase();
+  const raceRaw = String(rawRace).toLowerCase();
+  const subtype = String(rawSubtype).toLowerCase();
   const combined = `${typeVal} ${raceRaw} ${subtype}`;
 
+  let profileId = "default";
   if (typeVal === "undead" || /\b(undead|нежить|vampire|вампир|lich|лич|skeleton|скелет|zombie|зомби|ghost|призрак)\b/.test(combined)) {
-    return "undead";
+    profileId = "undead";
+  } else if (typeVal === "dragon" || /\b(dragon|дракон|dragonborn|драконорожд|kobold|кобольд|lizardfolk|ящеролюд)\b/.test(combined)) {
+    profileId = "dragon";
+  } else if (typeVal === "beast" || typeVal === "monstrosity" || /\b(tabaxi|табакси|shifter|шифтер|leonin|леонин|werewolf|оборотень|wolf|волк|cat|кошк)\b/.test(combined)) {
+    profileId = "beast";
+  } else if (/\b(dwarf|дварф|дворф|duergar|дуэргар|gnome|гном|svirfneblin|свирфнеблин)\b/.test(combined)) {
+    profileId = "dwarf";
+  } else if (typeVal === "fey" || /\b(elf|эльф|drow|дроу|eladrin|эладрин|shadar|шадар|half-elf|полуэльф|tiefling|тифлинг)\b/.test(combined)) {
+    profileId = typeVal === "fey" ? "fey" : "elf";
+  } else if (typeVal === "celestial" || typeVal === "fiend" || typeVal === "aberration") {
+    profileId = "fey";
   }
-  if (typeVal === "dragon" || /\b(dragon|дракон|dragonborn|драконорожд|kobold|кобольд|lizardfolk|ящеролюд)\b/.test(combined)) {
-    return "dragon";
-  }
-  if (typeVal === "beast" || typeVal === "monstrosity" || /\b(tabaxi|табакси|shifter|шифтер|leonin|леонин|werewolf|оборотень|wolf|волк|cat|кошк)\b/.test(combined)) {
-    return "beast";
-  }
-  if (/\b(dwarf|дварф|дворф|duergar|дуэргар|gnome|гном|svirfneblin|свирфнеблин)\b/.test(combined)) {
-    return "dwarf";
-  }
-  if (typeVal === "fey" || /\b(elf|эльф|drow|дроу|eladrin|эладрин|shadar|шадар|half-elf|полуэльф|tiefling|тифлинг)\b/.test(combined)) {
-    return typeVal === "fey" ? "fey" : "elf";
-  }
-  if (typeVal === "celestial" || typeVal === "fiend" || typeVal === "aberration") {
-    return "fey";
-  }
-  return "default";
+  _autoProfileCache.set(actor, { key: cacheKey, profileId });
+  return profileId;
 }
 
 function resolveTokenProfile(token: any): VisionProfileDef {
@@ -560,25 +553,32 @@ void main() {
 }
 `;
 
+const _obsTokensScratch: Array<{ token: any; vs: any }> = [];
+const _obsSeenScratch = new Set<string>();
+const _obsResultScratch: { tokens: Array<{ token: any; vs: any }>; primaryToken: any | null } = {
+  tokens: _obsTokensScratch,
+  primaryToken: null
+};
+
 function collectActiveObservers(): { tokens: any[]; primaryToken: any | null } {
-  const tokens: any[] = [];
-  const seen = new Set<string>();
+  _obsTokensScratch.length = 0;
+  _obsSeenScratch.clear();
 
   // 1) Active Foundry visionSources (players or GM controlling token(s))
   if (canvas?.effects?.visionSources?.size) {
     for (const vs of canvas.effects.visionSources) {
       if (!vs?.active || vs.isPreview || !vs.object) continue;
       const tok = vs.object;
-      if (tok.id && !seen.has(tok.id)) {
-        seen.add(tok.id);
-        tokens.push({ token: tok, vs });
+      if (tok.id && !_obsSeenScratch.has(tok.id)) {
+        _obsSeenScratch.add(tok.id);
+        _obsTokensScratch.push({ token: tok, vs });
       }
-      if (tokens.length >= 4) break;
+      if (_obsTokensScratch.length >= 4) break;
     }
   }
 
   // 2) GM Token-Eye Preview fallback (when GM toggled preview mode)
-  if (!tokens.length && _tokenEyePreviewActive && game.user?.isGM) {
+  if (!_obsTokensScratch.length && _tokenEyePreviewActive && game.user?.isGM) {
     let targetTok = canvas?.tokens?.controlled?.[0] ?? null;
     if (!targetTok && _tokenEyePreviewTokenId) {
       targetTok = canvas?.tokens?.get(_tokenEyePreviewTokenId) ?? null;
@@ -588,14 +588,12 @@ function collectActiveObservers(): { tokens: any[]; primaryToken: any | null } {
     }
     if (targetTok) {
       _tokenEyePreviewTokenId = targetTok.id;
-      tokens.push({ token: targetTok, vs: targetTok.vision ?? null });
+      _obsTokensScratch.push({ token: targetTok, vs: targetTok.vision ?? null });
     }
   }
 
-  return {
-    tokens,
-    primaryToken: tokens[0]?.token ?? null
-  };
+  _obsResultScratch.primaryToken = _obsTokensScratch[0]?.token ?? null;
+  return _obsResultScratch;
 }
 
 class ImmersiveVisionPostFilter extends PIXI.Filter {

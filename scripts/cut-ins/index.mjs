@@ -18,7 +18,7 @@ import { warmupFinisherPipeline, registerFinisherWarmup, getFinisherWarmupStatus
 import { PSFX_AUDIO_PROFILES, getPsfxAudioProfile, resolvePsfxKey, resolvePsfxFileUrl, playLocalPsfx, stopLocalPsfxByTag, preloadPsfxKeys, getActiveLocalPsfxCount } from '../core/psfx-audio.mjs';
 import { introQueue } from './intro-queue.mjs';
 import { effectRegistry } from './registry.mjs';
-import { getActorIntroData, buildPortraitInlineStyle, resolveIntroTarget, getActorPreferredIntroId, getLocalizedCreatureType, stripBracketTranslation } from './utils/actor-intro-data.mjs';
+import { getActorIntroData, getActorDisplayName, getActorDisplayPortrait, buildPortraitInlineStyle, resolveIntroTarget, getActorPreferredIntroId, getLocalizedCreatureType, stripBracketTranslation } from './utils/actor-intro-data.mjs';
 import { getEffectSettings, getEffectSetting, setEffectSettings, resetEffectSettings } from './utils/effect-settings.mjs';
 import { createIntroOverlay, escapeHtml } from './utils/overlay-utils.mjs';
 import * as soundSynth from './utils/sound-synth.mjs';
@@ -268,6 +268,8 @@ export function buildSDKAPI() {
         buildCloneBody,
         upgradeCloneBody,
         getActorIntroData,
+        getActorDisplayName,
+        getActorDisplayPortrait,
         buildPortraitInlineStyle,
         resolveIntroTarget,
         getActorPreferredIntroId,

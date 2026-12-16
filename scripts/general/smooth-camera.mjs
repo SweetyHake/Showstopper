@@ -6,6 +6,7 @@
  * zooming (logarithmic damping) simultaneously without interrupting one another.
  */
 import { registerAPI } from "../core/runtime.mjs";
+import { nowWallMs } from "../core/math-utils.mjs";
 import { getCameraDeltaSec } from "../core/time-dilation.mjs";
 import { is3DCanvasActive } from "../integrations/levels-3d.mjs";
 import { registerCanvasAnimatePanMiddleware } from "../core/canvas-pan-hook.mjs";
@@ -30,12 +31,21 @@ const VEL_EPSILON = 2.0;
 const LOG_SCALE_EPSILON = 0.002;
 const MAX_FRAME_DT = 0.05;
 const MANUAL_CAMERA_IMMUNITY_MS = 2500;
-function nowWallMs() {
-    return typeof performance !== "undefined" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
+const _settingsCache = { ...DEFAULTS };
+let _settingsRegistered = false;
+function syncSettingsCache() {
+    for (const key of Object.keys(DEFAULTS)) {
+        try {
+            const val = game.settings.get(MODULE_ID, `${SETTING_NS}.${key}`);
+            if (val !== undefined)
+                _settingsCache[key] = val;
+        }
+        catch { /* fallback before init / headless tests */ }
+    }
 }
 function readSetting(key) {
+    if (_settingsRegistered)
+        return _settingsCache[key];
     try {
         const val = game.settings.get(MODULE_ID, `${SETTING_NS}.${key}`);
         if (val !== undefined)
@@ -756,7 +766,7 @@ class SmoothCameraController {
         let sumY = 0;
         let count = 0;
         let anyMoving = false;
-        for (const tok of Array.from(this._followTokens)) {
+        for (const tok of this._followTokens) {
             if (!tok || tok.destroyed || tok.isPreview || tok.visible === false || (!inGrace && tok._preview)) {
                 this._followTokens.delete(tok);
                 continue;
@@ -790,10 +800,15 @@ class SmoothCameraController {
         const rawY = sumY / count;
         const effScale = this._goalScale ?? curScale;
         const constrained = canvas?._constrainView?.({ x: rawX, y: rawY, scale: effScale });
-        this._goalPos = {
-            x: Number.isFinite(constrained?.x) ? Number(constrained.x) : rawX,
-            y: Number.isFinite(constrained?.y) ? Number(constrained.y) : rawY
-        };
+        const gx = Number.isFinite(constrained?.x) ? Number(constrained.x) : rawX;
+        const gy = Number.isFinite(constrained?.y) ? Number(constrained.y) : rawY;
+        if (this._goalPos) {
+            this._goalPos.x = gx;
+            this._goalPos.y = gy;
+        }
+        else {
+            this._goalPos = { x: gx, y: gy };
+        }
         this._usingFollowSpeed = true;
         // Once every tracked token finishes moving, release active tracking so exponential damping settles to rest cleanly
         if (!anyMoving) {
@@ -1037,7 +1052,8 @@ if (typeof Hooks !== "undefined") {
                 default: defaultVal,
                 name: `showstopper.SmoothCamera.${key[0].toUpperCase() + key.slice(1)}.Name`,
                 hint: `showstopper.SmoothCamera.${key[0].toUpperCase() + key.slice(1)}.Hint`,
-                onChange: () => {
+                onChange: (val) => {
+                    _settingsCache[key] = val;
                     if (!readSetting("followToken"))
                         _controller.stopFollow();
                     if (readSetting("enabled"))
@@ -1047,6 +1063,8 @@ if (typeof Hooks !== "undefined") {
                 }
             });
         }
+        syncSettingsCache();
+        _settingsRegistered = true;
         game.settings.registerMenu(MODULE_ID, `${SETTING_NS}.menu`, {
             name: "showstopper.SmoothCamera.Title",
             label: "showstopper.SmoothCamera.Label",

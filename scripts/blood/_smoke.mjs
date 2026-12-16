@@ -3322,6 +3322,8 @@ if (hasPlus) {
       const swimWalkExcl = !JA.isWalkAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'swim' });
       const swimCrawlExcl = !JA.isCrawlAnimationSegment(proneTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'swim' });
       const swimBlinkExcl = !JA.isSwimAnimationSegment(fakeTok, { x: 100, y: 200, elevation: 0 }, { x: 300, y: 200 }, { action: 'blink', teleport: true });
+      const prevCombatForSpeedTests = globalThis.game.combat;
+      globalThis.game.combat = { started: true, scene: globalThis.canvas.scene };
       const innateSwimmerTok = { document: { movementAction: 'swim' }, actor: { system: { attributes: { movement: { walk: 30, swim: 30, units: 'ft' } } } } };
       const landSwimmerTok = { document: { movementAction: 'swim' }, actor: { system: { attributes: { movement: { walk: 30, units: 'ft' } } } } };
       const swimDurInnate = JA.computeSwimDurationMs(100, 100, undefined, { token: innateSwimmerTok });
@@ -3467,6 +3469,17 @@ if (hasPlus) {
       const slowTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 15, units: 'ft' } } } } };
       const normTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 30, units: 'ft' } } } } };
       const fastTok = { document: { movementAction: 'walk' }, actor: { system: { attributes: { movement: { walk: 60, units: 'ft' } } } } };
+      // Out of combat: all tokens move at uniform 30 ft baseline regardless of sheet speed
+      globalThis.game.combat = null;
+      const oocDurSlow = JA.computeWalkDurationMs(300, 100, undefined, { token: slowTok });
+      const oocDurNorm = JA.computeWalkDurationMs(300, 100, undefined, { token: normTok });
+      const oocDurFast = JA.computeWalkDurationMs(300, 100, undefined, { token: fastTok });
+      check(
+        !JA.isTokenInActiveCombat(fastTok) && oocDurSlow === oocDurNorm && oocDurFast === oocDurNorm && oocDurNorm === 930,
+        `token-speed-out-of-combat: вне боя базовая 30 ft для всех (15ft=${oocDurSlow}мс === 30ft=${oocDurNorm}мс === 60ft=${oocDurFast}мс)`
+      );
+      // In combat: scale from actor sheet movement speeds as before
+      globalThis.game.combat = { started: true, scene: globalThis.canvas.scene };
       const durSlow = JA.computeWalkDurationMs(300, 100, undefined, { token: slowTok });
       const durNorm = JA.computeWalkDurationMs(300, 100, undefined, { token: normTok });
       const durNormKb = JA.computeWalkDurationMs(300, 100, undefined, { token: normTok, keyboard: true });
@@ -3555,6 +3568,7 @@ if (hasPlus) {
           `token-speed-bounds-and-mil: пороги [10..60 ft] работают на тактической карте (5ft=${dur5ft}мс===10ft=${dur10ft}мс, 120ft=${dur120ft}мс===60ft=${durFast}мс), а на 1 mil и 50 ft масштабирование отключено (60ft=${milDurFast}мс===10ft=${milDurSlow}мс===${wDur1}мс)`
         );
       } finally {
+        globalThis.game.combat = prevCombatForSpeedTests;
         if (prevSceneGrid === undefined) delete globalThis.canvas.scene.grid;
         else globalThis.canvas.scene.grid = prevSceneGrid;
       }
@@ -3626,6 +3640,8 @@ if (hasPlus) {
         tokenCenter: { x: 300, y: 500 }, cameraCenter: { x: 300, y: 200 }
       });
       const pGroundFromHigh = JA.computeElevationPerspective(0, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 0 });
+      const pGroundFromHighZoomOut = JA.computeElevationPerspective(0, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 0, cameraScale: 0.45 });
+      const pGroundFromHighMacro = JA.computeElevationPerspective(0, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 0, cameraScale: 0.22 });
       const pHighSelf = JA.computeElevationPerspective(60, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 1 });
       const highTok = new FakeTokenClass();
       highTok.document.id = 'high-60';
@@ -3708,7 +3724,8 @@ if (hasPlus) {
         pHighFromGround.worldScale > 1.25 && pHighFromGround.perspectiveScale > 1.25 && pHighFromGround.perspectiveOffsetY < -35 &&
         p10ftParallax.parallaxOffsetX > 15 && pHighFromGround.parallaxOffsetX > p10ftParallax.parallaxOffsetX && pHighParallaxNorthCam.parallaxOffsetY > 30 &&
         pHighFromGround.shadowScaleMult < 0.70 && pHighFromGround.shadowAlphaMult < 0.66 &&
-        pGroundFromHigh.cameraZoom < 0.80 && pGroundFromHigh.perspectiveScale < 0.80 && pGroundFromHigh.dofBlurPx > 0.70 && pGroundFromHigh.dofBlurPx < 1.35 &&
+        pGroundFromHigh.cameraZoom < 0.80 && pGroundFromHigh.perspectiveScale < 0.80 && pGroundFromHigh.dofBlurPx > 0.35 && pGroundFromHigh.dofBlurPx < 0.75 &&
+        pGroundFromHighZoomOut.dofBlurPx < pGroundFromHigh.dofBlurPx * 0.65 && pGroundFromHighMacro.dofBlurPx < 0.15 &&
         Math.abs(pHighSelf.perspectiveScale - 1) < 1e-6 && pHighSelf.dofBlurPx === 0 && pHighSelf.shadowOffsetY > 20 &&
         highScaleFromGround > 0.8 * 1.35 && highYFromGround < 250 - 60 &&
         Math.abs(groundScaleNormal - 0.8) < 1e-6 &&
@@ -6360,6 +6377,7 @@ if (hasPlus) {
       `snow-7-layers: 7 слоёв до 5 футов валидны (lv7=${st7.lv}, lv5=${stOut.lv}, bad=${stBad.lv}, ft7=${sb.snowLevelToFeet(7)})`
     );
 
+    if (hasPlus) {
     store7.add([st7, stOut], { broadcast: false, persist: false });
     const tintedN = sb.stainSnowColorAt(store7, 500, 500, 150, '#5c8c3ce0', 0.8);
     const st7After = store7.stains.find(s => s.i === st7.i);
@@ -6462,6 +6480,7 @@ if (hasPlus) {
         `snow-door-carve-guards: валик lv=${doorPileG?.lv}, не carve после trample/melt, absorb/blast игнорируют голую траншею`
       );
     }
+    }
 
     const prevBoundless = globalThis.Boundless;
     try {
@@ -6492,12 +6511,24 @@ if (hasPlus) {
       globalThis.Boundless = prevBoundless;
     }
 
+    // 35d. BloodAtlas.bloodSilhouetteData cache + reset (Free + Plus)
+    {
+      const sil1 = BloodAtlas.bloodSilhouetteData('splat', 0);
+      const sil2 = BloodAtlas.bloodSilhouetteData('splat', 0);
+      BloodAtlas.reset();
+      const sil3 = BloodAtlas.bloodSilhouetteData('splat', 0);
+      check(
+        sil1.size === 128 && sil1.data instanceof Uint8Array && sil1.data.length === 128 * 128 &&
+        sil1 === sil2 && sil3 !== sil1,
+        `blood-silhouette-atlas-cache: силуэт 128x128 (len=${sil1.data.length}) кэшируется и очищается при reset()`
+      );
+    }
+
     // 35. Blood-on-snow visual & gameplay contracts:
     //     a) absorbBloodIntoSnow + trampleSnowStains tintOnly preserves snowdrift size/alpha/level and hits 2.5D L7 crown
     //     b) bloody soles persist across multiple steps into L1 frost and L4 drifts without shrinking/pink-washing the drift
     //     c) bleeding token moving through snow carves snow tracks via snowOnly footprints while leaving bare ground untouched
-    //     d) BloodAtlas.bloodSilhouetteData returns cached non-empty 128x128 silhouette and clears on reset()
-    {
+    if (hasPlus) {
       const { TrailEngine } = await import(`${root}/scripts/blood/trail.mjs`);
       const { BloodEventHooks } = await import(`${root}/scripts/blood/events.mjs`);
 
@@ -6566,17 +6597,6 @@ if (hasPlus) {
         `snow-bleeding-token-carve: кровоточащий токен в L4 оставил траншею (${snowCarvesFromBleed.length}) и кровь (${bloodDropsFromBleed.length}), а snowOnly на голой земле=0`
       );
 
-      // 35d. BloodAtlas.bloodSilhouetteData cache + reset
-      const sil1 = BloodAtlas.bloodSilhouetteData('splat', 0);
-      const sil2 = BloodAtlas.bloodSilhouetteData('splat', 0);
-      BloodAtlas.reset();
-      const sil3 = BloodAtlas.bloodSilhouetteData('splat', 0);
-      check(
-        sil1.size === 128 && sil1.data instanceof Uint8Array && sil1.data.length === 128 * 128 &&
-        sil1 === sil2 && sil3 !== sil1,
-        `blood-silhouette-atlas-cache: силуэт 128x128 (len=${sil1.data.length}) кэшируется и очищается при reset()`
-      );
-
       // 35e. Repeated combat blood hits on a leveled L5 snowdrift must NOT pink-wash the drift or mutate/replace it
       const stMulti = new BloodStore(game.scenes.get('scene1'));
       const drift5 = stMulti.createStain({ t: STAIN.POOL, x: 600, y: 600, s: 185, a: 0.94, c: '#e8ecf2e0', m: 2, lv: 5 });
@@ -6603,7 +6623,7 @@ if (hasPlus) {
     }
 
     // 36. M3 Snow Interactions, Spells, Chronology, Sweeps & Brush L10n
-    {
+    if (hasPlus) {
       const { SNOW_LEVEL, SnowAccumulator, SNOW_BEHAVIOR_TYPE, SNOW_COLOR } = await import(`${root}/plus/scripts/blood/snow.mjs`);
       const { BloodEventHooks } = await import(`${root}/scripts/blood/events.mjs`);
       const { BloodBrush } = await import(`${root}/scripts/blood/brush.mjs`);
@@ -7473,7 +7493,7 @@ if (hasPlus) {
       const dof200Far = computeElevationPerspective(0, 60, { gridSize: 200, gridDistance: 5, tokenSize: 200, hoverBlend: 0, cameraScale: 0.05 });
       const dof100Far = computeElevationPerspective(0, 60, { gridSize: 100, gridDistance: 5, tokenSize: 100, hoverBlend: 0, cameraScale: 0.10 });
       check(
-        dof200Mid.dofBlurPx > 0.5 && dof200Far.dofBlurPx === 0 && dof100Far.dofBlurPx === 0,
+        dof200Mid.dofBlurPx > 0.22 && dof200Mid.dofBlurPx < 0.5 && dof200Far.dofBlurPx === 0 && dof100Far.dofBlurPx === 0,
         `dof-macro-ppi: 200PPI@0.15=${dof200Mid.dofBlurPx.toFixed(2)}, 200PPI@0.05=${dof200Far.dofBlurPx.toFixed(2)}, 100PPI@0.10=${dof100Far.dofBlurPx.toFixed(2)}`
       );
     }
@@ -7933,6 +7953,7 @@ if (hasPlus) {
           canvas.walls.placeables = [];
 
           // Native Foundry v14 polygonBackends.move.testCollision path
+          globalThis.CONFIG = globalThis.CONFIG || {};
           const prevBackends = CONFIG.Canvas?.polygonBackends;
           const nativeSrc = makeTok('col-nat-src', 500, 500, { level: 'lvl1' });
           const nativeBlocked = makeTok('col-nat-blk', 600, 500, { level: 'lvl1' });
@@ -8067,12 +8088,15 @@ if (hasPlus) {
         tb.mode = 'erase';
         settingsStore.set('bloodBrushSize', 120);
 
-        // Snow-only erase mode must NOT wash blood off tokens
-        settingsStore.set('bloodBrushMaterial', 2);
-        settingsStore.set('bloodBrushEraseMat', true);
-        tb._erase(250, 250, { force: true });
-        await new Promise(r => setTimeout(r, 15));
-        const keptOnSnowOnly = getTokenBlood(tokHit);
+        // Snow-only erase mode must NOT wash blood off tokens (Plus snow adapter only; Free clamps material=2 -> 0)
+        let keptOnSnowOnly = 0.75;
+        if (hasPlus) {
+          settingsStore.set('bloodBrushMaterial', 2);
+          settingsStore.set('bloodBrushEraseMat', true);
+          tb._erase(250, 250, { force: true });
+          await new Promise(r => setTimeout(r, 15));
+          keptOnSnowOnly = getTokenBlood(tokHit);
+        }
 
         // Standard erase washes tokHit + clears soles, leaves tokFar untouched
         settingsStore.set('bloodBrushMaterial', 0);

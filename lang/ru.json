@@ -2736,7 +2736,12 @@
       },
       "action": {
         "gained": "Получено",
-        "lost": "Утеряно"
+        "lost": "Утеряно",
+        "bought": "Куплено",
+        "sold": "Продано",
+        "dropped": "Выброшено",
+        "given": "Передано",
+        "stored": "Убрано"
       }
     },
     "ContextMenu": {
@@ -3522,6 +3527,9 @@
         "Hint": "Защищает зум карты от случайного приоткрытия дверей. Колёсико над значком двери будет срабатывать только при зажатой клавише Alt"
       }
     },
+    "TwoWayDoors": {
+      "BothDirections": "Оба направления"
+    },
     "ImmersiveVision": {
       "Title": "Освещение и зрение",
       "MenuName": "Освещение и зрение",
@@ -3724,6 +3732,159 @@
       },
       "unarmedStrike": "Безоружный удар",
       "fallbackWeapon": "Оружие"
+    },
+    "epicRolls": {
+      "chatSpeaker": "Эпический бросок",
+      "chatButtonTooltip": "Эпический бросок",
+      "menuButton": "Эпический бросок",
+      "hiddenDcShort": "Скрытая сложность",
+      "modes": {
+        "group": "Групповая проверка",
+        "individual": "Индивидуальная",
+        "contested": "Встречная проверка"
+      },
+      "rules": {
+        "majority": "Большинство",
+        "average": "Среднее группы",
+        "threshold": "Порог успехов"
+      },
+      "sides": {
+        "party": "Группа",
+        "opponent": "Оппоненты"
+      },
+      "groups": {
+        "skills": "Навыки",
+        "saves": "Испытания",
+        "abilities": "Характеристики",
+        "special": "Особые",
+        "custom": "Формула"
+      },
+      "prefixes": {
+        "save": "Испытание",
+        "ability": "Проверка"
+      },
+      "special": {
+        "concentration": "Концентрация",
+        "death": "Испытание против смерти",
+        "initiative": "Инициатива"
+      },
+      "badges": {
+        "crit": "Крит",
+        "fumble": "Провал",
+        "adv": "Преимущество",
+        "dis": "Помеха",
+        "rerolled": "Переброс"
+      },
+      "verdict": {
+        "success": "Успех",
+        "failure": "Провал",
+        "victory": "Победа",
+        "defeat": "Поражение",
+        "tie": "Ничья",
+        "complete": "Проверка завершена"
+      },
+      "config": {
+        "windowTitle": "Эпический бросок",
+        "titlePlaceholder": "Название сцены или проверки",
+        "presets": "Пресеты",
+        "presetPlaceholder": "Пресеты",
+        "savePreset": "Сохранить пресет",
+        "deletePreset": "Удалить пресет",
+        "defaultPresetName": "Новая проверка",
+        "presetNamePlaceholder": "Название пресета",
+        "save": "Сохранить",
+        "participants": "Участники",
+        "addSelected": "Выделенные",
+        "addSelectedHint": "Добавить выделенные токены",
+        "addPlayers": "Игроки",
+        "addPlayersHint": "Добавить персонажей игроков",
+        "clearAll": "Очистить список",
+        "noParticipants": "Выберите участников ниже или выделите токены",
+        "noOpponents": "Добавьте оппонентов",
+        "available": "Доступные",
+        "searchActors": "Поиск участников",
+        "allAdded": "Все доступные добавлены",
+        "addActor": "Добавить участника",
+        "addToParty": "Добавить в группу",
+        "addToOpponent": "Добавить в оппоненты",
+        "swapSide": "Перенести на другую сторону",
+        "remove": "Убрать",
+        "rollType": "Проверка",
+        "multiSelect": "Выбор игрока",
+        "multiSelectHint": "Разрешить игроку выбор из нескольких проверок",
+        "searchChecks": "Поиск проверок",
+        "useFormula": "Применить",
+        "parameters": "Параметры",
+        "dc": "Сложность",
+        "groupRule": "Условие успеха",
+        "successThreshold": "Нужно успехов",
+        "hideDc": "Скрыть СЛ",
+        "allowReroll": "Разрешить переброс",
+        "showRollDialog": "Диалог броска",
+        "postRecap": "Отправлять в чат",
+        "moreOptions": "Дополнительно",
+        "start": "Запустить",
+        "cancel": "Отмена",
+        "noSelectedTokens": "На сцене нет выделенных токенов"
+      },
+      "overlay": {
+        "minimize": "Свернуть",
+        "hide": "Скрыть",
+        "waiting": "Ожидание броска",
+        "rolling": "Бросок",
+        "rollNow": "Бросить",
+        "rollAdv": "Бросить с преимуществом",
+        "rollDis": "Бросить с помехой",
+        "reroll": "Перебросить",
+        "rollNpcs": "Бросить за NPC",
+        "revealDc": "Раскрыть сложность",
+        "hiddenForPlayers": "Скрыто от игроков",
+        "awaitingReveal": "Ожидание вердикта мастера",
+        "finish": "Завершить",
+        "cancel": "Отменить",
+        "ruleThreshold": "От {count} успехов",
+        "difficultyClass": "Сложность",
+        "clickDieToRoll": "Нажмите на куб",
+        "normal": "Обычный",
+        "advantageShort": "Преимущество",
+        "disadvantageShort": "Помеха",
+        "bonuses": "Бонусы",
+        "critSuccess": "Критический успех",
+        "critFailure": "Критический провал",
+        "naturalRoll": "На кубе {value}",
+        "bonusAbility": "Характеристика",
+        "bonusProficiency": "Умение",
+        "bonusExpertise": "Экспертность",
+        "bonusModifier": "Модификатор",
+        "bonusMisc": "Бонус"
+      },
+      "boosts": {
+        "heroicInspiration": "Героическое вдохновение",
+        "bardicInspiration": "Бардовское вдохновение"
+      },
+      "chat": {
+        "notRolled": "Нет броска",
+        "average": "Среднее {value}",
+        "tally": "Успехи {success} из {total}"
+      },
+      "settings": {
+        "soundName": "Звуки эпических бросков",
+        "soundHint": "Воспроизводить звуковые эффекты при запуске, бросках и завершении эпических проверок.",
+        "chatButtonName": "Кнопка эпического броска в чате",
+        "chatButtonHint": "Показывать кнопку запуска эпического броска над полем ввода чата для мастера.",
+        "useDsnSkinName": "Внешний вид куба из Dice So Nice",
+        "useDsnSkinHint": "Применять настроенные цвета, текстуры, шрифты и грани куба d20 из Dice So Nice к 3D-кубу эпических бросков."
+      },
+      "keybindings": {
+        "openName": "Открыть окно эпического броска",
+        "openHint": "Открывает окно настройки эпического броска для мастера."
+      },
+      "errors": {
+        "gmOnly": "Запускать эпические броски может только мастер",
+        "noOptions": "Выберите хотя бы одну проверку",
+        "noParticipants": "Добавьте хотя бы одного участника",
+        "needBothSides": "Для встречной проверки нужны участники с обеих сторон"
+      }
     }
   }
 }

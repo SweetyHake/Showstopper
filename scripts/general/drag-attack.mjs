@@ -16,6 +16,7 @@
  *  - Keyboard (WASD / arrow) movement is completely untouched.
  */
 import { registerAPI } from "../core/runtime.mjs";
+import { clamp } from "../core/math-utils.mjs";
 import { classifyItemAttack, isDnd5e } from "../animations/attack.mjs";
 const MODULE_ID = "showstopper";
 const SK = "dragAttack";
@@ -200,9 +201,6 @@ function formatDistanceValue(val) {
         return "0";
     const rounded = Math.round(val * 10) / 10;
     return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-function clamp(v, lo, hi) {
-    return Math.max(lo, Math.min(hi, v));
 }
 function getSceneGridUnits() {
     return String(canvas?.scene?.grid?.units ?? "ft").trim() || "ft";

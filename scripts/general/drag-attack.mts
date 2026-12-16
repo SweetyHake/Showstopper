@@ -17,6 +17,7 @@
  */
 
 import { registerAPI } from "../core/runtime.mjs";
+import { clamp } from "../core/math-utils.mjs";
 import { classifyItemAttack, isDnd5e } from "../animations/attack.mjs";
 
 const MODULE_ID = "showstopper";
@@ -268,10 +269,6 @@ function formatDistanceValue(val: number): string {
   if (!Number.isFinite(val)) return "0";
   const rounded = Math.round(val * 10) / 10;
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
 }
 
 function getSceneGridUnits(): string {

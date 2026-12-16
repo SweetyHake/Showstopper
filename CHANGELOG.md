@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.8.1
+- Add Two-Way Doors (`two-way-doors`) supporting normal/reverse direction and Shift+click override, plus Door Peek mouse-wheel opening in both directions with center snap and instant-close bugfix when clicking a swinging opposite door
+- Refine token movement animations, time dilation, cut-ins, damage numbers, and immersive vision modules
+
 ## 14.8.0
 
 - Add Drag-to-Attack (`drag-attack`): dragging a token onto an enemy triggers an attack with equipped weapons or an unarmed strike, with wheel and `A`/`D` weapon cycling and a combat-only option

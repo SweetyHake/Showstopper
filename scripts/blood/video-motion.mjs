@@ -19,6 +19,7 @@
  *      Once the loop closes, pixel/gradient buffers are freed and runtime cost drops to ZERO
  *      canvas calls forever (~0.0004 ms/frame for 32 float lerps).
  */
+import { clamp as _clamp, nowWallMs } from '../core/math-utils.mjs';
 export const WARP_GRID_COLS = 4;
 export const WARP_GRID_ROWS = 4;
 export const WARP_NODE_COUNT = WARP_GRID_COLS * WARP_GRID_ROWS; // 16
@@ -57,14 +58,6 @@ const _smoothDx = new Float32Array(WARP_NODE_COUNT);
 const _smoothDy = new Float32Array(WARP_NODE_COUNT);
 const _tmpWarp = new Float32Array(WARP_FLOATS);
 let _lastGlobalSampleMs = -1e9;
-function _nowMs() {
-    return typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now();
-}
-function _clamp(v, lo, hi) {
-    return v < lo ? lo : v > hi ? hi : v;
-}
 /**
  * Extract the underlying `HTMLVideoElement` from a PIXI texture if it is backed by video.
  * Returns `null` immediately for static images (PNG/WebP/JPEG).
@@ -787,7 +780,7 @@ export function sampleVideoMotionWarp(video, outWarp, texture, outRect) {
     if (!track.bins && !track.streaming) {
         _initTrackBins(track, dur);
     }
-    const now = _nowMs();
+    const now = nowWallMs();
     // Loop-cached mode (standard animated tokens: 0.2s .. 30s)
     if (!track.streaming && track.bins && track.filled && track.duration > 0) {
         let phase = (t % track.duration) / track.duration;

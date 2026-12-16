@@ -2728,7 +2728,12 @@
       },
       "action": {
         "gained": "Gained",
-        "lost": "Lost"
+        "lost": "Lost",
+        "bought": "Bought",
+        "sold": "Sold",
+        "dropped": "Dropped",
+        "given": "Given",
+        "stored": "Stored"
       }
     },
     "ContextMenu": {
@@ -3514,6 +3519,9 @@
         "Hint": "Prevents scrolling over a door control from intercepting map zoom unless the Alt key is held"
       }
     },
+    "TwoWayDoors": {
+      "BothDirections": "Both Directions"
+    },
     "ImmersiveVision": {
       "Title": "Lighting & Vision",
       "MenuName": "Lighting & Vision",
@@ -3716,6 +3724,159 @@
       },
       "unarmedStrike": "Unarmed Strike",
       "fallbackWeapon": "Weapon"
+    },
+    "epicRolls": {
+      "chatSpeaker": "Epic Roll",
+      "chatButtonTooltip": "Epic Roll",
+      "menuButton": "Epic Roll",
+      "hiddenDcShort": "Hidden DC",
+      "modes": {
+        "group": "Group Check",
+        "individual": "Individual",
+        "contested": "Contested Check"
+      },
+      "rules": {
+        "majority": "Majority",
+        "average": "Group Average",
+        "threshold": "Success Threshold"
+      },
+      "sides": {
+        "party": "Party",
+        "opponent": "Opponents"
+      },
+      "groups": {
+        "skills": "Skills",
+        "saves": "Saving Throws",
+        "abilities": "Ability Checks",
+        "special": "Special",
+        "custom": "Formula"
+      },
+      "prefixes": {
+        "save": "Save",
+        "ability": "Check"
+      },
+      "special": {
+        "concentration": "Concentration",
+        "death": "Death Save",
+        "initiative": "Initiative"
+      },
+      "badges": {
+        "crit": "Crit",
+        "fumble": "Fumble",
+        "adv": "Advantage",
+        "dis": "Disadvantage",
+        "rerolled": "Reroll"
+      },
+      "verdict": {
+        "success": "Success",
+        "failure": "Failure",
+        "victory": "Victory",
+        "defeat": "Defeat",
+        "tie": "Tie",
+        "complete": "Check Complete"
+      },
+      "config": {
+        "windowTitle": "Epic Roll",
+        "titlePlaceholder": "Scene or check title",
+        "presets": "Presets",
+        "presetPlaceholder": "Presets",
+        "savePreset": "Save Preset",
+        "deletePreset": "Delete Preset",
+        "defaultPresetName": "New Check",
+        "presetNamePlaceholder": "Preset name",
+        "save": "Save",
+        "participants": "Participants",
+        "addSelected": "Selected",
+        "addSelectedHint": "Add currently selected tokens",
+        "addPlayers": "Players",
+        "addPlayersHint": "Add player characters",
+        "clearAll": "Clear list",
+        "noParticipants": "Pick participants below or select tokens on the canvas",
+        "noOpponents": "Add opponents",
+        "available": "Available",
+        "searchActors": "Search actors",
+        "allAdded": "All available actors added",
+        "addActor": "Add participant",
+        "addToParty": "Add to Party",
+        "addToOpponent": "Add to Opponents",
+        "swapSide": "Move to other side",
+        "remove": "Remove",
+        "rollType": "Check",
+        "multiSelect": "Player Choice",
+        "multiSelectHint": "Allow players to choose between multiple checks",
+        "searchChecks": "Search checks",
+        "useFormula": "Use",
+        "parameters": "Parameters",
+        "dc": "Difficulty",
+        "groupRule": "Success Rule",
+        "successThreshold": "Required Successes",
+        "hideDc": "Hide DC",
+        "allowReroll": "Allow rerolls",
+        "showRollDialog": "Roll dialog",
+        "postRecap": "Post to chat",
+        "moreOptions": "More options",
+        "start": "Start",
+        "cancel": "Cancel",
+        "noSelectedTokens": "No tokens selected on the canvas"
+      },
+      "overlay": {
+        "minimize": "Minimize",
+        "hide": "Hide",
+        "waiting": "Waiting for roll",
+        "rolling": "Rolling",
+        "rollNow": "Roll",
+        "rollAdv": "Roll with Advantage",
+        "rollDis": "Roll with Disadvantage",
+        "reroll": "Reroll",
+        "rollNpcs": "Roll NPCs",
+        "revealDc": "Reveal DC",
+        "hiddenForPlayers": "Hidden from players",
+        "awaitingReveal": "Awaiting GM verdict",
+        "finish": "Finish",
+        "cancel": "Cancel",
+        "ruleThreshold": "{count}+ successes",
+        "difficultyClass": "Difficulty Class",
+        "clickDieToRoll": "Click the die",
+        "normal": "Normal",
+        "advantageShort": "Advantage",
+        "disadvantageShort": "Disadvantage",
+        "bonuses": "Bonuses",
+        "critSuccess": "Critical Success",
+        "critFailure": "Critical Failure",
+        "naturalRoll": "Natural {value}",
+        "bonusAbility": "Ability",
+        "bonusProficiency": "Proficiency",
+        "bonusExpertise": "Expertise",
+        "bonusModifier": "Modifier",
+        "bonusMisc": "Bonus"
+      },
+      "boosts": {
+        "heroicInspiration": "Heroic Inspiration",
+        "bardicInspiration": "Bardic Inspiration"
+      },
+      "chat": {
+        "notRolled": "Not rolled",
+        "average": "Average {value}",
+        "tally": "{success} of {total} succeeded"
+      },
+      "settings": {
+        "soundName": "Epic Roll Sounds",
+        "soundHint": "Play audio cues on Epic Roll start, roll landings, and final verdict.",
+        "chatButtonName": "Epic Roll Chat Button",
+        "chatButtonHint": "Show the Epic Roll launch button above the chat input box for the GM.",
+        "useDsnSkinName": "Use Dice So Nice Die Appearance",
+        "useDsnSkinHint": "Apply each player's configured Dice So Nice d20 textures, colors, materials, fonts, and custom faces to the Epic Rolls 3D die."
+      },
+      "keybindings": {
+        "openName": "Open Epic Roll Menu",
+        "openHint": "Opens the Epic Roll configuration window for the GM."
+      },
+      "errors": {
+        "gmOnly": "Only the GM can start Epic Rolls",
+        "noOptions": "Select at least one check",
+        "noParticipants": "Add at least one participant",
+        "needBothSides": "Contested rolls require participants on both sides"
+      }
     }
   }
 }

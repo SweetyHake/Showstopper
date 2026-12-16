@@ -17,6 +17,7 @@
  *    Token HUD, context menus, and tooltips.
  */
 import { registerAPI } from "../core/runtime.mjs";
+import { clamp, nowWallMs as nowMs } from "../core/math-utils.mjs";
 const MODULE_ID = "showstopper";
 const SETTING_NS = "smoothScroll";
 const DEFAULTS = Object.freeze({
@@ -53,14 +54,6 @@ const WINDOW_DRAG_VEL_EPSILON = 12;
 const NAV_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 let _previewOverride = null;
 const _folderAnims = new WeakMap();
-function clamp(value, min, max) {
-    return Math.max(min, Math.min(max, value));
-}
-function nowMs() {
-    return typeof performance !== "undefined" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-}
 function readSetting(key) {
     if (_previewOverride && key in _previewOverride && _previewOverride[key] !== undefined) {
         return _previewOverride[key];
