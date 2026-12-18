@@ -1466,7 +1466,17 @@ export function registerBloodiedOverlay() {
             _activeCoats.delete(token);
         }
     });
-    Hooks.on('updateActor', (actor) => {
+    Hooks.on('updateActor', (actor, changed) => {
+        if (changed && typeof changed === 'object') {
+            const relevant = changed.flags !== undefined ||
+                changed.system?.attributes?.hp !== undefined ||
+                changed.system?.details?.type !== undefined ||
+                changed.system?.traits !== undefined ||
+                changed.prototypeToken !== undefined ||
+                'flags.showstopper' in changed;
+            if (!relevant)
+                return;
+        }
         for (const token of actor?.getActiveTokens?.() ?? []) {
             updateTokenWoundCoat(token, { animate: true });
         }

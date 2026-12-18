@@ -147,28 +147,47 @@ function isUnidentifiedForUser(item: any): boolean {
  *  - dnd5e 6.1+: `system.rarities` (Set<string> / string[]), supporting multi-rarity items
  *  - dnd5e <= 6.0 / pf2e: single `system.rarity` or `system.traits.rarity`
  */
+const EMPTY_RARITIES: RarityKey[] = [];
+const SINGLE_RARITY_CACHE: Record<string, RarityKey[]> = Object.create(null);
+
+function singleRarity(key: RarityKey): RarityKey[] {
+  return SINGLE_RARITY_CACHE[key] ?? (SINGLE_RARITY_CACHE[key] = [key]);
+}
+
 function readItemRarities(item: any): RarityKey[] {
-  if (!item || isUnidentifiedForUser(item)) return [];
+  if (!item || isUnidentifiedForUser(item)) return EMPTY_RARITIES;
+  const sys = item.system;
+  const rawSet = sys?.rarities;
+  const rawSingle = sys?.rarity ?? sys?.traits?.rarity ?? item.rarity ?? null;
+  if (!rawSet && !rawSingle) return EMPTY_RARITIES;
+
+  // Fast path: empty/absent multi-rarity set -> normalize single rarity with zero Set/Array allocation
+  const setEmpty =
+    !rawSet ||
+    (rawSet instanceof Set && rawSet.size === 0) ||
+    (Array.isArray(rawSet) && rawSet.length === 0);
+  if (setEmpty) {
+    if (!rawSingle) return EMPTY_RARITIES;
+    const k = normalizeRarityKey(rawSingle);
+    return k ? singleRarity(k) : EMPTY_RARITIES;
+  }
+
   const found = new Set<RarityKey>();
 
-  const rawSet = item.system?.rarities;
-  if (rawSet && (rawSet instanceof Set || Array.isArray(rawSet) || typeof rawSet[Symbol.iterator] === "function")) {
+  if (rawSet instanceof Set || Array.isArray(rawSet) || typeof rawSet[Symbol.iterator] === "function") {
     for (const entry of rawSet) {
       const k = normalizeRarityKey(entry);
       if (k) found.add(k);
     }
   }
 
-  if (!found.size) {
-    const raw = item.system?.rarity
-      ?? item.system?.traits?.rarity
-      ?? item.rarity
-      ?? null;
-    const k = normalizeRarityKey(raw);
+  if (!found.size && rawSingle) {
+    const k = normalizeRarityKey(rawSingle);
     if (k) found.add(k);
   }
 
-  if (!found.size) return [];
+  if (!found.size) return EMPTY_RARITIES;
+  if (found.size === 1) return singleRarity(found.values().next().value as RarityKey);
   const order = activeRarityKeys();
   return [...found].sort((a, b) => {
     const ia = order.indexOf(a);
@@ -877,17 +896,37 @@ const ITEM_SHEET_TITLE_SELECTOR = [
   ".sheet-header input[name='name']"
 ].join(", ");
 
+function findActorRowTitle(row: any): any {
+  // Fast single-selector hit for dnd5e 6.x sheets before falling back to the 7-branch selector
+  return row.querySelector(".name-stacked .title") ?? row.querySelector(ACTOR_ROW_TITLE_SELECTOR);
+}
+
 function highlightActorSheet(root: any, actor: any): void {
   if (!isColorizeOn() || !root || !actor?.items) return;
+  const palette = getPalette();
+  const skipDefaultCommon = palette.common.toLowerCase() === DEFAULT_RARITY_PALETTE.common.toLowerCase();
   const rows = root.querySelectorAll("[data-item-id]:not(.gv-item-tile):not(.gv-slot-item)");
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const id = row.dataset.itemId;
     if (!id) continue;
     const item = actor.items.get(id);
     if (!isTrackableItem(item)) continue;
     const rarities = readItemRarities(item);
-    const title = row.querySelector(ACTOR_ROW_TITLE_SELECTOR);
-    if (title) applyRarityStyle(title, rarities);
+    const isDefaultCommonOnly = skipDefaultCommon && rarities.length === 1 && rarities[0] === "common";
+    if (!rarities.length || isDefaultCommonOnly) {
+      if (row.dataset.ssHasRarity === "1") {
+        const title = findActorRowTitle(row);
+        if (title) clearRarityStyle(title);
+        delete row.dataset.ssHasRarity;
+      }
+      continue;
+    }
+    const title = findActorRowTitle(row);
+    if (title) {
+      applyRarityStyle(title, rarities);
+      row.dataset.ssHasRarity = "1";
+    }
   }
 }
 
@@ -1103,7 +1142,10 @@ function registerInventorySettings(): void {
 }
 
 function handleRenderedSheet(app: any, el: any): void {
-  if (!isSupportedSystem()) return;
+  if (!isSupportedSystem() || !isColorizeOn()) return;
+  const doc = app?.document ?? app?.actor ?? app?.item ?? app?.object;
+  const docName = doc?.documentName;
+  if (docName !== "Actor" && docName !== "Item") return;
   const root = el instanceof HTMLElement ? el : el?.[0];
   if (!root) return;
   if (
@@ -1114,9 +1156,8 @@ function handleRenderedSheet(app: any, el: any): void {
   ) {
     return;
   }
-  const doc = app?.document ?? app?.actor ?? app?.item ?? app?.object;
-  if (doc?.documentName === "Actor") highlightActorSheet(root, doc);
-  else if (doc?.documentName === "Item") highlightItemSheet(root, doc);
+  if (docName === "Actor") highlightActorSheet(root, doc);
+  else highlightItemSheet(root, doc);
 }
 
 Hooks.once("init", () => {

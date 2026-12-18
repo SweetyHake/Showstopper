@@ -304,6 +304,74 @@ export function isTokenInLevelChangeRegion(tokenOrDoc: any, positionOverride?: a
   return false;
 }
 
+function _isNonMerchantStorageFlag(data: any): boolean {
+  if (!data || data.enabled !== true) return false;
+  const storageType = String(data.type ?? '').trim().toLowerCase();
+  return storageType !== 'merchant' && storageType !== 'banker';
+}
+
+function _parseFiniteAlpha(val: any): number | null {
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function _getTokenCommittedAlpha(tokenOrDoc: any, changed?: any): number {
+  if (changed && ('alpha' in changed)) {
+    const cAlpha = _parseFiniteAlpha(changed.alpha);
+    if (cAlpha !== null) return cAlpha;
+  }
+  const doc = tokenOrDoc?.documentName === 'Token' ? tokenOrDoc : (tokenOrDoc?.document ?? tokenOrDoc);
+  if (!doc || typeof doc !== 'object') return 1;
+  if (doc._source && ('alpha' in doc._source)) {
+    const sAlpha = _parseFiniteAlpha(doc._source.alpha);
+    if (sAlpha !== null) return sAlpha;
+  }
+  if ('alpha' in doc) {
+    const dAlpha = _parseFiniteAlpha(doc.alpha);
+    if (dAlpha !== null) return dAlpha;
+  }
+  return 1;
+}
+
+function _resolveEffectiveStorageFlag(baseData: any, changedFlags: any, ns: string, key: string): any {
+  if (!changedFlags || typeof changedFlags !== 'object') return baseData;
+  if (`-=${ns}` in changedFlags) return null;
+  if (!(ns in changedFlags)) return baseData;
+  const nsDiff = changedFlags[ns];
+  if (nsDiff === null) return null;
+  if (!nsDiff || typeof nsDiff !== 'object') return baseData;
+  if (`-=${key}` in nsDiff) return null;
+  if (!(key in nsDiff)) return baseData;
+  const keyDiff = nsDiff[key];
+  if (keyDiff === null) return null;
+  if (!keyDiff || typeof keyDiff !== 'object') return baseData;
+  const merged = { ...(baseData && typeof baseData === 'object' ? baseData : {}), ...keyDiff };
+  if ('-=enabled' in keyDiff) merged.enabled = undefined;
+  if ('-=type' in keyDiff) merged.type = undefined;
+  return merged;
+}
+
+/**
+ * Whether a token represents a non-creature storage container/pile/vault or a visually invisible overlay
+ * (`committedAlpha <= 0.05`) that must never enter hover/fly/fall/swim animations or stay in `_hoveringTokens`.
+ * Merchants and bankers remain animatable creatures.
+ */
+export function isTokenExcludedFromHover(tokenOrDoc: any, changed?: any): boolean {
+  if (!tokenOrDoc) return false;
+  const doc = tokenOrDoc?.documentName === 'Token' ? tokenOrDoc : (tokenOrDoc?.document ?? tokenOrDoc);
+  if (!doc || typeof doc !== 'object') return false;
+  if (_getTokenCommittedAlpha(doc, changed) <= 0.05) return true;
+  const changedFlags = changed?.flags;
+  const gvBase = doc.flags?.gridventory?.storage ?? doc._source?.flags?.gridventory?.storage;
+  const gvStorage = _resolveEffectiveStorageFlag(gvBase, changedFlags, 'gridventory', 'storage');
+  if (_isNonMerchantStorageFlag(gvStorage)) return true;
+  const ipBase = doc.flags?.['item-piles']?.data ?? doc._source?.flags?.['item-piles']?.data;
+  const ipData = _resolveEffectiveStorageFlag(ipBase, changedFlags, 'item-piles', 'data');
+  if (_isNonMerchantStorageFlag(ipData)) return true;
+  return false;
+}
+
 /**
  * Whether the token is currently in a falling state (`Falling` / `statusId: "falling"` or `movementAction === 'fall'`).
  * Checks:
@@ -313,7 +381,7 @@ export function isTokenInLevelChangeRegion(tokenOrDoc: any, positionOverride?: a
  *  - selected movement action `document.movementAction === 'fall'` (when `elevation > 0`, on multi-level scenes, or when a fall flag is present).
  */
 export function isTokenFalling(token: any): boolean {
-  if (!token) return false;
+  if (!token || isTokenExcludedFromHover(token)) return false;
   try {
     const doc = token.document ?? token;
     if (doc?.isLazyDelta) {
@@ -1533,7 +1601,7 @@ function _isSupportedAtElevation(
  * never causes a flying creature to trigger an upward jump or ground footsteps).
  */
 function _isLogicalTokenInFlyMode(token: any, targetElevOverride?: number, levelOverride?: string | null): boolean {
-  if (isTokenFalling(token)) return false;
+  if (isTokenExcludedFromHover(token) || isTokenFalling(token)) return false;
   // A rider seated on a Rideable mount (without free inside movement) rides the mount rather than hovering independently
   if (isRideableRider(token)) {
     const mountDoc = getRideableMountDoc(token);
@@ -1590,7 +1658,7 @@ function _hasSwimmingStatus(token: any): boolean {
 }
 
 function _isLogicalTokenInSwimMode(token: any): boolean {
-  if (!token || isTokenFalling(token)) return false;
+  if (!token || isTokenExcludedFromHover(token) || isTokenFalling(token)) return false;
   if (isRideableRider(token)) {
     const mountDoc = getRideableMountDoc(token);
     if (mountDoc && !isRideableInsideMovementAllowed(mountDoc)) return false;
@@ -6646,6 +6714,13 @@ function _syncMountedDependentsFor(supportToken: any, batchCtx?: PerspectiveBatc
 function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspectiveState, batchCtx?: PerspectiveBatchCtx) {
   const mesh = token?.mesh;
   if (!token || token.destroyed || token.isPreview || !mesh || mesh.destroyed) return;
+  if (_getTokenCommittedAlpha(token) <= 0.05) {
+    _registerMountedDependent(token, null);
+    if (token._ssPerspState || token._ssJumpShadow || _hasObjectDofBlur(mesh)) {
+      _clearStationaryPerspectiveForToken(token);
+    }
+    return;
+  }
   if (token._ssJumpState) return;
   const vertEnabled = batchCtx ? batchCtx.vertEnabled : getTokenMovementSetting('vertical');
   if (!vertEnabled) {
@@ -6983,8 +7058,20 @@ let _lastPanDofBaseElev = NaN;
 /** On camera pan/zoom (`canvasPan`), refresh 3D looming (`worldScale`), bokeh, altitude fade (`cameraOcclusionAlpha`), and 3D parallax. */
 function _onCanvasPanPerspective() {
   if (_inInternalAltitudePan) return;
-  if (_syncViewedLevelIfChanged()) return;
   const cv = (globalThis as any).canvas;
+  // Zero-work fast path on flat scenes with no elevated/hovering/jumping tokens or active DoF
+  if (
+    !_airborneCameraTarget &&
+    _hoveringTokens.size === 0 &&
+    _activeJumpTokens.size === 0 &&
+    _perspectiveTokens.size === 0 &&
+    (cv?.level?.id ?? null) === _lastViewedLevelId &&
+    Math.abs(_currentObserverElevation - _lastViewedLevelBase) <= 0.05 &&
+    !_hasNonTokenSceneDof()
+  ) {
+    return;
+  }
+  if (_syncViewedLevelIfChanged()) return;
   const curScaleNow = Number(cv?.stage?.scale?.x);
   if (_airborneCameraTarget) {
     const curPx = Number(cv?.stage?.pivot?.x);
@@ -7591,6 +7678,10 @@ function _tickHoverTokens() {
       _elevAnimatingTokens.delete(token);
       continue;
     }
+    if (isTokenExcludedFromHover(token)) {
+      _clearExcludedTokenHoverState(token);
+      continue;
+    }
     if (token._ssFallPlunge || token._ssAirJump) {
       _elevAnimatingTokens.delete(token);
       continue;
@@ -7641,10 +7732,27 @@ function _tickHoverTokens() {
   _tickAppliedJumpTokens.clear();
   const hoverBatchCtx = _hoveringTokens.size > 0 ? _buildPerspectiveBatchCtx(cvTick) : undefined;
   const obsElevAtLoopStart = _currentObserverElevation;
+  const viewPivot = cvTick?.stage?.pivot;
+  const viewScale = Math.max(0.05, Number(cvTick?.stage?.scale?.x) || 1);
+  const viewScreenW = Number(cvTick?.app?.screen?.width);
+  const viewScreenH = Number(cvTick?.app?.screen?.height);
+  const hasHoverViewBounds =
+    Number.isFinite(viewPivot?.x) &&
+    Number.isFinite(viewPivot?.y) &&
+    Number.isFinite(viewScreenW) &&
+    viewScreenW > 0 &&
+    Number.isFinite(viewScreenH) &&
+    viewScreenH > 0;
+  const hoverHalfW = hasHoverViewBounds ? (viewScreenW * 0.5) / viewScale : 0;
+  const hoverHalfH = hasHoverViewBounds ? (viewScreenH * 0.5) / viewScale : 0;
 
   for (const token of _hoveringTokens) {
     if (!token || token.destroyed || token.isPreview || !token.mesh || token.mesh.destroyed) {
       _hoveringTokens.delete(token);
+      continue;
+    }
+    if (isTokenExcludedFromHover(token)) {
+      _clearExcludedTokenHoverState(token);
       continue;
     }
     const rawElev = _readTokenRawElevation(token);
@@ -8034,6 +8142,24 @@ function _tickHoverTokens() {
       continue;
     }
 
+    // Skip per-frame idle hover math & perspective updates for steady-state off-screen tokens
+    if (
+      hasHoverViewBounds &&
+      blend >= 0.999 &&
+      target === 1 &&
+      !token._ssFlyDecel &&
+      !token.controlled &&
+      token !== obsTok &&
+      token._ssJumpState
+    ) {
+      const tx = Number(token.x ?? token.document?.x ?? 0) + tokenSize * 0.5;
+      const ty = Number(token.y ?? token.document?.y ?? 0) + tokenSize * 0.5;
+      const margin = tokenSize * 3 + 300;
+      if (Math.abs(tx - viewPivot.x) > hoverHalfW + margin || Math.abs(ty - viewPivot.y) > hoverHalfH + margin) {
+        continue;
+      }
+    }
+
     const frame = _computeAirLoopFrame(token, blend, token._ssHoverPhase, grid, tokenSize);
     // When WASD flight ends right after key release, smoothly finish inertial braking and bank recovery
     const decel = token._ssFlyDecel;
@@ -8131,8 +8257,53 @@ function _isLandedPlungeSuppressed(token: any, elev: number, supported?: boolean
  * and upon reaching a solid surface (`_isSupportedAtElevation`) or calling `plummet()`, plays the dive-and-impact (`_ssFallPlunge`).
  * Stepwise descent via `Q` (`core.descend`) while still over open air (`!hasLandingSurface`) does NOT trigger a premature landing.
  */
+function _clearExcludedTokenHoverState(token: any, curElev?: number, curLevel?: any, changed?: any): void {
+  if (!token) return;
+  const elev = Number.isFinite(Number(curElev)) ? Number(curElev) : _readTokenRawElevation(token);
+  const lvl = curLevel !== undefined ? curLevel : (token.document?._source?.level ?? token.document?.level ?? null);
+  const isInvisibleOverlay = _getTokenCommittedAlpha(token, changed) <= 0.05;
+  const hasMotionState = Boolean(
+    _hoveringTokens.has(token) ||
+    _activeJumpTokens.has(token) ||
+    _elevAnimatingTokens.has(token) ||
+    token._ssJumpState ||
+    token._ssFallPlunge ||
+    token._ssAirJump ||
+    token._ssWalkSettle ||
+    token._ssWalkHoldTimer ||
+    token._ssWasFalling ||
+    token._ssFallAnticipate ||
+    (Number(token._ssHoverBlend) || 0) > 0 ||
+    (Number(token._ssHoverTarget) || 0) > 0 ||
+    (Number(token._ssSwimBlend) || 0) > 0 ||
+    (Number(token._ssSwimTarget) || 0) > 0
+  );
+  if (hasMotionState) {
+    clearJumpStateForToken(token, { destroyShadow: isInvisibleOverlay });
+  } else if (isInvisibleOverlay && (token._ssPerspState || token._ssJumpShadow || (token.mesh && _hasObjectDofBlur(token.mesh)))) {
+    _clearStationaryPerspectiveForToken(token);
+    _destroyJumpShadow(token);
+  }
+  token._ssLastElevation = elev;
+  token._ssLastLevel = lvl;
+  token._ssVisualElevation = elev;
+  token._ssTargetElevation = elev;
+  token._ssPrevAnimElevation = undefined;
+  if (!_hoveringTokens.size && !_elevAnimatingTokens.size && !_airborneCameraTarget) {
+    if (Math.abs(_currentObserverElevation - _targetObserverElevation) <= 0.001) {
+      _stopHoverTicker();
+    }
+  }
+}
+
 export function syncTokenFlyHover(token: any, changed?: any, options?: any): boolean {
   if (!token || token.destroyed || token.isPreview || !token.mesh || token.mesh.destroyed) return false;
+  if (isTokenExcludedFromHover(token, changed)) {
+    const curElev = _readTokenRawElevation(token);
+    const curLevel = token.document?._source?.level ?? token.document?.level ?? null;
+    _clearExcludedTokenHoverState(token, curElev, curLevel, changed);
+    return false;
+  }
   const curElev = _readTokenRawElevation(token);
   const curLevel = token.document?._source?.level ?? token.document?.level ?? null;
 
@@ -8689,6 +8860,10 @@ export function attachJumpAnimationToContext(
   options: any = {}
 ): boolean {
   if (!token || token.isPreview || !context || context._ssJumpAttached) return false;
+  if (isTokenExcludedFromHover(token, changes)) {
+    _clearExcludedTokenHoverState(token, undefined, undefined, changes);
+    return false;
+  }
   const hasActivePlunge = Boolean(token._ssFallPlunge);
   const segKind = hasActivePlunge ? 'fall' : _classifyMovementSegment(token, from, changes, options);
   const isFall = hasActivePlunge || (segKind === 'fall' && getTokenMovementSetting('fall'));
@@ -9599,6 +9774,10 @@ export function attachJumpAnimationToContext(
         token._ssWalkHoldTimer = setTimeout(() => {
           token._ssWalkHoldTimer = null;
           if (!token.destroyed && !token._ssActiveMoveAnim) {
+            if (isTokenExcludedFromHover(token)) {
+              _clearExcludedTokenHoverState(token);
+              return;
+            }
             if (isBurrow) {
               const endCenter = token.center ?? { x: toCenterX, y: toCenterY };
               _spawnBurrowDebris(token, {
@@ -10929,6 +11108,10 @@ function _onTokenMovementActionChanged(token: any) {
   try {
     const doc = token?.document;
     if (!doc || token.destroyed || token.isPreview || doc.hidden) return;
+    if (isTokenExcludedFromHover(token)) {
+      _clearExcludedTokenHoverState(token);
+      return;
+    }
     if ((globalThis as any).dnd5e?.settings?.disableFalling) return;
     if (token._ssFallPlunge || token._ssAirJump) return;
     const actor = _getTokenActorSafe(token) ?? token.actor ?? doc.actor;
@@ -10995,6 +11178,10 @@ function _scheduleSupportReeval(movedTokenId?: string | null) {
       const defaultBottom = Number((globalThis as any).canvas?.level?.elevation?.bottom ?? 0) || 0;
       for (const tok of placeables) {
         if (!tok || tok.destroyed || tok.isPreview) continue;
+        if (isTokenExcludedFromHover(tok)) {
+          _clearExcludedTokenHoverState(tok);
+          continue;
+        }
         const doc = tok.document;
         const actor = _getTokenActorSafe(tok);
         const elev = Number(doc?.elevation ?? 0);

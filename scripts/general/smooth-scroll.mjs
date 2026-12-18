@@ -546,9 +546,11 @@ class SmoothScrollController {
         this._lastTime = now;
         const baseOmega = this._getOmega();
         const relaxFactor = Math.exp(-4.5 * dt);
-        const pendingWrites = [];
+        const pendingWrites = this._pendingWritesScratch ?? (this._pendingWritesScratch = []);
+        pendingWrites.length = 0;
         // Phase 1: batch all DOM reads & physics updates before any writes (prevents forced reflow)
-        for (const [el, state] of Array.from(this._states.entries())) {
+        // Deleting the current key during Map iteration is spec-legal — zero array allocation per frame.
+        for (const [el, state] of this._states) {
             if (!el?.isConnected) {
                 this._states.delete(el);
                 continue;
@@ -1252,15 +1254,22 @@ Hooks.once("ready", () => {
     installUiPatches();
     syncAttachedState();
 });
+let _reducedMotionMql = null;
+let _reducedMotionCached = false;
+if (typeof matchMedia === "function") {
+    _reducedMotionMql = matchMedia("(prefers-reduced-motion: reduce)");
+    _reducedMotionCached = Boolean(_reducedMotionMql?.matches);
+    _reducedMotionMql?.addEventListener?.("change", (ev) => {
+        _reducedMotionCached = Boolean(ev.matches);
+    });
+}
 // One-shot window entrance animation on true first render only (never replays on drag or maximize)
 Hooks.on("renderApplicationV2", (_app, el, _context, options) => {
-    if (!options?.isFirstRender || !readSetting("smoothWindows"))
+    if (!options?.isFirstRender || _reducedMotionCached || !readSetting("smoothWindows"))
         return;
     if (!el || typeof el.animate !== "function")
         return;
     if (!el.querySelector?.(":scope > .window-header"))
-        return;
-    if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches)
         return;
     el.animate([
         { opacity: 0, transform: "translate3d(0, 6px, 0) scale(0.97)" },

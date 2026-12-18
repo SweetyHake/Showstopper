@@ -357,15 +357,15 @@ body.dvp-dragging * {
   align-items: center;
   gap: clamp(0.25rem, 0.5vw, 0.45rem);
   padding: var(--dvp-stat-pad);
-  background: rgba(0, 0, 0, 0.35);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(14, 16, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 0.25rem;
   font-family: 'Consolas', 'Monaco', monospace;
   font-size: var(--dvp-stat-font);
   font-weight: 600;
   line-height: 1;
   pointer-events: none;
-  backdrop-filter: blur(4px);
+  contain: layout style;
 }
 
 .dvp-stat-item {
@@ -886,10 +886,10 @@ body.dvp-active #players-active.flexcol {
   bottom: 8px;
   z-index: 50;
   padding: var(--dvp-stat-pad);
-  background: rgba(0, 0, 0, 0.35);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(14, 16, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 0.25rem;
-  backdrop-filter: blur(4px);
+  contain: layout style;
 }
 
 /* Compact flat trigger matching .dvp-stat-gear-item and .dvp-voice-controls */
@@ -970,7 +970,6 @@ body.dvp-active #players-active.flexcol {
   background: var(--ss-bg-primary);
   border: 1px solid var(--ss-color-border);
   box-shadow: var(--ss-shadow-elevated);
-  backdrop-filter: blur(8px);
   opacity: 0;
   visibility: hidden;
   translate: -50% 4px;

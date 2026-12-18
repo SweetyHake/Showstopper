@@ -1,5 +1,10 @@
 # Changelog
 
+## 14.8.3
+- Exclude non-merchant storage tokens (`gridventory` / `item-piles`) and visually invisible overlay tokens (`alpha <= 0.05`) from hover, flight, fall, swim, and stationary perspective animations
+- Optimize canvas pan and hover ticker performance with a flat-scene fast path and off-screen culling for steady-state hovering tokens
+- Filter `updateActor` updates in bloodied overlays, cache item rarity lookups and skip redundant DOM queries in inventory rarity highlighting, reduce per-frame allocations in smooth scroll, and replace `backdrop-filter` blur on portrait overlays with `contain: layout style`
+
 ## 14.8.2
 - Optimize token movement FPS across drag-attack, immersive vision, door lighting, blood events/overlays, corpse holes, token movement animation, and Boundless UX character pins by removing per-frame allocations, throttling non-critical scans, and fixing deprecated `TokenDocument.document` accesses under MidiQOL
 
