@@ -3632,7 +3632,7 @@ if (syntheticFinisherRegistered) {
         if (!st || typeof st.jb2aRegistered !== 'number' || typeof st.psfxRegistered !== 'number') {
           throw new Error('warmupStatus returned invalid diagnostics');
         }
-        if (st.jb2aRegistered < 50 || st.psfxRegistered < 40) {
+        if (hasPlus && (st.jb2aRegistered < 50 || st.psfxRegistered < 40)) {
           throw new Error(`expected full Plus JB2A/PSFX warmup registration, got jb2a=${st.jb2aRegistered}, psfx=${st.psfxRegistered}`);
         }
 
