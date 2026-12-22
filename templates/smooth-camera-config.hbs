@@ -1,0 +1,64 @@
+<div class="effect-settings-form">
+  <div class="effect-settings-body">
+  <fieldset class="settings-fieldset">
+    <legend>
+      <i class="fas fa-sliders-h" aria-hidden="true"></i>
+      {{localize "showstopper.SmoothCamera.SectionGeneral"}}
+    </legend>
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.SmoothCamera.Enable"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="enabled" {{#if enabled}}checked{{/if}} />
+      </div>
+      <p class="field-hint">{{localize "showstopper.SmoothCamera.Enabled.Hint"}}</p>
+    </div>
+
+    <div class="form-group" data-field-type="checkbox">
+      <label>{{localize "showstopper.SmoothCamera.FollowToken.Name"}}</label>
+      <div class="form-fields">
+        <input type="checkbox" name="followToken" {{#if followToken}}checked{{/if}} />
+      </div>
+      <p class="field-hint">{{localize "showstopper.SmoothCamera.FollowToken.Hint"}}</p>
+    </div>
+  </fieldset>
+
+  <fieldset class="settings-fieldset">
+    <legend>
+      <i class="fas fa-gauge-high" aria-hidden="true"></i>
+      {{localize "showstopper.SmoothCamera.SectionSpeed"}}
+    </legend>
+
+    <div class="form-group">
+      <label>{{localize "showstopper.SmoothCamera.PanSpeed"}}</label>
+      <div class="form-fields range-field sst-field-pair">
+        <input type="range" name="panSpeed" value="{{panSpeed}}" min="0.1" max="20" step="0.1" />
+        <input type="number" value="{{panSpeed}}" min="0.1" max="20" step="0.1" class="range-num sst-range-num" />
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>{{localize "showstopper.SmoothCamera.ZoomSpeed"}}</label>
+      <div class="form-fields range-field sst-field-pair">
+        <input type="range" name="zoomSpeed" value="{{zoomSpeed}}" min="0.1" max="10" step="0.1" />
+        <input type="number" value="{{zoomSpeed}}" min="0.1" max="10" step="0.1" class="range-num sst-range-num" />
+      </div>
+    </div>
+
+    <div class="form-group {{#unless followToken}}is-sub-disabled{{/unless}}" data-follow-sub="true">
+      <label>{{localize "showstopper.SmoothCamera.FollowSpeed.Name"}}</label>
+      <div class="form-fields range-field sst-field-pair">
+        <input type="range" name="followSpeed" value="{{followSpeed}}" min="0.5" max="20" step="0.1" />
+        <input type="number" value="{{followSpeed}}" min="0.5" max="20" step="0.1" class="range-num sst-range-num" />
+      </div>
+    </div>
+  </fieldset>
+  </div>
+
+  <footer class="form-footer">
+    <button type="submit" class="form-btn btn-primary">
+      <i class="fas fa-save" aria-hidden="true"></i>
+      {{localize "showstopper.SmoothCamera.Save"}}
+    </button>
+  </footer>
+</div>

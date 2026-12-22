@@ -1,0 +1,687 @@
+/* ====== global custom RPG cursor theme (Showstopper Plus) ====== */
+
+html.ss-cursor-theme-active,
+html.ss-cursor-theme-active body {
+  cursor: var(--cursor-default);
+}
+
+html.ss-cursor-theme-active body:active {
+  cursor: var(--cursor-default-down);
+}
+
+html.ss-cursor-theme-active :is(
+  button:not(:disabled),
+  a,
+  a[href],
+  a[data-action],
+  a[data-tab],
+  [data-action],
+  [data-tab],
+  select:not(:disabled),
+  summary,
+  label[for],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="range"]:not(:disabled),
+  input[type="color"]:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"],
+  [role="radio"],
+  .clickable,
+  .control-icon,
+  .scene-control,
+  .control-tool,
+  .item-control,
+  .gv-btn:not(:disabled),
+  .gv-merchant-mode-btn,
+  .gv-merchant-grid-tile,
+  .gv-merchant-row,
+  .gv-slot,
+  .ss-cursor-card
+) {
+  cursor: var(--cursor-pointer);
+}
+
+html.ss-cursor-theme-active :is(
+  button:not(:disabled),
+  a,
+  a[href],
+  a[data-action],
+  a[data-tab],
+  [data-action],
+  [data-tab],
+  select:not(:disabled),
+  summary,
+  label[for],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="range"]:not(:disabled),
+  input[type="color"]:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"],
+  [role="radio"],
+  .clickable,
+  .control-icon,
+  .scene-control,
+  .control-tool,
+  .item-control,
+  .gv-btn:not(:disabled),
+  .gv-merchant-mode-btn,
+  .gv-merchant-grid-tile,
+  .gv-merchant-row,
+  .gv-slot,
+  .ss-cursor-card
+):active {
+  cursor: var(--cursor-pointer-down);
+}
+
+html.ss-cursor-theme-active :is(
+  .gv-item-tile,
+  .gv-grid-item,
+  .window-header
+) {
+  cursor: var(--cursor-grab);
+}
+
+html.ss-cursor-theme-active :is(
+  .gv-item-tile,
+  .gv-grid-item,
+  .window-header
+):active,
+html.ss-cursor-theme-active .gv-drag-overlay.is-active {
+  cursor: var(--cursor-grab-down);
+}
+
+html.ss-cursor-theme-active :is(
+  input[type="text"],
+  input[type="search"],
+  input[type="number"],
+  input[type="password"],
+  input[type="email"],
+  input[type="url"],
+  textarea,
+  [contenteditable="true"]
+) {
+  cursor: var(--cursor-text);
+}
+
+html.ss-cursor-theme-active :is(
+  input[type="text"],
+  input[type="search"],
+  input[type="number"],
+  input[type="password"],
+  input[type="email"],
+  input[type="url"],
+  textarea,
+  [contenteditable="true"]
+):active {
+  cursor: var(--cursor-text-down);
+}
+
+/* Override inline `style="cursor: ..."` on html, body, DOM widgets, AND `#board` (Dynamic Items, Interactive Tiles, etc.)
+   while preserving Gridventory contextual scene cursors and active blood/snow brushes */
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: pointer" i], [style*="cursor:pointer" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: pointer" i], [style*="cursor:pointer" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: pointer" i], [style*="cursor:pointer" i]):not(.ss-blood-brush-active) {
+  cursor: var(--cursor-pointer) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):not(.ss-blood-brush-active):active {
+  cursor: var(--cursor-pointer-down) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]):not(.ss-blood-brush-active) {
+  cursor: var(--cursor-grab) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):not(.ss-blood-brush-active):active {
+  cursor: var(--cursor-grab-down) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]):not(.ss-blood-brush-active) {
+  cursor: var(--cursor-grab-down) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: text" i], [style*="cursor:text" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: text" i], [style*="cursor:text" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: text" i], [style*="cursor:text" i]):not(.ss-blood-brush-active) {
+  cursor: var(--cursor-text) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):not(.ss-blood-brush-active):active {
+  cursor: var(--cursor-text-down) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: default" i], [style*="cursor:default" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: default" i], [style*="cursor:default" i]),
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: default" i], [style*="cursor:default" i]):not(.ss-blood-brush-active) {
+  cursor: var(--cursor-default) !important;
+}
+html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):active,
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):not(.ss-blood-brush-active):active {
+  cursor: var(--cursor-default-down) !important;
+}
+
+/* ====== Showstopper Plus cursor picker window ====== */
+
+.ss-cursor-picker-app .window-content {
+  padding: 0;
+  background: var(--ss-bg-primary);
+  color: var(--ss-color-text-emphatic);
+  overflow-x: hidden;
+  overflow-y: auto;
+  flex: 1 0 auto;
+}
+
+.ss-cursor-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ss-space-md);
+  padding: var(--ss-space-md);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ss-cursor-picker-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  align-items: stretch;
+  gap: var(--ss-space-sm);
+}
+
+.ss-cursor-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  height: 100%;
+  align-self: stretch;
+  min-height: 0;
+  gap: 6px;
+  padding: 12px 10px;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-color-border);
+  background: var(--ss-color-surface);
+  color: var(--ss-color-gold);
+  text-align: center;
+  line-height: 1.3;
+  min-width: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ss-cursor-card:hover {
+  background: var(--ss-color-surface-hover);
+  border-color: var(--ss-color-gold);
+}
+
+.ss-cursor-card.is-selected {
+  border-color: var(--ss-accent);
+  background: var(--ss-color-surface-active);
+  box-shadow: inset 0 0 0 1px var(--ss-accent);
+}
+
+.ss-cursor-card-preview {
+  width: 56px;
+  height: 56px;
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-bg-tertiary);
+  border: 1px solid var(--ss-color-border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+}
+
+.ss-cursor-card-hero {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.65));
+}
+
+.ss-cursor-card-hero-icon {
+  font-size: 26px;
+  color: var(--ss-color-gold);
+}
+
+.ss-cursor-card-title {
+  font-size: var(--ss-font-size-md);
+  font-weight: 700;
+  color: var(--ss-color-gold);
+  line-height: 1.25;
+}
+
+.ss-cursor-card.is-selected .ss-cursor-card-title {
+  color: var(--ss-accent);
+}
+
+.ss-cursor-card-desc {
+  flex: 1 0 auto;
+  font-size: var(--ss-font-size-2xs);
+  color: var(--ss-color-text-secondary);
+  line-height: 1.3;
+  min-height: 2.6em;
+}
+
+.ss-cursor-card-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  min-height: 32px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  margin-top: auto;
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-bg-tertiary);
+  border: 1px solid var(--ss-color-border-soft);
+  width: 100%;
+}
+
+.ss-cursor-card-strip img {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+}
+
+.ss-cursor-card-strip.is-system i {
+  width: 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ss-color-text-secondary);
+}
+
+/* ====== cursor size slider ====== */
+
+.ss-cursor-size-control {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px 10px;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-color-border);
+  background: var(--ss-inset-bg);
+  min-width: 0;
+}
+
+.ss-cursor-size-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ss-cursor-size-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--ss-font-size-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--ss-letter-spacing-caps);
+  color: var(--ss-color-text-secondary);
+  min-width: 0;
+}
+
+.ss-cursor-size-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ss-cursor-size-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-color-border-soft);
+  background: var(--ss-color-surface);
+  color: var(--ss-color-gold);
+  font-size: var(--ss-font-size-sm);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ss-cursor-size-reset {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-color-border);
+  background: var(--ss-color-surface);
+  color: var(--ss-color-text-secondary);
+  font-size: 0.68rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ss-cursor-size-reset:hover:not(:disabled) {
+  background: var(--ss-color-surface-hover);
+  border-color: var(--ss-color-gold);
+  color: var(--ss-color-gold);
+}
+
+.ss-cursor-size-reset:disabled {
+  opacity: 0.35;
+}
+
+.ss-cursor-size-track-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.ss-cursor-size-edge {
+  color: var(--ss-color-text-secondary);
+  text-align: center;
+  line-height: 1;
+}
+
+.ss-cursor-size-edge.is-min {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.ss-cursor-size-edge.is-max {
+  font-size: 17px;
+  color: var(--ss-color-gold);
+}
+
+.ss-cursor-size-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  min-width: 0;
+  margin: 6px 0;
+  border-radius: 999px;
+  border: 1px solid var(--ss-color-border-soft);
+  background: linear-gradient(
+    to right,
+    var(--ss-accent) 0%,
+    var(--ss-accent) var(--ss-slider-pct, 50%),
+    var(--ss-bg-tertiary) var(--ss-slider-pct, 50%),
+    var(--ss-bg-tertiary) 100%
+  );
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.ss-cursor-size-slider:hover {
+  border-color: var(--ss-color-gold);
+}
+
+.ss-cursor-size-slider:focus-visible {
+  box-shadow: 0 0 0 2px var(--ss-accent-border);
+}
+
+.ss-cursor-size-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.ss-cursor-size-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 50%;
+  border: 2px solid var(--ss-color-gold);
+  background: var(--ss-accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+
+.ss-cursor-size-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  filter: brightness(1.1);
+  box-shadow: 0 0 0 3px var(--ss-accent-border), 0 2px 5px rgba(0, 0, 0, 0.6);
+}
+
+.ss-cursor-size-slider:active::-webkit-slider-thumb {
+  transform: scale(1.06);
+}
+
+.ss-cursor-size-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.ss-cursor-size-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--ss-color-gold);
+  background: var(--ss-accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+
+.ss-cursor-size-slider::-moz-range-thumb:hover {
+  transform: scale(1.12);
+  filter: brightness(1.1);
+}
+
+/* ====== customize individual icons ====== */
+
+.ss-cursor-customize {
+  border: 1px solid var(--ss-color-border);
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-inset-bg);
+  overflow: hidden;
+}
+
+.ss-cursor-customize-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: var(--ss-font-size-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--ss-letter-spacing-caps);
+  color: var(--ss-color-text-secondary);
+  list-style: none;
+  user-select: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.ss-cursor-customize-summary::-webkit-details-marker {
+  display: none;
+}
+
+.ss-cursor-customize-summary:hover {
+  background: var(--ss-color-surface-hover);
+  color: var(--ss-color-gold);
+}
+
+.ss-cursor-customize-chevron {
+  width: 12px;
+  text-align: center;
+  font-size: 0.68rem;
+  transition: transform 0.15s ease;
+}
+
+.ss-cursor-customize[open] .ss-cursor-customize-chevron {
+  transform: rotate(90deg);
+}
+
+.ss-cursor-reset-all {
+  margin-left: auto;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-color-border);
+  background: var(--ss-color-surface);
+  color: var(--ss-color-gold);
+  font-size: var(--ss-font-size-2xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ss-cursor-reset-all:hover:not(:disabled) {
+  border-color: var(--ss-accent);
+  background: var(--ss-color-surface-hover);
+}
+
+.ss-cursor-reset-all:disabled {
+  opacity: 0.4;
+}
+
+.ss-cursor-customize-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--ss-color-border-soft);
+  max-height: 240px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.ss-cursor-customize-group-title {
+  font-size: var(--ss-font-size-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--ss-letter-spacing-caps);
+  color: var(--ss-color-text-secondary);
+  border-bottom: 1px solid var(--ss-color-border-soft);
+  padding-bottom: 3px;
+}
+
+.ss-cursor-slots-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ss-cursor-slot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-color-border-soft);
+  background: var(--ss-color-surface);
+  min-width: 0;
+}
+
+.ss-cursor-slot-row.is-overridden {
+  border-color: var(--ss-accent);
+  background: var(--ss-color-surface-active);
+}
+
+.ss-cursor-slot-thumb {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--ss-radius-sm);
+  border: 1px solid var(--ss-color-border);
+  background: var(--ss-bg-tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+}
+
+.ss-cursor-slot-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.ss-cursor-slot-thumb i {
+  font-size: 12px;
+  color: var(--ss-color-text-secondary);
+}
+
+.ss-cursor-slot-label {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--ss-font-size-2xs);
+  font-weight: 600;
+  color: var(--ss-color-gold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ss-cursor-slot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ss-cursor-slot-actions .ss-btn-icon {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: var(--ss-radius-sm);
+  border: 1px solid var(--ss-color-border);
+  background: var(--ss-bg-tertiary);
+  color: var(--ss-color-gold);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--ss-font-size-2xs);
+}
+
+.ss-cursor-slot-actions .ss-btn-icon:hover:not(:disabled) {
+  border-color: var(--ss-accent);
+  color: var(--ss-accent);
+}
+
+.ss-cursor-slot-actions .ss-btn-icon:disabled {
+  opacity: 0.35;
+}
+
+/* ====== footer ====== */
+
+.ss-cursor-picker-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.ss-cursor-picker-footer .ss-btn {
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  border-radius: var(--ss-radius-md);
+  border: 1px solid var(--ss-accent);
+  background: var(--ss-accent);
+  color: var(--ss-accent-contrast);
+  font-weight: 700;
+  font-size: var(--ss-font-size-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: filter 0.15s ease;
+}
+
+.ss-cursor-picker-footer .ss-btn:hover {
+  filter: brightness(1.08);
+}

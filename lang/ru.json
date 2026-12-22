@@ -1,0 +1,3782 @@
+{
+  "showstopper": {
+    "cut-ins": {
+      "ui": {
+        "menuTitle": "Showstopper",
+        "selectToken": "Сначала выберите токен",
+        "youEncountered": "Встреча…",
+        "clickToContinue": "Нажмите, чтобы продолжить",
+        "clickToClose": "Нажмите, чтобы закрыть",
+        "noEffects": "В этой категории нет эффектов",
+        "play": "Запустить",
+        "preview": "Предпросмотр",
+        "settings": "Настройки",
+        "comingSoon": "Скоро…",
+        "searchPlaceholder": "Поиск эффектов…",
+        "searchNoResults": "Ничего не найдено",
+        "tabs": {
+          "introductions": "Представления",
+          "openings": "Опенинги",
+          "endings": "Эндинги",
+          "finishers": "Добивания"
+        },
+        "finisherGroups": {
+          "physical": "Физический урон",
+          "ranged": "Стрелковый урон",
+          "elemental": "Стихийный урон",
+          "arcane": "Магический урон",
+          "special": "Особые"
+        },
+        "finisherTags": {
+          "slashing": "Рубящий",
+          "piercing": "Колющий",
+          "bludgeoning": "Дробящий",
+          "fire": "Огонь",
+          "cold": "Холод",
+          "thunder": "Звук",
+          "lightning": "Электричество",
+          "acid": "Кислота",
+          "poison": "Яд",
+          "force": "Силовое поле",
+          "radiant": "Излучение",
+          "necrotic": "Некротический",
+          "psychic": "Психический",
+          "swords": "Мечи",
+          "daggers": "Кинжалы",
+          "axes": "Топоры и секиры",
+          "thrown": "Метательное",
+          "starward": "Мечи",
+          "executioner": "Двуручное",
+          "flurry": "Одноручное",
+          "fall": "Падение",
+          "volley": "Луки и арбалеты",
+          "deadeye": "Пистолеты",
+          "buckshot": "Дробовики",
+          "sniper": "Винтовки",
+          "blackhole": "Бездна",
+          "glitch": "Цифровой"
+        },
+        "dangerLevels": {
+          "harmless": "Безобидный",
+          "minor": "Слабая угроза",
+          "caution": "Опасность",
+          "dangerous": "Высокая опасность",
+          "lethal": "Смертельный",
+          "deadly": "Губительный",
+          "extreme": "Крайняя угроза",
+          "doom": "Воплощение рока"
+        },
+        "preload": {
+          "done": "Ресурсы «{name}» загружены",
+          "nothing": "Для «{name}» нет ресурсов для предзагрузки",
+          "failed": "Ошибка загрузки ресурсов",
+          "inProgress": "Загрузка ресурсов ({done}/{total})",
+          "doneBar": "Загрузка завершена"
+        },
+        "config": {
+          "titleFor": "Представление «{name}»",
+          "buttonTooltip": "Настроить представление",
+          "contextMenu": "Настроить представление",
+          "labels": {
+            "introEffect": "Стиль представления",
+            "displayName": "Отображаемое имя",
+            "portrait": "Портрет",
+            "portraitOffsetX": "Смещение X",
+            "portraitOffsetY": "Смещение Y",
+            "portraitScale": "Масштаб",
+            "title": "Титул",
+            "description": "Описание"
+          },
+          "introEffectAuto": "По умолчанию",
+          "defaultHint": "Пустые поля заполняются из бланка персонажа",
+          "noTitleFound": "Авто из биографии",
+          "noDescriptionFound": "Авто из биографии",
+          "saved": "Настройки представления сохранены",
+          "sectionStyle": "Стиль и портрет",
+          "sectionText": "Тексты и описание",
+          "resetConfirmTitle": "Сбросить настройки?",
+          "resetConfirmContent": "Сбросить настройки представления этого персонажа к значениям по умолчанию?",
+          "resetDone": "Настройки представления сброшены"
+        },
+        "effectSettings": {
+          "titleFor": "Настройки эффекта «{name}»",
+          "commonSettings": "Звук",
+          "uniqueSettings": "Эффект",
+          "defaultHint": "Оставьте поля пустыми для значений по умолчанию",
+          "saved": "Настройки эффекта сохранены",
+          "resetConfirmTitle": "Сбросить настройки?",
+          "resetConfirmContent": "Сбросить все настройки этого эффекта к значениям по умолчанию?",
+          "resetDone": "Настройки эффекта сброшены",
+          "noSoundSelected": "Звуковой файл не выбран",
+          "soundError": "Не удалось воспроизвести звук",
+          "fields": {
+            "soundPath": "Звуковой файл",
+            "soundPathHint": "Аудиофайл при запуске эффекта",
+            "soundVolume": "Громкость"
+          },
+          "save": "Сохранить",
+          "reset": "Сбросить",
+          "browse": "Обзор",
+          "previewSound": "Прослушать",
+          "gmOnly": "Менять настройки эффекта может только Мастер",
+          "saveFailed": "Не удалось сохранить настройки"
+        },
+        "clearSearch": "Очистить поиск"
+      },
+      "introduction": {
+        "jojo": {
+          "name": "Манга-представление",
+          "description": "Драматичное представление персонажа с оценкой угрозы и гексагоном характеристик",
+          "requiresDnd5e": "Требуется D&D 5e",
+          "settings": {
+            "showDangerLevel": "Уровень опасности",
+            "showDangerLevelHint": "Индикатор угрозы по ПО",
+            "showStats": "Гексагон характеристик",
+            "showStatsHint": "Диаграмма характеристик персонажа",
+            "hideStr": "Скрыть Силу",
+            "hideDex": "Скрыть Ловкость",
+            "hideCon": "Скрыть Телосложение",
+            "hideInt": "Скрыть Интеллект",
+            "hideWis": "Скрыть Мудрость",
+            "hideCha": "Скрыть Харизму",
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать"
+          }
+        },
+        "hero": {
+          "name": "Контрастный разрез",
+          "description": "Контрастное диагональное представление с динамичной типографикой",
+          "defaultTitle": "Новый союзник",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "accentColor": "Акцентный цвет",
+            "accentColorHint": "Основной яркий цвет плашек и декора"
+          }
+        },
+        "villain": {
+          "name": "Представление злодея",
+          "description": "Тёмное представление для боссов с молниями, искрами и глитчем",
+          "threatApproaches": "Приближается новая угроза",
+          "defaultTitle": "Неизвестное зло",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "showThreatText": "Текст угрозы",
+            "particleCount": "Количество частиц",
+            "particleCountHint": "Число фоновых искр и пепла",
+            "glitchEffect": "Глитч-эффект",
+            "glitchEffectHint": "Искажение портрета помехами"
+          }
+        },
+        "borderlands": {
+          "name": "Комиксный разворот",
+          "description": "Яркий комиксный разворот с ударными надписями",
+          "introLabel": "ВСТРЕЧАЙТЕ",
+          "defaultTitle": "Неизвестный",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "showImpactText": "Ударные надписи",
+            "showImpactTextHint": "Фоновые комиксные надписи",
+            "impactText1": "Ударное слово 1",
+            "impactText2": "Ударное слово 2"
+          }
+        },
+        "genshin": {
+          "name": "Стихийный баннер",
+          "description": "Стихийный баннер с портретом, титулом и знаком стихии",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "showDescription": "Описание",
+            "autoDetectElement": "Автоопределение стихии",
+            "autoDetectElementHint": "Подбирать стихию по имени и предметам",
+            "defaultElement": "Стихия по умолчанию",
+            "defaultElementHint": "Если автоопределение выключено или не нашло совпадений",
+            "elementNone": "Нет",
+            "elementPyro": "Пламя",
+            "elementHydro": "Вода",
+            "elementElectro": "Молния",
+            "elementCryo": "Мороз",
+            "elementAnemo": "Ветер",
+            "elementGeo": "Камень",
+            "elementDendro": "Природа"
+          }
+        },
+        "arcane": {
+          "name": "Тайная магия",
+          "description": "Вращающиеся рунные круги и магические искры",
+          "defaultTitle": "Таинственное существо",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "accentColor": "Цвет магии",
+            "accentColorHint": "Цвет рунных кругов и свечения",
+            "showDescription": "Описание",
+            "particleCount": "Количество искр",
+            "particleCountHint": "Число парящих искр"
+          }
+        },
+        "neon": {
+          "name": "Неоновый синтвейв",
+          "description": "Синтвейв 80-х с неоновой сеткой и солнцем",
+          "defaultTitle": "Новый участник",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "mainColor": "Основной цвет",
+            "mainColorHint": "Основной неоновый оттенок",
+            "showDescription": "Описание",
+            "secondaryColor": "Дополнительный цвет",
+            "secondaryColorHint": "Второй неоновый оттенок"
+          }
+        },
+        "yakuza": {
+          "name": "Цветение сакуры",
+          "description": "Падающие лепестки сакуры и каллиграфия",
+          "defaultTitle": "Желанный гость",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "accentColor": "Цвет сакуры",
+            "accentColorHint": "Цвет лепестков, колец и акцентов",
+            "showDescription": "Описание",
+            "petalCount": "Количество лепестков",
+            "petalCountHint": "Число падающих лепестков"
+          }
+        },
+        "typewriter": {
+          "name": "Терминал",
+          "description": "Терминальное досье с построчной печатью, фото и статусом",
+          "defaultTitle": "Запись",
+          "bootLine1": "ЗАГРУЗКА СИСТЕМЫ // ИНИЦИАЛИЗАЦИЯ",
+          "bootLine2": "БАЗА ДАННЫХ v2.4.1 // ДОСТУП РАЗРЕШЁН",
+          "bootLine3": "ПРОВЕРКА ПАМЯТИ ........... 640K OK",
+          "topbarLeft": "SYSCOM OS v2.4.1 // ЗАЩИЩЁННЫЙ КАНАЛ",
+          "topbarRight": "КАНАЛ",
+          "scanLabel": "СКАНИРОВАНИЕ…",
+          "idPhoto": "ФОТО",
+          "fieldDesignation": "ОБОЗНАЧЕНИЕ",
+          "fieldName": "ИМЯ",
+          "fieldNotes": "ЗАМЕТКИ",
+          "fieldStatus": "СТАТУС",
+          "statusAlive": "ЖИВ",
+          "footer": "ДОСЬЕ // СЕКРЕТНО",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "accentColor": "Цвет терминала",
+            "accentColorHint": "Цвет текста, рамок и курсора",
+            "typeSpeed": "Скорость печати",
+            "typeSpeedHint": "Задержка между символами в мс",
+            "showDescription": "Описание",
+            "statusText": "Текст статуса",
+            "statusTextHint": "Значение в поле «Статус»"
+          }
+        },
+        "noir": {
+          "name": "Нуар",
+          "description": "Детективное досье и материалы дела на столе следователя",
+          "defaultTitle": "Неизвестный",
+          "caseFile": "МАТЕРИАЛЫ ДЕЛА",
+          "bureau": "СЛЕДСТВЕННОЕ БЮРО",
+          "exhibit": "УЛИКА А",
+          "subject": "ФИГУРАНТ",
+          "designation": "СТАТУС",
+          "notes": "ЗАМЕТКИ ПО ДЕЛУ",
+          "stamp": "СЕКРЕТНО",
+          "statusActive": "В РАЗРАБОТКЕ",
+          "investigator": "ПОДПИСЬ СЛЕДОВАТЕЛЯ",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "accentColor": "Акцентный цвет",
+            "accentColorHint": "Цвет заголовка и акцентов",
+            "showDescription": "Описание"
+          }
+        },
+        "western": {
+          "name": "Розыск",
+          "description": "Плакат «Разыскивается» на состаренной бумаге",
+          "defaultHeadline": "РАЗЫСКИВАЕТСЯ",
+          "deadOrAlive": "Живым или мёртвым",
+          "reward": "Награда",
+          "perHead": "За голову",
+          "marshal": "По указу маршала",
+          "stampText": "ПОЙМАН",
+          "settings": {
+            "clickDelay": "Задержка клика",
+            "clickDelayHint": "Задержка до закрытия по клику",
+            "autoCloseDelay": "Автозакрытие",
+            "autoCloseDelayHint": "Укажите 0, чтобы не закрывать",
+            "headline": "Заголовок",
+            "headlineHint": "Верхняя надпись плаката",
+            "subhead": "Подзаголовок",
+            "subheadHint": "Строка под заголовком",
+            "bounty": "Сумма награды",
+            "bountyHint": "Сумма или текст награды",
+            "showBounty": "Награда",
+            "showTitle": "Титул",
+            "showTitleHint": "Показывать титул под именем",
+            "showDescription": "Приметы и обвинения",
+            "showDescriptionHint": "Показывать описание персонажа на плакате",
+            "footerText": "Подпись внизу",
+            "footerTextHint": "Нижняя строка плаката",
+            "portraitTone": "Тон портрета",
+            "portraitToneHint": "Цветовая обработка портрета",
+            "toneSepia": "Сепия",
+            "toneMono": "Чёрно-белый",
+            "toneColor": "Цветной",
+            "paperColor": "Цвет бумаги",
+            "paperColorHint": "Основной оттенок бумаги плаката",
+            "inkColor": "Цвет чернил",
+            "inkColorHint": "Цвет печатного текста и рамок",
+            "accentColor": "Акцентный цвет",
+            "accentColorHint": "Цвет суммы награды и штампа",
+            "posterSize": "Размер плаката",
+            "posterSizeHint": "Масштаб плаката на экране",
+            "showStamp": "Штамп «Пойман»"
+          }
+        }
+      },
+      "opening": {
+        "starWars": {
+          "name": "Звёздный пролог",
+          "description": "Уходящий вдаль пролог среди звёзд",
+          "dialogTitle": "Текст заставки",
+          "textLabel": "Введите текст заставки",
+          "placeholder": "В бескрайних просторах забытых миров…\n\nВведите текст вступительного пролога.\n\nРазделяйте абзацы пустой строкой.",
+          "play": "Запустить",
+          "skip": "Пропустить",
+          "alreadyPlaying": "Уже запущено",
+          "settings": {
+            "textColor": "Цвет текста",
+            "showStars": "Звёзды",
+            "perspectiveAngle": "Угол наклона",
+            "perspectiveAngleHint": "Наклон текста в градусах"
+          }
+        },
+        "champions": {
+          "name": "Чемпионы",
+          "description": "Представление отряда перед сессией с титулами по статистике",
+          "requiresSystem": "Требуется D&D 5e",
+          "alreadyPlaying": "Уже запущено",
+          "noData": "Нет данных за сессию",
+          "settings": {
+            "slideDuration": "Длительность слайда",
+            "slideDurationHint": "Время показа одного слайда",
+            "showDescriptions": "Описания титулов",
+            "showDescriptionsHint": "Пояснение под титулом героя"
+          },
+          "slides": {
+            "intro": {
+              "title": "Наш отряд",
+              "subtitle": "ГЕРОИ КАМПАНИИ"
+            },
+            "finale": {
+              "title": "Приключение начинается",
+              "subtitle": "ПУСТЬ КОСТИ РЕШАТ СУДЬБУ"
+            }
+          }
+        },
+        "roster": {
+          "name": "Боевой строй",
+          "description": "Динамичный аниме-опенинг с боевыми карточками героев, 6-осевым радаром и общим срезом отряда",
+          "requiresSystem": "Требуется D&D 5e",
+          "alreadyPlaying": "Боевой строй уже воспроизводится",
+          "noData": "Пока нет статистики персонажей для боевого строя",
+          "settings": {
+            "slideDuration": "Длительность карточки",
+            "slideDurationHint": "Время показа каждой боевой карточки героя",
+            "showRadar": "Боевой радар",
+            "showRadarHint": "Показывать 6-осевую радар-диаграмму боевого профиля героя",
+            "showSlashFinale": "Общий срез отряда",
+            "showSlashFinaleHint": "Завершить опенинг общим кадром всех героев в одном ряду"
+          },
+          "slides": {
+            "intro": {
+              "kicker": "Боевая готовность",
+              "title": "Состав отряда"
+            },
+            "finale": {
+              "title": "К бою готовы",
+              "subtitle": "Бросайте инициативу"
+            }
+          },
+          "axes": {
+            "offense": "Натиск",
+            "defense": "Стойкость",
+            "magic": "Магия",
+            "support": "Поддержка",
+            "utility": "Навыки",
+            "luck": "Удача"
+          },
+          "metrics": {
+            "accuracy": "Меткость",
+            "maxHit": "Макс. удар",
+            "damage": "Урон",
+            "healing": "Исцеление",
+            "kills": "Убийства",
+            "nat20": "Нат. 20",
+            "spells": "Заклинания"
+          }
+        }
+      },
+      "ending": {
+        "skip": "Пропустить",
+        "statsDisabled": "Сбор статистики отключён",
+        "statsPeriod": "Период статистики",
+        "statsPeriodHint": "Использовать данные текущей сессии или всей кампании",
+        "controls": {
+          "prev": "Предыдущий слайд",
+          "pause": "Пауза",
+          "resume": "Продолжить",
+          "next": "Следующий слайд"
+        },
+        "audio": {
+          "soundSource": "Источник звука",
+          "soundSourceHint": "Выберите стандартный трек, встроенный синтезатор, свой файл или тишину",
+          "sources": {
+            "default": "По умолчанию",
+            "synth": "Встроенный синтезатор",
+            "custom": "Свой файл",
+            "none": "Без звука"
+          },
+          "duckMusic": "Приглушать фоновую музыку",
+          "duckMusicHint": "Плавно снижать громкость плейлиста Foundry на время показа",
+          "loopSound": "Зацикливать музыку",
+          "loopSoundHint": "Повторять трек, если титры идут дольше записи",
+          "enableSlideSfx": "Звуковые акценты слайдов",
+          "enableSlideSfxHint": "Процедурные звуки переходов, MVP и раскрытия титулов"
+        },
+        "tbc": {
+          "name": "Продолжение следует",
+          "description": "Клиффхэнгер со стоп-кадром в сепии, классической стрелкой и титрами игроков",
+          "bannerText": "ПРОДОЛЖЕНИЕ СЛЕДУЕТ",
+          "gameMaster": "Мастер",
+          "asRole": "В роли",
+          "andManyOthers": "…и многие другие",
+          "worldCreator": "Создатель мира",
+          "unknownHero": "Неизвестный герой",
+          "thanksForPlaying": "Спасибо за игру!",
+          "toBeContinued": "Продолжение следует…",
+          "alreadyPlaying": "Уже запущено",
+          "settings": {
+            "tbcImage": "Изображение стрелки",
+            "tbcImageHint": "Путь к картинке «To Be Continued»",
+            "delayMs": "Задержка старта",
+            "delayMsHint": "Пауза перед наложением сепии",
+            "effectDuration": "Длительность стоп-кадра",
+            "effectDurationHint": "Время показа экрана с сепией до титров",
+            "slideDuration": "Длительность слайда",
+            "slideDurationHint": "Время показа одного слайда титров",
+            "showCredits": "Титры",
+            "showCreditsHint": "Запускать титры игроков после стоп-кадра",
+            "sepiaIntensity": "Интенсивность сепии"
+          }
+        },
+        "directedBy": {
+          "name": "Directed By",
+          "description": "Кинематографичные финальные титры в голливудском стиле",
+          "directedBy": "Directed by",
+          "executiveProducer": "Executive Producer",
+          "producedBy": "Produced by",
+          "starring": "Starring",
+          "as": "as",
+          "thanks": "Спасибо за игру",
+          "allRights": "Все персонажи и события вымышлены.\nЛюбое сходство с реальными людьми случайно.",
+          "fictional": "При создании этой сессии ни один искатель приключений почти не пострадал.",
+          "alreadyPlaying": "Уже запущено",
+          "settings": {
+            "slideDuration": "Длительность слайда",
+            "slideDurationHint": "Время показа одного слайда",
+            "showExecutiveProducer": "Исполнительный продюсер",
+            "showProducer": "Продюсер",
+            "customDirectorName": "Имя режиссёра",
+            "customDirectorNameHint": "По умолчанию используется имя Мастера",
+            "showEndCredits": "Финальный слайд",
+            "showEndCreditsHint": "Благодарность в конце титров"
+          }
+        },
+        "michaelBay": {
+          "name": "Финал блокбастера",
+          "description": "Киношная концовка с нарастающим гулом, вспышкой и титром режиссёра",
+          "alreadyPlaying": "Уже запущено",
+          "settings": {
+            "videoPath": "Свой видеофайл",
+            "videoPathHint": "Оставьте пустым для встроенной сцены",
+            "videoDelay": "Задержка вступления",
+            "videoDelayHint": "Время разгона перед финальным титром",
+            "autoClose": "Автозакрытие",
+            "autoCloseHint": "Закрывать сцену после завершения"
+          }
+        },
+        "battleStats": {
+          "name": "Театр легенд",
+          "description": "Анимированные итоги сессии с титулами, рекордами и сводкой боя",
+          "requiresSystem": "Требуется D&D 5e",
+          "alreadyPlaying": "Уже запущено",
+          "noData": "Нет данных за сессию",
+          "settings": {
+            "slideDuration": "Длительность слайда",
+            "slideDurationHint": "Время показа одного слайда",
+            "showHealingSlide": "Рейтинг исцеления",
+            "showHealingSlideHint": "Показывать слайд с лучшими целителями"
+          },
+          "labels": {
+            "damage": "Урон",
+            "damageDealt": "Нанесено урона",
+            "healing": "Исцеление",
+            "spells": "закл.",
+            "spellsLong": "Заклинания",
+            "attacks": "Атаки",
+            "crits": "Криты",
+            "skills": "Навыки",
+            "saves": "Испытания",
+            "taken": "Получено урона",
+            "none": "нет",
+            "mainTitle": "Главный титул",
+            "miniTitles": "Малые титулы",
+            "kills": "убийств",
+            "downs": "падений",
+            "skillChecks": "проверок"
+          },
+          "units": {
+            "damage": {
+              "one": "урона",
+              "few": "урона",
+              "many": "урона"
+            },
+            "kills": {
+              "one": "убийство",
+              "few": "убийства",
+              "many": "убийств"
+            },
+            "healing": {
+              "one": "исцеления",
+              "few": "исцеления",
+              "many": "исцеления"
+            },
+            "downs": {
+              "one": "падение",
+              "few": "падения",
+              "many": "падений"
+            },
+            "spells": {
+              "one": "закл.",
+              "few": "закл.",
+              "many": "закл."
+            },
+            "skillChecks": {
+              "one": "проверка",
+              "few": "проверки",
+              "many": "проверок"
+            },
+            "taken": {
+              "one": "урона",
+              "few": "урона",
+              "many": "урона"
+            },
+            "saves": {
+              "one": "испытание",
+              "few": "испытания",
+              "many": "испытаний"
+            }
+          },
+          "slides": {
+            "intro": {
+              "title": "Театр легенд",
+              "subtitle": "Итоги сегодняшней сессии"
+            },
+            "mvp": {
+              "title": "Звезда вечера"
+            },
+            "roles": {
+              "title": "Роли и награды",
+              "subtitle": "Главные и малые титулы за яркие моменты"
+            },
+            "damage": {
+              "title": "Рейтинг урона",
+              "subtitle": "Лидеры по нанесённому урону"
+            },
+            "healing": {
+              "title": "Рейтинг исцеления",
+              "subtitle": "Главные целители отряда"
+            },
+            "luck": {
+              "title": "Удача и рок",
+              "subtitle": "Решающие броски сессии"
+            },
+            "spells": {
+              "title": "Заклинатели",
+              "subtitle": "Кто чаще обращался к магии"
+            },
+            "overview": {
+              "title": "Сводка сессии",
+              "subtitle": "Общие итоги",
+              "footer": "Данные собраны по {0} персонажам",
+              "charOne": "персонажу",
+              "charFew": "персонажам",
+              "charMany": "персонажам",
+              "footerTpl": "Данные собраны по {count} {unit}"
+            },
+            "finale": {
+              "title": "Занавес",
+              "subtitle": "Пусть кости будут благосклонны",
+              "footer": "Статистика собрана модулем Showstopper"
+            },
+            "kills": {
+              "title": "Рейтинг убийств",
+              "subtitle": "Кто добил больше всего врагов"
+            },
+            "downs": {
+              "title": "На грани гибели",
+              "subtitle": "Кто чаще падал без сознания"
+            },
+            "skills": {
+              "title": "Мастера навыков",
+              "subtitle": "Успехи в проверках вне боя"
+            },
+            "spellbook": {
+              "title": "Гримуар отряда",
+              "subtitle": "Самые частые заклинания сессии"
+            },
+            "taken": {
+              "title": "Под градом ударов",
+              "subtitle": "Кто принял на себя главный натиск врагов"
+            },
+            "elements": {
+              "title": "Стихии сражения",
+              "subtitle": "Чем именно сокрушали противников"
+            },
+            "saves": {
+              "title": "Стойкость духа",
+              "subtitle": "Испытания, пройденные героями"
+            },
+            "synergy": {
+              "title": "Синергия и дуэт",
+              "subtitle": "Сила командного плеча"
+            }
+          }
+        },
+        "awards": {
+          "name": "Церемония наград",
+          "description": "Торжественная премия сессии с подиумом лучших героев, раскрытием номинаций, курьёзами и главным призом MVP",
+          "requiresSystem": "Требуется D&D 5e",
+          "alreadyPlaying": "Церемония наград уже воспроизводится",
+          "noData": "Нет данных статистики для церемонии наград",
+          "settings": {
+            "slideDuration": "Длительность этапа",
+            "slideDurationHint": "Время показа каждого слайда церемонии",
+            "showPodium": "Подиум лидеров",
+            "showPodiumHint": "Показывать пьедестал лучших героев сессии",
+            "showFunAwards": "Курьёзные номинации",
+            "showFunAwardsHint": "Показывать шуточные номинации и антипремии сессии"
+          },
+          "slides": {
+            "open": {
+              "kicker": "Торжественная премия",
+              "title": "Церемония наград",
+              "subtitle": "Чествуем героев прошедшей сессии"
+            },
+            "podium": {
+              "title": "Пьедестал почёта",
+              "subtitle": "Главный вклад в исход приключения"
+            },
+            "nominations": {
+              "kicker": "Официальная номинация",
+              "title": "Награды сессии"
+            },
+            "fun": {
+              "kicker": "Особое упоминание",
+              "title": "Курьёзы вечера"
+            },
+            "mvp": {
+              "kicker": "Главная награда",
+              "title": "Герой сессии"
+            },
+            "gala": {
+              "title": "Аллея славы",
+              "subtitle": "До встречи в следующей главе"
+            },
+            "duo": {
+              "kicker": "Командная награда",
+              "title": "Дуэт сессии",
+              "subtitle": "Неразлучная связка приключения"
+            }
+          },
+          "nominations": {
+            "blade": "Клинок сессии",
+            "executioner": "Решающий удар",
+            "guardian": "Хранитель жизни",
+            "arcanist": "Мастер арканы",
+            "lucky": "Любимец судьбы",
+            "virtuoso": "Мастер дела",
+            "jinxed": "Магнит неудач",
+            "floorInspector": "На грани гибели"
+          }
+        },
+        "postmatch": {
+          "name": "Боевая сводка",
+          "description": "Тактический экран итогов боя с общим табло отряда, меткостью, стихиями урона, рекордами и медалями",
+          "requiresSystem": "Требуется D&D 5e",
+          "alreadyPlaying": "Боевая сводка уже воспроизводится",
+          "noData": "Нет боевых данных для боевой сводки",
+          "elementsTitle": "Распределение стихий урона",
+          "settings": {
+            "slideDuration": "Длительность экрана",
+            "slideDurationHint": "Время показа каждого тактического экрана",
+            "showAccuracy": "Боевая эффективность",
+            "showAccuracyHint": "Показывать экран меткости, среднего d20 и успешных испытаний",
+            "showDamageTypes": "Стихии урона",
+            "showDamageTypesHint": "Показывать полосу распределения типов урона отряда"
+          },
+          "slides": {
+            "scoreboard": {
+              "kicker": "Итоговый протокол",
+              "title": "Табло отряда"
+            },
+            "efficiency": {
+              "kicker": "Боевые показатели",
+              "title": "Эффективность в бою"
+            },
+            "highlights": {
+              "kicker": "Главные моменты",
+              "title": "Рекорды и стихии"
+            },
+            "medals": {
+              "kicker": "Знаки отличия",
+              "title": "Медали отряда"
+            }
+          },
+          "columns": {
+            "hero": "Герой",
+            "damage": "Урон",
+            "kills": "Убийства",
+            "healing": "Исцеление",
+            "crits": "Криты / 20",
+            "fails": "1 / Падения",
+            "accuracy": "Меткость",
+            "saves": "Испытания",
+            "avgD20": "Средний d20",
+            "maxHit": "Макс. удар",
+            "taken": "Получено"
+          },
+          "highlights": {
+            "maxHit": "Самый мощный удар",
+            "hitStreak": "Лучшая серия попаданий",
+            "bestCheck": "Высшая проверка",
+            "revives": "Спасено от гибели",
+            "finishers": "Эффектные добивания",
+            "nat20": "Больше всего нат. 20"
+          }
+        },
+        "synergy": {
+          "newRecord": "Новый личный рекорд",
+          "newRecordShort": "Рекорд",
+          "duoTitle": "Дуэт сессии",
+          "supportMvp": "Невидимый вклад",
+          "supportImpactTag": "Командный вклад",
+          "nemesisLabel": "Заклятый враг",
+          "vendettaLabel": "Месть свершена",
+          "hottestRoundTitle": "Поворотный раунд",
+          "roundNum": "Раунд {round}",
+          "roundDamage": "{value} урона",
+          "roundHealing": "{value} исцеления",
+          "roundDowns": "{value} падений",
+          "roundKills": "{value} убийств",
+          "roundCrits": "{value} критов",
+          "karmaTitle": "Карма костей",
+          "karma": {
+            "doubleNat20": "Двойные 20",
+            "doubleNat1": "Двойные 1",
+            "stolenCrits": "Украденные криты",
+            "disadvCrits": "Криты сквозь помеху",
+            "advTurnedMissToHit": "Спасено преимуществом",
+            "disadvTurnedHitToMiss": "Сорвано помехой"
+          },
+          "records": {
+            "maxHit": "Рекорд удара",
+            "maxHeal": "Рекорд исцеления",
+            "bestHitStreak": "Серия попаданий",
+            "bestCritStreak": "Серия критов",
+            "bestNat20Streak": "Серия нат. 20",
+            "maxTaken": "Рекорд выдержки"
+          },
+          "facts": {
+            "heals": "Исцелений",
+            "revives": "Подъёмов",
+            "buffs": "Усилений",
+            "clutchAdv": "Решающее преимущество",
+            "clutchAdvGiven": "Решающее преимущество",
+            "clutchAdvDamage": "Урон от преимущества",
+            "bonusHitsGiven": "Вытянутые атаки",
+            "bonusSaves": "Спасённые испытания",
+            "bonusSavesGiven": "Спасённые испытания",
+            "disadvBlocks": "Сорванные удары",
+            "disadvBlocksGiven": "Сорванные удары",
+            "tempHpSaves": "Спасений временными ПЗ",
+            "tempHpAbsorbed": "Поглощено временными ПЗ",
+            "comboKills": "Совместные добивания"
+          }
+        }
+      },
+      "titles": {
+        "executioner": {
+          "title": "Палач",
+          "desc": "Добил больше врагов, чем кто-либо другой",
+          "chip": "Убийства",
+          "titleAlt": [
+            "Головорез",
+            "Жнец"
+          ],
+          "descAlt": [
+            "Ни один раненый враг не ушёл живым"
+          ]
+        },
+        "teamHealer": {
+          "title": "Целитель отряда",
+          "desc": "Держал союзников на ногах в каждом бою",
+          "chip": "Исцелено",
+          "titleAlt": [
+            "Хранитель жизни",
+            "Благодетель"
+          ],
+          "descAlt": [
+            "Залечивал раны быстрее, чем их наносили"
+          ]
+        },
+        "guardian": {
+          "title": "Ангел-хранитель",
+          "desc": "Прикрывал союзников собой и исцелял раненых",
+          "chip": "Получено урона",
+          "titleAlt": [
+            "Оплот отряда"
+          ],
+          "descAlt": [
+            "Держал удар и возвращал павших в строй"
+          ]
+        },
+        "livingShield": {
+          "title": "Живой щит",
+          "desc": "Первым вставал на пути любой угрозы",
+          "chip": "Получено урона",
+          "titleAlt": [
+            "Щит отряда"
+          ],
+          "descAlt": [
+            "Принял на себя главные удары врагов"
+          ]
+        },
+        "lightningRod": {
+          "title": "Громоотвод",
+          "desc": "Притянул на себя основной удар противников",
+          "chip": "Получено урона",
+          "titleAlt": [
+            "Главная мишень"
+          ],
+          "descAlt": [
+            "Вся ярость врагов досталась ему"
+          ]
+        },
+        "damageMachine": {
+          "title": "Машина урона",
+          "desc": "Нанёс врагам сокрушительный урон",
+          "chip": "Нанесено урона",
+          "titleAlt": [
+            "Молот отряда",
+            "Кулак возмездия"
+          ],
+          "descAlt": [
+            "Лидер сессии по нанесённому урону"
+          ]
+        },
+        "glassCannon": {
+          "title": "Стеклянная пушка",
+          "desc": "Бил изо всех сил, не жалея ни врагов, ни себя",
+          "chip": "Урон",
+          "titleAlt": [
+            "Игра ва-банк"
+          ],
+          "descAlt": [
+            "Огромный урон ценой собственного здоровья"
+          ]
+        },
+        "partyMage": {
+          "title": "Маг отряда",
+          "desc": "Главная магическая сила в бою",
+          "chip": "Заклинания",
+          "titleAlt": [
+            "Архимаг",
+            "Мастер чар"
+          ],
+          "descAlt": [
+            "Находил нужное заклинание для любой ситуации"
+          ]
+        },
+        "bookworm": {
+          "title": "Ходячий гримуар",
+          "desc": "Применил больше всего разных заклинаний",
+          "chip": "Заклинания",
+          "titleAlt": [
+            "Книжник"
+          ],
+          "descAlt": [
+            "Впечатляющий арсенал чар на все случаи"
+          ]
+        },
+        "bladeMaster": {
+          "title": "Мастер клинка",
+          "desc": "Безупречная серия точных атак",
+          "chip": "Атаки",
+          "titleAlt": [
+            "Вихрь стали"
+          ],
+          "descAlt": [
+            "Оружие в его руках не знало покоя"
+          ]
+        },
+        "hurricane": {
+          "title": "Ураган",
+          "desc": "Обрушил на врагов град ударов",
+          "chip": "Атаки",
+          "titleAlt": [
+            "Шквал ударов"
+          ],
+          "descAlt": [
+            "Провёл больше всего атак за сессию"
+          ]
+        },
+        "sniper": {
+          "title": "Снайпер",
+          "desc": "Редкие, но выверенные и мощные удары",
+          "chip": "Нанесено урона",
+          "titleAlt": [
+            "Меткий глаз"
+          ],
+          "descAlt": [
+            "Бил редко, но наверняка"
+          ]
+        },
+        "critMachine": {
+          "title": "Мастер критов",
+          "desc": "Рекордсмен по критическим попаданиям",
+          "chip": "Криты",
+          "titleAlt": [
+            "Сокрушитель",
+            "Точный расчёт"
+          ],
+          "descAlt": [
+            "Находил уязвимые места в любой броне"
+          ]
+        },
+        "fortuneFavored": {
+          "title": "Баловень судьбы",
+          "desc": "Кубики благоволили ему всю сессию",
+          "chip": "Нат. 20",
+          "titleAlt": [
+            "Любимец фортуны"
+          ],
+          "descAlt": [
+            "Удача сопутствовала в решающие минуты"
+          ]
+        },
+        "diceAce": {
+          "title": "Туз костей",
+          "desc": "Выбрасывал двадцатки одну за другой",
+          "chip": "Нат. 20",
+          "titleAlt": [
+            "Виртуоз костей"
+          ],
+          "descAlt": [
+            "Рекордное число натуральных двадцаток"
+          ]
+        },
+        "diceShaman": {
+          "title": "Шаман костей",
+          "desc": "Собрал коллекцию и триумфов, и провалов",
+          "chip": "Удача",
+          "titleAlt": [
+            "Оракул костей"
+          ],
+          "descAlt": [
+            "Бросал только крайности, двадцатки и единицы"
+          ]
+        },
+        "unlucky": {
+          "title": "Невезучий",
+          "desc": "Кубики весь вечер играли против него",
+          "chip": "Осечки",
+          "chipNat1": "Нат. 1",
+          "titleAlt": [
+            "Проклятие костей",
+            "Жертва случая"
+          ],
+          "descAlt": [
+            "Собрал больше всего критических промахов и единиц"
+          ]
+        },
+        "jackOfAllTrades": {
+          "title": "Мастер на все руки",
+          "desc": "Успешно справлялся с любыми проверками",
+          "chip": "Проверки навыков",
+          "titleAlt": [
+            "Универсал"
+          ],
+          "descAlt": [
+            "Находил выход из любой ситуации вне боя"
+          ]
+        },
+        "unbreakable": {
+          "title": "Непробиваемый",
+          "desc": "Успешно прошёл сложнейшие испытания",
+          "chip": "Испытания",
+          "titleAlt": [
+            "Скала"
+          ],
+          "descAlt": [
+            "Ни яд, ни чары не смогли его сломить"
+          ]
+        },
+        "deathDefier": {
+          "title": "Смерти вопреки",
+          "desc": "Неоднократно возвращался с порога гибели",
+          "chip": "Испытания против смерти",
+          "titleAlt": [
+            "Воскресший"
+          ],
+          "descAlt": [
+            "Выстоял на самом краю гибели"
+          ]
+        },
+        "walkingDrama": {
+          "title": "Магнит неприятностей",
+          "desc": "Падал без сознания чаще остальных",
+          "chip": "Падения",
+          "titleAlt": [
+            "На волосок от гибели"
+          ],
+          "descAlt": [
+            "Держал весь отряд в постоянном напряжении"
+          ]
+        },
+        "survivor": {
+          "title": "Несгибаемый",
+          "desc": "Выдержал огромный урон и ни разу не упал",
+          "chip": "Получено урона",
+          "titleAlt": [
+            "Последний рубеж"
+          ],
+          "descAlt": [
+            "Оставался на ногах до самого конца"
+          ]
+        },
+        "ironWill": {
+          "title": "Стальная воля",
+          "desc": "Безупречно удерживал концентрацию под ударами",
+          "chip": "Концентрация",
+          "titleAlt": [
+            "Хладнокровный"
+          ],
+          "descAlt": [
+            "Ни один удар не сбил его заклинания"
+          ]
+        },
+        "darkHorse": {
+          "title": "Тёмная лошадка",
+          "desc": "Действовал непредсказуемо и вне шаблонов",
+          "chip": "Броски",
+          "titleAlt": [
+            "Джокер отряда"
+          ],
+          "descAlt": [
+            "Отличился во всём понемногу"
+          ]
+        },
+        "healMagnet": {
+          "title": "Любимый пациент",
+          "desc": "Получил больше всего исцеления от союзников",
+          "chip": "Получено исцеления"
+        },
+        "elementalist": {
+          "title": "Повелитель стихий",
+          "desc": "Использовал в бою множество разных типов урона",
+          "chip": "Типов урона"
+        },
+        "battleMage": {
+          "title": "Боевой маг",
+          "desc": "Успешно сочетал оружие и заклинания",
+          "chip": "Атаки и закл."
+        },
+        "goldRoll": {
+          "title": "Золотой бросок",
+          "desc": "Самый высокий результат броска за всю сессию",
+          "chip": "Лучший бросок"
+        },
+        "locksmith": {
+          "title": "Мастер ремесла",
+          "desc": "Чаще всех пускал в ход инструменты",
+          "chip": "Инструменты"
+        },
+        "failureMagnet": {
+          "title": "Уязвимая цель",
+          "desc": "Провалил больше всего испытаний",
+          "chip": "Провалы испытаний"
+        },
+        "brittleFocus": {
+          "title": "Сбитый прицел",
+          "desc": "Чаще остальных терял концентрацию",
+          "chip": "Потери концентрации"
+        },
+        "secondChance": {
+          "title": "Второй шанс",
+          "desc": "Поднялся на ноги благодаря натуральной 20 на испытании против смерти",
+          "chip": "Нат. 20 против смерти"
+        },
+        "fateForsaken": {
+          "title": "На краю бездны",
+          "desc": "Выбросил натуральную 1 на испытании против смерти",
+          "chip": "Нат. 1 против смерти"
+        },
+        "mini": {
+          "diceGod": {
+            "title": "Любимец кубов",
+            "desc": "Минимум две натуральные 20 за сессию"
+          },
+          "killer": {
+            "title": "Двойное убийство",
+            "desc": "Добил двух и более врагов"
+          },
+          "glassHit": {
+            "title": "Выдержал 50+ урона",
+            "desc": "Получил не менее 50 урона за сессию"
+          },
+          "dealtBig": {
+            "title": "Нанёс 100+ урона",
+            "desc": "Нанёс не менее 100 урона за сессию"
+          },
+          "crit": {
+            "title": "Критический удар",
+            "desc": "Совершил критическое попадание"
+          },
+          "deathDefied": {
+            "title": "Сила жизни",
+            "desc": "Успешное испытание против смерти"
+          },
+          "firstBlood": {
+            "title": "Первая кровь",
+            "desc": "Поверг врага в бою"
+          },
+          "nat20": {
+            "title": "Нат. 20",
+            "desc": "Выпала натуральная 20"
+          },
+          "fumble": {
+            "title": "Осечка",
+            "desc": "Критический промах в атаке"
+          },
+          "wentDown": {
+            "title": "Сбит с ног",
+            "desc": "Падал без сознания в бою"
+          },
+          "concentrated": {
+            "title": "Собранность",
+            "desc": "Две и более успешные проверки концентрации"
+          },
+          "saveMaster": {
+            "title": "Стойкость",
+            "desc": "Три и более успешных испытания за сессию"
+          },
+          "skillPro": {
+            "title": "Знаток дела",
+            "desc": "Три и более проверки навыков"
+          },
+          "advantaged": {
+            "title": "С преимуществом",
+            "desc": "Два и более броска с преимуществом"
+          },
+          "disadvantaged": {
+            "title": "Вопреки помехе",
+            "desc": "Два и более броска с помехой"
+          },
+          "healer": {
+            "title": "Первая помощь",
+            "desc": "Исцелил союзника"
+          },
+          "spellFirst": {
+            "title": "Заклинатель",
+            "desc": "Сотворил заклинание"
+          },
+          "tankHit": {
+            "title": "Принял удар",
+            "desc": "Выдержал вражескую атаку"
+          },
+          "nat1": {
+            "title": "Нат. 1",
+            "desc": "Выпала натуральная 1"
+          },
+          "participant": {
+            "title": "В строю",
+            "desc": "Участвовал в сессии"
+          },
+          "bossKillMini": {
+            "title": "Убийца босса",
+            "desc": "Поверг опаснейшего врага битвы"
+          },
+          "finisherMini": {
+            "title": "Зрелищный финал",
+            "desc": "Выполнил кинематографичное добивание"
+          },
+          "reviverMini": {
+            "title": "Вырвал у смерти",
+            "desc": "Поднял союзника с 0 ПЗ"
+          },
+          "multiKillMini": {
+            "title": "Двойной размах",
+            "desc": "Поверг двух и более врагов за один ход"
+          },
+          "maxHitMini": {
+            "title": "Сокрушительный удар",
+            "desc": "Нанёс 35 и более урона за один удар"
+          },
+          "hotStreakMini": {
+            "title": "На кураже",
+            "desc": "Выдал яркую серию успешных бросков подряд"
+          },
+          "clutchMini": {
+            "title": "Точно в цель",
+            "desc": "Успех ровно на границе сложности или КД"
+          },
+          "highCircleMini": {
+            "title": "Высший круг",
+            "desc": "Сотворил заклинание 4 круга или выше"
+          },
+          "summonerMini": {
+            "title": "Зов союзника",
+            "desc": "Призванное существо отличилось в бою"
+          },
+          "dodgerMini": {
+            "title": "Ловкий уход",
+            "desc": "Уклонился от трёх и более вражеских атак"
+          },
+          "mitigatorMini": {
+            "title": "Твёрдая защита",
+            "desc": "Поглотил 20 и более урона защитами"
+          },
+          "overkillMini": {
+            "title": "С перебором",
+            "desc": "Нанёс значительный избыточный урон"
+          },
+          "friendlyFireMini": {
+            "title": "Задел своих",
+            "desc": "Случайно нанёс урон союзнику"
+          },
+          "untouchedMini": {
+            "title": "Ни царапины",
+            "desc": "Сражался активно и не получил урона"
+          },
+          "conditionMini": {
+            "title": "Мастер контроля",
+            "desc": "Наложил два и более состояния на врагов"
+          },
+          "firstInitMini": {
+            "title": "Первый ход",
+            "desc": "Открыл боевой раунд первым по инициативе"
+          },
+          "reactionMini": {
+            "title": "Ответный удар",
+            "desc": "Применил два и более ответных действия в бою"
+          },
+          "potionMini": {
+            "title": "Полезный запас",
+            "desc": "Использовал два и более расходника"
+          },
+          "doubleTwentyMini": {
+            "title": "Двойная 20",
+            "desc": "Две натуральные 20 на одном броске с преимуществом"
+          },
+          "doubleOneMini": {
+            "title": "Двойная 1",
+            "desc": "Две натуральные 1 на одном броске с преимуществом"
+          },
+          "vendettaMini": {
+            "title": "Вендетта",
+            "desc": "Поднялся после падения и лично добил обидчика"
+          },
+          "disadvCritMini": {
+            "title": "Крит с помехой",
+            "desc": "Нанёс критическое попадание вопреки помехе"
+          },
+          "twoFailsMini": {
+            "title": "На грани смерти",
+            "desc": "Выжил после двух провалов испытаний против смерти"
+          },
+          "newRecordMini": {
+            "title": "Новый рекорд",
+            "desc": "Побил собственный личный рекорд кампании"
+          },
+          "tempHpSaveMini": {
+            "title": "Щит от 0 ПЗ",
+            "desc": "Временные ПЗ спасли союзника от падения"
+          },
+          "stolenCritMini": {
+            "title": "Срезанный крит",
+            "desc": "Помеха отняла натуральную 20"
+          },
+          "brinkMini": {
+            "title": "На волоске",
+            "desc": "Пережил удар, оставшись на грани 0 ПЗ"
+          },
+          "clutchAdvMini": {
+            "title": "Точный пас",
+            "desc": "Выданное преимущество спасло бросок союзника"
+          },
+          "bonusSaveMini": {
+            "title": "Рука помощи",
+            "desc": "Бонус или аура вытянули провальный бросок союзника"
+          },
+          "disadvBlockMini": {
+            "title": "Сорванный удар",
+            "desc": "Наложенная помеха отвела удар врага от союзника"
+          }
+        },
+        "oneShotWonder": {
+          "title": "Сокрушитель",
+          "titleAlt": [
+            "Громовой удар",
+            "Молот судьбы"
+          ],
+          "desc": "Нанёс самый сокрушительный одиночный удар в отряде",
+          "descAlt": [
+            "Один его удар решил исход схватки"
+          ],
+          "chip": "Макс. удар"
+        },
+        "showstopper": {
+          "title": "Мастер зрелищ",
+          "titleAlt": [
+            "Звезда арены",
+            "Властитель финала"
+          ],
+          "desc": "Ставил самые эффектные точки в бою зрелищными добиваниями",
+          "descAlt": [
+            "Каждая его победа достойна отдельной легенды"
+          ],
+          "chip": "Добивания"
+        },
+        "bossSlayer": {
+          "title": "Убийца чудовищ",
+          "titleAlt": [
+            "Гроза титанов",
+            "Сокрушитель боссов"
+          ],
+          "desc": "Лично поверг главную угрозу битвы",
+          "descAlt": [
+            "Чем опаснее чудовище, тем увереннее его рука"
+          ],
+          "chip": "Боссы повержены"
+        },
+        "lifesaver": {
+          "title": "Спаситель жизней",
+          "titleAlt": [
+            "Свет во тьме",
+            "Хранитель душ"
+          ],
+          "desc": "Возвращал павших союзников с порога гибели",
+          "descAlt": [
+            "Не позволил смерти забрать ни одного товарища"
+          ],
+          "chip": "Поднятий с 0 ПЗ"
+        },
+        "untouchable": {
+          "title": "Неуловимый призрак",
+          "titleAlt": [
+            "Неприкасаемый",
+            "Лёгкий ветер"
+          ],
+          "desc": "Прошёл сквозь гущу битвы, не получив ни царапины",
+          "descAlt": [
+            "Враги били лишь по пустому воздуху"
+          ],
+          "chip": "Уклонения",
+          "chipDealt": "Урон без ранений"
+        },
+        "immortal": {
+          "title": "Бессмертный",
+          "titleAlt": [
+            "Неубиваемый",
+            "Феникс отряда"
+          ],
+          "desc": "Падал снова и снова, но каждый раз возвращался в строй",
+          "descAlt": [
+            "Смерть пробовала его забрать, но сдалась первой"
+          ],
+          "chip": "Падения"
+        },
+        "summonCommander": {
+          "title": "Повелитель призыва",
+          "titleAlt": [
+            "Командир духов",
+            "Хозяин стаи"
+          ],
+          "desc": "Его призванные союзники переломили ход сражения",
+          "descAlt": [
+            "Никогда не выходит на поле боя в одиночку"
+          ],
+          "chip": "Вклад призыва"
+        },
+        "archmage": {
+          "title": "Архимаг",
+          "titleAlt": [
+            "Верховный чародей",
+            "Повелитель высших кругов"
+          ],
+          "desc": "Обрушивал на врагов заклинания высших кругов",
+          "descAlt": [
+            "Сама ткань магии подчинялась его воле"
+          ],
+          "chip": "Высший круг"
+        },
+        "multiKiller": {
+          "title": "Жнец рядов",
+          "titleAlt": [
+            "Вихрь клинков",
+            "Гроза толпы"
+          ],
+          "desc": "Уложил нескольких врагов за один ход",
+          "descAlt": [
+            "Одно мгновение и ряды противника поредели"
+          ],
+          "chip": "Серийные убийства"
+        },
+        "hotStreak": {
+          "title": "Полоса триумфа",
+          "titleAlt": [
+            "Неудержимый",
+            "В потоке удачи"
+          ],
+          "desc": "Выдал впечатляющую серию безупречных ударов подряд",
+          "descAlt": [
+            "Когда он ловит кураж, остановить его невозможно"
+          ],
+          "chip": "Лучшая серия"
+        },
+        "ironBastion": {
+          "title": "Несокрушимый бастион",
+          "titleAlt": [
+            "Каменная твердыня",
+            "Броня отряда"
+          ],
+          "desc": "Поглотил огромное количество урона благодаря стойкости и защитам",
+          "descAlt": [
+            "Вражеские удары разбивались о него, как волны о скалу"
+          ],
+          "chip": "Поглощено урона"
+        },
+        "clutchMaster": {
+          "title": "Хозяин момента",
+          "titleAlt": [
+            "На острие ножа",
+            "Мастер точности"
+          ],
+          "desc": "Раз за разом вытягивал броски ровно на грани успеха",
+          "descAlt": [
+            "Именно тогда, когда нельзя было промахнуться"
+          ],
+          "chip": "Успехи на грани"
+        },
+        "shadowDancer": {
+          "title": "Танцор теней",
+          "titleAlt": [
+            "Мастер уклонения",
+            "Призрачный шаг"
+          ],
+          "desc": "Уходил от вражеских атак с невероятной лёгкостью",
+          "descAlt": [
+            "Клинки и стрелы пролетали в волоске от цели"
+          ],
+          "chip": "Уклонения"
+        },
+        "overkillKing": {
+          "title": "Мастер перебора",
+          "titleAlt": [
+            "С двойным запасом",
+            "Никаких полумер"
+          ],
+          "desc": "Нанёс больше всего избыточного урона уже поверженным врагам",
+          "descAlt": [
+            "Убедился наверняка, что противник больше не встанет"
+          ],
+          "chip": "Избыточный урон"
+        },
+        "friendlyFire": {
+          "title": "Опасный союзник",
+          "titleAlt": [
+            "Огонь по своим",
+            "Непредсказуемый радиус"
+          ],
+          "desc": "Задел союзников в пылу сражения",
+          "descAlt": [
+            "Предупреждал же не стоять рядом с врагами"
+          ],
+          "chip": "Урон союзникам"
+        },
+        "firstBloodHunter": {
+          "title": "Зачинщик",
+          "titleAlt": [
+            "Первая кровь",
+            "Авангард"
+          ],
+          "desc": "Первым открывал счёт поверженным врагам в бою",
+          "descAlt": [
+            "Задавал темп сражения с первого же удара"
+          ],
+          "chip": "Первые убийства"
+        },
+        "expandedCritMaster": {
+          "title": "Смертоносная точность",
+          "titleAlt": [
+            "Охотник за уязвимостью",
+            "Выверенный крит"
+          ],
+          "desc": "Наносил критические удары даже без натуральной двадцатки",
+          "descAlt": [
+            "Ему не нужна двадцатка на d20, чтобы нанести сокрушительный удар"
+          ],
+          "chip": "Расширенные криты"
+        },
+        "arcaneOverload": {
+          "title": "Мастер усиления",
+          "titleAlt": [
+            "На полную мощь",
+            "Перегрузка чар"
+          ],
+          "desc": "Чаще других усиливал заклинания ячейками высших кругов",
+          "descAlt": [
+            "Не жалел высших ячеек ради максимального эффекта"
+          ],
+          "chip": "Усиления"
+        },
+        "pyromancer": {
+          "title": "Пиромант",
+          "titleAlt": [
+            "Владыка пламени",
+            "Искра гнева"
+          ],
+          "desc": "Превратил поле боя в море живого огня",
+          "descAlt": [
+            "Там, где прошёл он, остаётся лишь пепел"
+          ],
+          "chip": "Урон огнём"
+        },
+        "frostborn": {
+          "title": "Повелитель стужи",
+          "titleAlt": [
+            "Ледяное сердце",
+            "Дыхание зимы"
+          ],
+          "desc": "Сковывал противников безжалостным холодом",
+          "descAlt": [
+            "От его чар стынет кровь в жилах"
+          ],
+          "chip": "Урон холодом"
+        },
+        "stormcaller": {
+          "title": "Призыватель бурь",
+          "titleAlt": [
+            "Громовержец",
+            "Гнев небес"
+          ],
+          "desc": "Обрушивал на врагов разряды молний и раскаты грома",
+          "descAlt": [
+            "Небесная буря откликалась на каждый его жест"
+          ],
+          "chip": "Урон бурей"
+        },
+        "lightbringer": {
+          "title": "Светоносец",
+          "titleAlt": [
+            "Клинок рассвета",
+            "Священное сияние"
+          ],
+          "desc": "Выжигал тьму ослепительным уроном излучением",
+          "descAlt": [
+            "Чистый свет его силы не оставлял врагам шанса"
+          ],
+          "chip": "Урон излучением"
+        },
+        "soulreaper": {
+          "title": "Пожиратель душ",
+          "titleAlt": [
+            "Вестник увядания",
+            "Шёпот тени"
+          ],
+          "desc": "Иссушал противников некротической силой",
+          "descAlt": [
+            "Жизненная сила врагов таяла на глазах"
+          ],
+          "chip": "Некротический урон"
+        },
+        "mindbreaker": {
+          "title": "Властитель разума",
+          "titleAlt": [
+            "Псионический клинок",
+            "Эхо мысли"
+          ],
+          "desc": "Сокрушал врагов ударами психической энергии",
+          "descAlt": [
+            "Никакая броня не защитит от удара по рассудку"
+          ],
+          "chip": "Психический урон"
+        },
+        "sharpshooter": {
+          "title": "Безупречная точность",
+          "titleAlt": [
+            "Верная рука",
+            "Без промаха"
+          ],
+          "desc": "Почти каждая его атака находила цель",
+          "descAlt": [
+            "Невероятный процент попаданий в бою"
+          ],
+          "chip": "Точность"
+        },
+        "silverTongue": {
+          "title": "Златоуст",
+          "titleAlt": [
+            "Дипломат отряда",
+            "Мастер слова"
+          ],
+          "desc": "Управлял переговорами, обманом и убеждением лучше всех",
+          "descAlt": [
+            "Словом добивался большего, чем другие клинком"
+          ],
+          "chip": "Общение"
+        },
+        "shadowWalker": {
+          "title": "Тень в ночи",
+          "titleAlt": [
+            "Бесшумный шаг",
+            "Мастер теней"
+          ],
+          "desc": "Мастерски действовал из скрытности и полагался на ловкость",
+          "descAlt": [
+            "Его замечали лишь тогда, когда было уже поздно"
+          ],
+          "chip": "Скрытность"
+        },
+        "eagleEye": {
+          "title": "Соколиный взор",
+          "titleAlt": [
+            "Следопыт",
+            "Зоркий страж"
+          ],
+          "desc": "Замечал засады, улики и скрытые детали раньше остальных",
+          "descAlt": [
+            "От его взгляда не укрылась ни одна мелочь"
+          ],
+          "chip": "Разведка"
+        },
+        "polymath": {
+          "title": "Эрудит отряда",
+          "titleAlt": [
+            "Разносторонний гений",
+            "На все случаи"
+          ],
+          "desc": "Проявил себя в самом широком наборе разных навыков",
+          "descAlt": [
+            "Для любой задачи у него находилось нужное умение"
+          ],
+          "chip": "Разных навыков"
+        },
+        "againstAllOdds": {
+          "title": "Вопреки помехам",
+          "titleAlt": [
+            "Наперекор судьбе",
+            "Упрямец"
+          ],
+          "desc": "Продолжал действовать и побеждать даже под постоянной помехой",
+          "descAlt": [
+            "Трудности лишь раззадоривали его"
+          ],
+          "chip": "Бросков с помехой"
+        },
+        "hexMaster": {
+          "title": "Мастер проклятий",
+          "titleAlt": [
+            "Ткач недугов",
+            "Контролёр боя"
+          ],
+          "desc": "Ослаблял и сковывал противников состояниями",
+          "descAlt": [
+            "Противники теряли контроль над полем боя один за другим"
+          ],
+          "chip": "Состояний наложено"
+        },
+        "auraKeeper": {
+          "title": "Опора отряда",
+          "titleAlt": [
+            "Вдохновитель",
+            "Щит духа"
+          ],
+          "desc": "Усиливал товарищей чарами и временными ПЗ",
+          "descAlt": [
+            "Рядом с ним весь отряд сражается вдвое сильнее"
+          ],
+          "chip": "Усилений союзникам",
+          "chipTempHp": "Временных ПЗ"
+        },
+        "lightningReflex": {
+          "title": "Молниеносная реакция",
+          "titleAlt": [
+            "Первый в бою",
+            "Стремительный"
+          ],
+          "desc": "Регулярно открывал боевые раунды быстрее всех",
+          "descAlt": [
+            "Успевал ударить до того, как враги доставали оружие"
+          ],
+          "chip": "Первых ходов",
+          "chipAvg": "Ср. инициатива"
+        },
+        "cursedStreak": {
+          "title": "Чёрная полоса",
+          "titleAlt": [
+            "Гнев кубов",
+            "Полоса промахов"
+          ],
+          "desc": "Собрал самую болезненную серию неудачных бросков подряд",
+          "descAlt": [
+            "Кажется, эти кости срочно пора отправить в тюрьму"
+          ],
+          "chip": "Серия неудач"
+        },
+        "venomancer": {
+          "title": "Отравитель",
+          "titleAlt": [
+            "Алхимик ядов",
+            "Едкий след"
+          ],
+          "desc": "Травил врагов кислотой и ядовитыми клинками",
+          "descAlt": [
+            "Едкая сила его атак разъедала любую защиту"
+          ],
+          "chip": "Яд и кислота"
+        },
+        "arcaneForce": {
+          "title": "Поток силы",
+          "titleAlt": [
+            "Чистая энергия",
+            "Силовой разряд"
+          ],
+          "desc": "Сокрушал врагов чистым уроном силовым полем",
+          "descAlt": [
+            "Энергия, против которой почти нет сопротивления"
+          ],
+          "chip": "Силовое поле"
+        },
+        "cantripVirtuoso": {
+          "title": "Мастер фокусов",
+          "titleAlt": [
+            "Экономный маг",
+            "Вечный заряд"
+          ],
+          "desc": "Бережно хранил ячейки и полагался на верные фокусы",
+          "descAlt": [
+            "Зачем тратить ячейки, если фокус справляется отлично"
+          ],
+          "chip": "Фокусов"
+        },
+        "lorekeeper": {
+          "title": "Хранитель знаний",
+          "titleAlt": [
+            "Мудрец отряда",
+            "Летописец"
+          ],
+          "desc": "Отвечал за тайны истории, магии, природы и религии",
+          "descAlt": [
+            "Знает ответ даже на древнейшие загадки"
+          ],
+          "chip": "Проверки знаний"
+        },
+        "ironAthlete": {
+          "title": "Атлет отряда",
+          "titleAlt": [
+            "Неудержимый натиск",
+            "Силач"
+          ],
+          "desc": "Полагался на силу, акробатику и безупречную форму",
+          "descAlt": [
+            "Ни одна преграда не остановила его рывок"
+          ],
+          "chip": "Атлетика и ловкость"
+        },
+        "fieldMedic": {
+          "title": "Полевой лекарь",
+          "titleAlt": [
+            "Мастер перевязок",
+            "Травник"
+          ],
+          "desc": "Спасал раненых с помощью медицины и твёрдых рук",
+          "descAlt": [
+            "Всегда держит под рукой бинты и верный совет"
+          ],
+          "chip": "Медицина"
+        },
+        "tactician": {
+          "title": "Тактик",
+          "titleAlt": [
+            "Мастер позиции",
+            "Холодный расчёт"
+          ],
+          "desc": "Чаще остальных создавал и использовал преимущество",
+          "descAlt": [
+            "Никогда не бросает кость, не склонив шансы на свою сторону"
+          ],
+          "chip": "С преимуществом"
+        },
+        "stormtrooper": {
+          "title": "Мимо цели",
+          "titleAlt": [
+            "Предупредительный выстрел",
+            "Угроза стенам"
+          ],
+          "desc": "Враги чувствовали себя в безопасности прямо перед его прицелом",
+          "descAlt": [
+            "Зато никто не упрекнёт его в отсутствии старания"
+          ],
+          "chip": "Промахи"
+        },
+        "fashionablyLate": {
+          "title": "Последний в очереди",
+          "titleAlt": [
+            "Неспешный герой",
+            "Выход на бис"
+          ],
+          "desc": "Вступал в битву последним, когда пыль уже начинала оседать",
+          "descAlt": [
+            "Герои не опаздывают, они появляются эффектно"
+          ],
+          "chip": "Последних ходов",
+          "chipAvg": "Ср. инициатива"
+        },
+        "statusMagnet": {
+          "title": "Мишень проклятий",
+          "titleAlt": [
+            "Коллекционер эффектов",
+            "Притяжение бед"
+          ],
+          "desc": "Собрал на себе больше всех негативных состояний",
+          "descAlt": [
+            "Стойко терпел все каверзы вражеской магии"
+          ],
+          "chip": "Состояний получено"
+        },
+        "quickDraw": {
+          "title": "Мгновенный отклик",
+          "titleAlt": [
+            "Начеку",
+            "Быстрый ответ"
+          ],
+          "desc": "Ловил врагов врасплох частыми ответными действиями",
+          "descAlt": [
+            "Ни одно неосторожное движение врага не осталось без ответа"
+          ],
+          "chip": "Ответные действия"
+        },
+        "marathonRunner": {
+          "title": "Неутомимый бегун",
+          "titleAlt": [
+            "Ветер поля боя",
+            "Мастер манёвра"
+          ],
+          "desc": "Преодолел самую большую дистанцию в бою",
+          "descAlt": [
+            "Успевал побывать на каждом фланге сражения"
+          ],
+          "chip": "Дистанция"
+        },
+        "alchemist": {
+          "title": "Запасливый путник",
+          "titleAlt": [
+            "Полный пояс",
+            "Мастер зелий"
+          ],
+          "desc": "Пускал в ход зелья, свитки и припасы в нужный момент",
+          "descAlt": [
+            "В его рюкзаке всегда найдётся подходящий флакон"
+          ],
+          "chip": "Расходники"
+        },
+        "teamPlayer": {
+          "title": "Командный игрок",
+          "titleAlt": [
+            "Верное плечо",
+            "Мастер передач"
+          ],
+          "desc": "Подготавливал врагов к решающим ударам товарищей",
+          "descAlt": [
+            "Работает на победу отряда, а не на личный счёт"
+          ],
+          "chip": "Помощь в убийствах"
+        },
+        "overhealer": {
+          "title": "С запасом",
+          "titleAlt": [
+            "Щедрый целитель",
+            "Через край"
+          ],
+          "desc": "Исцелял союзников настолько усердно, что ПЗ лились через край",
+          "descAlt": [
+            "Лучше перелечить, чем не долечить"
+          ],
+          "chip": "Избыток исцеления"
+        },
+        "pacifist": {
+          "title": "Миротворец",
+          "titleAlt": [
+            "Чистые руки",
+            "Сила поддержки"
+          ],
+          "desc": "Помог отряду победить, не нанеся врагам ни единого очка урона",
+          "descAlt": [
+            "Доказал, что победа куётся не только мечом"
+          ],
+          "chip": "Полезные действия",
+          "chipHeal": "Исцелено ПЗ"
+        },
+        "selfReliant": {
+          "title": "Сам себе лекарь",
+          "titleAlt": [
+            "Автономный боец",
+            "Второе дыхание"
+          ],
+          "desc": "Залатывал собственные раны без посторонней помощи",
+          "descAlt": [
+            "Целитель может не спешить, он справится сам"
+          ],
+          "chip": "Самоисцеление"
+        },
+        "almostThere": {
+          "title": "В шаге от успеха",
+          "titleAlt": [
+            "Не хватило единицы",
+            "Обидный сантиметр"
+          ],
+          "desc": "Раз за разом останавливался ровно в одном очке от цели",
+          "descAlt": [
+            "Если бы только модификатор был на единицу выше"
+          ],
+          "chip": "На волоске"
+        },
+        "versatileHero": {
+          "title": "Универсальный герой",
+          "titleAlt": [
+            "Душа отряда",
+            "Надёжная опора"
+          ],
+          "desc": "Внёс весомый вклад сразу во все стороны приключения",
+          "descAlt": [
+            "И в бою, и в разведке, и в поддержке товарищей"
+          ],
+          "chip": "Броски"
+        },
+        "doubleTwenty": {
+          "title": "Избранник судьбы",
+          "desc": "Выбросил сразу две натуральные 20 на броске с преимуществом",
+          "chip": "Двойные 20"
+        },
+        "cursedDoubleOne": {
+          "title": "Проклятие двойной единицы",
+          "desc": "Умудрился выбросить две натуральные 1 даже на броске с преимуществом",
+          "chip": "Двойные 1"
+        },
+        "invisibleHand": {
+          "title": "Незримая рука",
+          "desc": "Регулярно вытягивал решающие броски и атаки союзников преимуществом и бонусами",
+          "chip": "Спасённые броски"
+        },
+        "guardianAngel": {
+          "title": "Ангел-хранитель",
+          "desc": "Срывал вражеские удары помехой и уберегал товарищей от падения временными ПЗ",
+          "chip": "Спасений"
+        },
+        "masterTactician": {
+          "title": "Серый кардинал",
+          "desc": "Внёс наибольший скрытый командный вклад, переломивший ход сражений",
+          "chip": "Командный вклад"
+        },
+        "defyingFate": {
+          "title": "Вопреки судьбе",
+          "desc": "Пробил критическое попадание сквозь помеху, бросив вызов самой вероятности",
+          "chip": "Криты с помехой"
+        },
+        "avengingSpirit": {
+          "title": "Дух возмездия",
+          "desc": "Пал в бою от рук врага, поднялся и лично поставил точку в личной вендетте",
+          "chip": "Вендетты"
+        },
+        "deathDancer": {
+          "title": "Танцующий со смертью",
+          "desc": "Удержался на этом свете после двух провалов испытаний против смерти",
+          "chip": "На краю гибели"
+        },
+        "recordBreaker": {
+          "title": "Сокрушитель рекордов",
+          "desc": "Превзошёл сразу несколько собственных рекордов кампании за одну сессию",
+          "chip": "Новые рекорды"
+        },
+        "playmaker": {
+          "title": "Дирижёр атаки",
+          "desc": "Создавал для союзников решающее преимущество, принесшее сокрушительный урон",
+          "chip": "Урон от ассистов"
+        },
+        "auraBastion": {
+          "title": "Оплот ауры",
+          "desc": "Своими аурами и усилениями вытянул союзникам критически важные испытания и удары",
+          "chip": "Вытянутые броски"
+        },
+        "shieldOfTemp": {
+          "title": "Призрачный бастион",
+          "desc": "Выданные им временные ПЗ приняли на себя тяжёлые удары и спасли отряд",
+          "chip": "Поглощено врем. ПЗ",
+          "chipSaves": "Спасений врем. ПЗ"
+        },
+        "comboFinisher": {
+          "title": "Мастер связок",
+          "desc": "Чаще других доводил совместные атаки с напарниками до победного конца",
+          "chip": "Совместные убийства"
+        },
+        "critArchitect": {
+          "title": "Архитектор критов",
+          "desc": "Дарованное им преимущество напрямую подарило союзникам критические попадания",
+          "chip": "Криты союзников"
+        },
+        "fateDisruptor": {
+          "title": "Разрушитель планов",
+          "desc": "Своевременной помехой сорвал опасные вражеские удары по товарищам",
+          "chip": "Сорванные удары"
+        },
+        "stolenGlory": {
+          "title": "Украденная слава",
+          "desc": "Помеха жестоко отняла уже выпавшую натуральную 20",
+          "chip": "Украденные криты"
+        },
+        "brinkWalker": {
+          "title": "На волоске",
+          "desc": "Устоял на ногах после тяжёлого удара, оставшись с последними единицами ПЗ",
+          "chip": "Выжил на волоске"
+        },
+        "miracleRiser": {
+          "title": "Восставший чудом",
+          "desc": "Выбросил натуральную 20 на испытании против смерти и вернулся прямо в бой",
+          "chip": "Чудесные подъёмы"
+        },
+        "loyalPartner": {
+          "title": "Верное плечо",
+          "desc": "Стал центром самых слаженных и надёжных парных взаимодействий в отряде",
+          "chip": "Синергия"
+        },
+        "advantageSavior": {
+          "title": "Хозяин момента",
+          "desc": "Многократно превращал промахи в попадания благодаря преимуществу",
+          "chip": "Спасено преимуществом"
+        },
+        "disadvantageVictim": {
+          "title": "Жертва помехи",
+          "desc": "Помеха снова и снова отбирала у него уже заслуженные попадания",
+          "chip": "Срезано помехой"
+        },
+        "nemesisRival": {
+          "title": "Главная мишень",
+          "desc": "Притянул на себя всю личную ярость самого опасного врага",
+          "chip": "Урон от врага"
+        }
+      },
+      "tiers": {
+        "common": "Титул",
+        "rare": "Редкий титул",
+        "epic": "Эпический титул",
+        "legendary": "Легендарный титул"
+      },
+      "finisher": {
+        "common": {
+          "settings": {
+            "intensity": "Интенсивность",
+            "intensityHint": "Плотность частиц и спецэффектов",
+            "camera": "Наезд камеры",
+            "cameraHint": "Приближать камеру к цели при добивании",
+            "cinematic": "Кинематографичность",
+            "cinematicHint": "Добавляет мягкую виньетку и чёрные кинополосы 2.39:1 во время добивания",
+            "hideToken": "Скрывать токен",
+            "hideTokenHint": "Скрывать токен от игроков после добивания (остаётся видимым для мастера)",
+            "removeToken": "Удалять токен",
+            "removeTokenHint": "Удалять токен со сцены после анимации"
+          },
+          "noTarget": "Выберите токен или возьмите его в цель",
+          "confirmRemoveTitle": "Удалить токен?",
+          "confirmRemoveContent": "Токен будет удалён со сцены после анимации. Продолжить?"
+        },
+        "slashing": {
+          "name": "Рассечение",
+          "description": "Точный удар разрубает цель пополам с веером крови",
+          "caption": "РАЗРУБЛЕН"
+        },
+        "piercing": {
+          "name": "Прокол",
+          "description": "Серия выпадов пронзает цель насквозь, оставляя под ней лужу крови",
+          "caption": "ИСКОЛОТ"
+        },
+        "fire": {
+          "name": "Испепеление",
+          "description": "Яростное пламя сжигает цель дотла и развеивает пепел",
+          "caption": "ИСПЕПЕЛЁН"
+        },
+        "cold": {
+          "name": "Заморозка",
+          "description": "Мороз сковывает цель ледяной коркой, оставляя замёрзшую статую",
+          "caption": "ЗАМОРОЖЕН"
+        },
+        "thunder": {
+          "name": "Звуковой взрыв",
+          "description": "Ударные волны разрывают цель на мелкие осколки",
+          "caption": "СОКРУШЁН"
+        },
+        "force": {
+          "name": "Дезинтеграция",
+          "description": "Луч чистой энергии обращает цель в серую пыль",
+          "caption": "ДЕЗИНТЕГРИРОВАН"
+        },
+        "soul": {
+          "name": "Исход души",
+          "description": "Тело обращается в прах, а светящаяся душа возносится вверх",
+          "caption": "УПОКОЕН"
+        },
+        "glitch": {
+          "name": "Глитч",
+          "description": "Цифровые помехи и цветовой сдвиг построчно стирают цель",
+          "caption": "СБОЙ СИГНАЛА"
+        },
+        "singularity": {
+          "name": "Сингулярность",
+          "description": "Псионическая имплозия сжимает цель в точку и взрывается астральной вспышкой",
+          "caption": "ПОГЛОЩЁН"
+        },
+        "smite": {
+          "name": "Божественная кара",
+          "description": "Столп небесного света выжигает цель в сиянии рун",
+          "caption": "КАРА"
+        },
+        "blackhole": {
+          "name": "Чёрная дыра",
+          "description": "Разлом бездны под ногами затягивает цель вместе с осколками",
+          "caption": "В БЕЗДНУ"
+        },
+        "starward": {
+          "name": "Танец звёздного клинка",
+          "description": "Стремительный шквал выпадов со стальными послеобразами шинкует цель на мелкие кубики",
+          "caption": "ТАНЕЦ КЛИНКА"
+        },
+        "executioner": {
+          "name": "Сокрушительный раскол",
+          "description": "Тяжёлый удар двуручного оружия сверху вниз раскалывает землю и разбрасывает рассечённую цель",
+          "caption": "РАСКОЛОТ"
+        },
+        "flurry": {
+          "name": "Крестовый шквал",
+          "description": "Серия фланговых выпадов завершается одновременным крестовым ударом, разрывающим цель на четыре части",
+          "caption": "РАСТЕРЗАН"
+        },
+        "volley": {
+          "name": "Смертельный залп",
+          "description": "Град пристрелочных стрел или болтов завершается прицельным пробивным выстрелом навылет",
+          "caption": "ПРОБИТ НАСКВОЗЬ"
+        },
+        "deadeye": {
+          "name": "Веерный залп",
+          "description": "Пять стремительных выстрелов веером по меткам на теле и контрольный выстрел в упор",
+          "caption": "В ЯБЛОЧКО"
+        },
+        "buckshot": {
+          "name": "Картечь в упор",
+          "description": "Оглушительный конус пламени и раскалённой картечи сносит цель ударной волной",
+          "caption": "В РЕШЕТО"
+        },
+        "sniper": {
+          "name": "Крупный калибр",
+          "description": "Сведение оптического прицела и один сверхзвуковой выстрел, пробивающий цель насквозь",
+          "caption": "ЛИКВИДИРОВАН"
+        },
+        "fall": {
+          "name": "Смертельное падение",
+          "description": "Цель срывается с огромной высоты и на полной скорости разбивается о землю, оставляя кратер и лужу крови",
+          "caption": "В ЛЕПЁШКУ"
+        },
+        "sword-cross": {
+          "name": "Крестовое рассечение",
+          "description": "Два диагональных рывка разрубают цель на четыре расходящиеся части",
+          "caption": "РАССЕЧЁН"
+        },
+        "sword-judgment": {
+          "name": "Тысяча клинков",
+          "description": "Вспышка клинка и сеть стремительных разрезов дробят цель на осколки",
+          "caption": "ИЗРУБЛЕН"
+        },
+        "sword-sever": {
+          "name": "Восходящий полумесяц",
+          "description": "Размашистый восходящий удар подбрасывает верхнюю половину цели в воздух",
+          "caption": "РАЗРУБЛЕН НАДВОЕ"
+        },
+        "dagger-backstab": {
+          "name": "Теневой удар в спину",
+          "description": "Растворение во тьме и смертельный парный прокол со спины цели",
+          "caption": "УДАР В СПИНУ"
+        },
+        "dagger-eviscerate": {
+          "name": "Вихрь клинков",
+          "description": "Стремительный вихрь ударов вокруг цели завершается парным перекрёстным разрезом",
+          "caption": "ИЗРЕЗАН"
+        },
+        "axe-behead": {
+          "name": "Обезглавливающий размах",
+          "description": "Мощный круговой замах секирой сносит верхнюю часть цели в сторону",
+          "caption": "ОБЕЗГЛАВЛЕН"
+        },
+        "axe-cleave": {
+          "name": "Жестокий двойной разруб",
+          "description": "Первый удар глубоко врубается в цель, а второй с хрустом разрывает её надвое",
+          "caption": "РАСЩЕПЛЁН"
+        },
+        "thrown-impale": {
+          "name": "Пригвождающий бросок",
+          "description": "Мощный бросок оружия отбрасывает цель и намертво пригвождает её к земле",
+          "caption": "ПРИГВОЖДЁН"
+        },
+        "thrown-barrage": {
+          "name": "Веер бросков",
+          "description": "Быстрая серия метательных ударов пригвождает цель перед тяжёлым добивающим броском",
+          "caption": "ИЗРЕШЕЧЁН"
+        },
+        "bow-pierce": {
+          "name": "Пронзающий выстрел",
+          "description": "Предельное натяжение и сверхзвуковой выстрел пробивают цель навылет со взрывным выходом",
+          "caption": "ПРОНЗЁН"
+        },
+        "bow-rain": {
+          "name": "Град стрел",
+          "description": "Залп в небо накрывает цель ливнем падающих стрел и тяжёлым финальным ударом",
+          "caption": "ГРАД СТРЕЛ"
+        },
+        "pistol-ricochet": {
+          "name": "Смертельный рикошет",
+          "description": "Пули отскакивают от искрящихся точек и сходятся в цель перекрёстным залпом",
+          "caption": "РИКОШЕТ"
+        },
+        "pistol-gunfu": {
+          "name": "Свинцовый вальс",
+          "description": "Стремительная серия выстрелов в упор с разных углов завершается контрольным ударом",
+          "caption": "КОНТРОЛЬНЫЙ"
+        },
+        "rifle-burst": {
+          "name": "Тяжёлая очередь",
+          "description": "Крупнокалиберная очередь разрывает цель перед сокрушительным бронебойным выстрелом",
+          "caption": "РАССТРЕЛЯН"
+        },
+        "lightning": {
+          "name": "Разряд молнии",
+          "description": "Мощный разряд сотрясает цель дугами плазмы и обращает её в сноп искр",
+          "caption": "СРАЖЁН МОЛНИЕЙ"
+        },
+        "acid": {
+          "name": "Кислотное растворение",
+          "description": "Едкий изумрудный всплеск расплавляет цель в шипящую пузырящуюся лужу",
+          "caption": "РАСТВОРЁН"
+        },
+        "poison": {
+          "name": "Ядовитое увядание",
+          "description": "Токсичные жилы иссушают цель и рассыпают её облаком ядовитых спор",
+          "caption": "ОТРАВЛЕН"
+        }
+      },
+      "awards": {
+        "bestDamage": {
+          "title": "Главная ударная сила",
+          "desc": "Наибольший урон по врагам"
+        },
+        "bestHealer": {
+          "title": "Хранитель жизни",
+          "desc": "Лучший вклад в исцеление и спасение отряда"
+        },
+        "ironWall": {
+          "title": "Несокрушимый щит",
+          "desc": "Принял и поглотил больше всего вражеского урона"
+        },
+        "topSlayer": {
+          "title": "Лучший жнец",
+          "desc": "Больше всего поверженных противников"
+        },
+        "arcaneMaster": {
+          "title": "Повелитель чар",
+          "desc": "Самый яркий вклад магией и заклинаниями"
+        },
+        "skillMaster": {
+          "title": "Мастер мастерства",
+          "desc": "Лидер по проверкам навыков и инструментов"
+        },
+        "clutchHero": {
+          "title": "Герой решающего мига",
+          "desc": "Спасения, испытания и успехи в критический момент"
+        },
+        "luckStar": {
+          "title": "Любимец фортуны",
+          "desc": "Больше всех натуральных 20 и критических ударов"
+        },
+        "cursedDice": {
+          "title": "Проклятые кубы",
+          "desc": "Антипремия за натуральные 1 и осечки"
+        },
+        "friendlyFireAward": {
+          "title": "Опасный сосед",
+          "desc": "Наибольший урон по собственным союзникам"
+        },
+        "floorInspector": {
+          "title": "Инспектор пола",
+          "desc": "Чаще остальных проверял прочность земли без сознания"
+        },
+        "overkillAward": {
+          "title": "Король перебора",
+          "desc": "Самый внушительный избыточный урон"
+        },
+        "invisibleMvp": {
+          "title": "Невидимый герой",
+          "desc": "Наибольший скрытый вклад в успехи и выживание союзников"
+        },
+        "guardianAngelAward": {
+          "title": "Ангел-хранитель",
+          "desc": "Больше всего сорванных вражеских ударов и спасений временными ПЗ"
+        },
+        "brinkSurvivorAward": {
+          "title": "На волоске от гибели",
+          "desc": "Стойко пережил самые отчаянные мгновения на грани 0 ПЗ"
+        },
+        "vendettaAward": {
+          "title": "Свершённая месть",
+          "desc": "Поднялся после падения и лично добил своего обидчика"
+        },
+        "recordBreakerAward": {
+          "title": "Новые вершины",
+          "desc": "Установил больше всех новых личных рекордов кампании"
+        },
+        "stolenCritAward": {
+          "title": "Украденная двадцатка",
+          "desc": "Пострадал от помехи, срезавшей натуральную 20"
+        }
+      },
+      "highlights": {
+        "deathSaveMiracle": {
+          "title": "Чудо на пороге смерти",
+          "detail": "{name} выбросил натуральную 20 на испытании против смерти"
+        },
+        "biggestHit": {
+          "title": "Самый мощный удар",
+          "detail": "{name} нанёс {value} урона одним ударом",
+          "detailSource": "{name} нанёс {value} урона приёмом «{source}»"
+        },
+        "bossSlay": {
+          "title": "Падение чудовища",
+          "detail": "{name} поставил точку в бою с главным противником"
+        },
+        "lifesaverMoment": {
+          "title": "Возвращение в строй",
+          "detail": "{name} поднял павших союзников с 0 ПЗ ({value})"
+        },
+        "finisherMoment": {
+          "title": "Зрелищное добивание",
+          "detail": "{name} эффектно завершил схватки ({value})"
+        },
+        "bestRollMoment": {
+          "title": "Рекордный бросок",
+          "detail": "{name} показал лучший результат проверки ({value})"
+        },
+        "hotStreakMoment": {
+          "title": "Огненная серия",
+          "detail": "{name} выдал серию из {value} успехов подряд"
+        },
+        "signatureSpell": {
+          "title": "Коронное заклинание",
+          "detail": "«{spellName}» стало главным символом магии отряда"
+        },
+        "friendlyFireMoment": {
+          "title": "Неловкий момент",
+          "detail": "{name} случайно нанёс {value} урона союзникам"
+        },
+        "damageLeader": {
+          "title": "Шквал атак",
+          "detail": "{name} возглавил отряд по урону ({value})"
+        },
+        "healingLeader": {
+          "title": "Спасительная длань",
+          "detail": "{name} восстановил отряду {value} ПЗ"
+        },
+        "nat20Leader": {
+          "title": "Благословение d20",
+          "detail": "{name} собрал {value} натуральных 20"
+        },
+        "synergyDuoHighlight": {
+          "title": "Дуэт сессии",
+          "detail": "{name} и {source} стали главной боевой связкой отряда"
+        },
+        "hottestRoundHighlight": {
+          "title": "Поворотный раунд",
+          "detail": "Раунд {value} стал самым напряжённым моментом сессии",
+          "detailSource": "Раунд {value} в бою «{source}» перевернул ход сражения"
+        },
+        "doubleTwentyHighlight": {
+          "title": "Двойная двадцатка",
+          "detail": "{name} выбросил две натуральные 20 сразу на преимуществе"
+        },
+        "doubleOneHighlight": {
+          "title": "Двойная единица",
+          "detail": "{name} выбросил две натуральные 1 даже на преимуществе"
+        },
+        "stolenCritHighlight": {
+          "title": "Украденный крит",
+          "detail": "Помеха отняла натуральную 20 у {name} ({value})"
+        },
+        "vendettaHighlight": {
+          "title": "Личная вендетта",
+          "detail": "{name} поднялся после падения и лично добил обидчика",
+          "detailSource": "{name} поднялся после падения и лично добил врага {source}"
+        },
+        "personalRecordHighlight": {
+          "title": "Новый личный рекорд",
+          "detail": "{name} побил личные рекорды кампании ({value})"
+        }
+      },
+      "subStats": {
+        "dealt": "Урон",
+        "healing": "Исцеление",
+        "kills": "Убийства",
+        "maxHit": "Макс. удар",
+        "taken": "Получено",
+        "spells": "Заклинания",
+        "skills": "Навыки",
+        "hitRate": "Точность",
+        "saves": "Испытания",
+        "crits": "Криты",
+        "nat20": "Нат. 20",
+        "d20Avg": "Средний d20",
+        "rolls": "Броски",
+        "revives": "Спасения",
+        "supportImpact": "Вклад поддержки"
+      },
+      "radar": {
+        "offense": "Натиск",
+        "defense": "Стойкость",
+        "magic": "Магия",
+        "support": "Поддержка",
+        "utility": "Мастерство",
+        "luck": "Удача"
+      },
+      "sessionTypes": {
+        "combat": "Боевая глава",
+        "balanced": "Насыщенное приключение",
+        "roleplay": "Ролевая глава",
+        "exploration": "Исследование мира"
+      },
+      "records": {
+        "maxHit": "Рекорд удара",
+        "maxHeal": "Рекорд исцеления",
+        "bestHitStreak": "Рекорд серии попаданий",
+        "bestCritStreak": "Рекорд серии критов",
+        "bestNat20Streak": "Рекорд серии нат. 20",
+        "maxTaken": "Рекорд принятого удара"
+      },
+      "synergyFacts": {
+        "heals": "Исцелений",
+        "revives": "Подъёмов с 0 ПЗ",
+        "buffs": "Усилений",
+        "clutchAdv": "Решающих преимуществ",
+        "clutchAdvGiven": "Решающих преимуществ",
+        "clutchAdvDamage": "Урона от преимуществ",
+        "bonusSaves": "Спасённых испытаний",
+        "bonusSavesGiven": "Спасённых испытаний",
+        "bonusHitsGiven": "Вытянутых атак",
+        "disadvBlocks": "Сорванных ударов",
+        "disadvBlocksGiven": "Сорванных ударов",
+        "tempHpSaves": "Спасений врем. ПЗ",
+        "tempHpAbsorbed": "Поглощено врем. ПЗ",
+        "comboKills": "Совместных убийств"
+      }
+    },
+    "ItemDisplay": {
+      "ConfigTitle": "Отображение предмета",
+      "ConfigTitleFor": "Отображение «{name}»",
+      "ConfigButton": "Настроить отображение",
+      "ContextMenuSheet": "Открыть бланк",
+      "ContextMenuConfig": "Настройки",
+      "ContextMenuUnequip": "Снять",
+      "ContextMenuIgnite": "Зажечь",
+      "ContextMenuExtinguish": "Потушить",
+      "ContextMenuHoodOn": "Прикрыть заслонку",
+      "ContextMenuHoodOff": "Открыть заслонку",
+      "EnableDisplay": "Показывать у токена",
+      "OrientationHint": "Кончик оружия на спрайте должен смотреть в правый верхний угол",
+      "Section": {
+        "Appearance": "Внешний вид",
+        "Position": "Позиция",
+        "Animation": "Анимация",
+        "Interactivity": "Интерактивность",
+        "Trail": "Шлейф",
+        "Collision": "Столкновения"
+      },
+      "Image": "Изображение",
+      "Scale": "Масштаб",
+      "Rotation": "Поворот",
+      "FlipX": "Отразить по X",
+      "FlipY": "Отразить по Y",
+      "AutoMirror": "Автоотражение",
+      "AutoSize": "Автомасштаб",
+      "RotateWithToken": "Вращать с токеном",
+      "HoverColor": "Цвет обводки",
+      "HoverUseProfile": "Цвет игрока",
+      "HoverUseCustom": "Свой цвет",
+      "HoverThickness": "Толщина обводки",
+      "ZIndex": "Слой",
+      "AnchorSide": "Точка привязки",
+      "OffsetX": "Смещение X",
+      "OffsetY": "Смещение Y",
+      "IdleAnimation": "Анимация покоя",
+      "IdleSpeed": "Скорость анимации",
+      "IdleIntensity": "Амплитуда анимации",
+      "EnableDrag": "Перетаскивание мышью",
+      "EnableDragHint": "Удерживайте ЛКМ для перемещения предмета",
+      "AllowSpin": "Вращение предмета",
+      "FollowCursorRange": "Радиус следования за курсором",
+      "FollowCursorAutoRotate": "Поворот к курсору",
+      "TrailType": "Тип шлейфа",
+      "TrailThreshold": "Порог скорости",
+      "TrailOpacity": "Непрозрачность шлейфа",
+      "TrailLifetime": "Длительность шлейфа",
+      "CollisionModeLabel": "Режим столкновений",
+      "CollisionSound": "Звук удара",
+      "CollisionVolume": "Громкость удара",
+      "CollisionShakeStrength": "Сила тряски",
+      "AnchorTop": "Сверху",
+      "AnchorBottom": "Снизу",
+      "AnchorLeft": "Слева",
+      "AnchorRight": "Справа",
+      "AnchorTopLeft": "Сверху слева",
+      "AnchorTopRight": "Сверху справа",
+      "AnchorBottomLeft": "Снизу слева",
+      "AnchorBottomRight": "Снизу справа",
+      "AnchorCenter": "По центру",
+      "AnimationFloat": "Парение",
+      "AnimationPulse": "Пульсация",
+      "AnimationSwing": "Покачивание",
+      "AnimationNone": "Нет",
+      "TrailAfterimage": "Силуэт",
+      "TrailWind": "Ветер",
+      "TrailSpark": "Искры",
+      "CollisionModeDisabled": "Отключено",
+      "CollisionModeReceive": "Принимать удары",
+      "CollisionModeDeal": "Наносить удары",
+      "CollisionModeBoth": "Принимать и наносить",
+      "FollowCursorAutoRotateOffset": "Угол смещения"
+    },
+    "InventoryNotifications": {
+      "SettingName": "Инвентарь+",
+      "SettingHint": "Всплывающие уведомления при получении и потере предметов",
+      "MenuName": "Инвентарь+",
+      "MenuLabel": "Настроить",
+      "MenuHint": "Уведомления инвентаря и подсветка редкости предметов",
+      "ConfigTitle": "Инвентарь+",
+      "SectionGeneral": "Основные",
+      "ColorizeEnabled": "Подсветка по редкости",
+      "ColorizeEnabledHint": "Окрашивать названия предметов в бланках по их редкости",
+      "ColorizeTooltipEnabled": "Цветные подсказки",
+      "ColorizeTooltipEnabledHint": "Окрашивать названия предметов во всплывающих подсказках",
+      "BackgroundGradientEnabled": "Градиент под иконками",
+      "BackgroundGradientEnabledHint": "Добавлять тёмный градиент иконкам предметов в инвентаре",
+      "RarityColors": "Цвета редкости",
+      "RarityColorsHint": "Применяются к рамкам уведомлений и названиям предметов",
+      "ResetColor": "Сбросить цвет",
+      "Save": "Сохранить",
+      "rarity": {
+        "common": "Обычный",
+        "uncommon": "Необычный",
+        "rare": "Редкий",
+        "veryRare": "Очень редкий",
+        "legendary": "Легендарный",
+        "artifact": "Артефакт",
+        "unique": "Уникальный"
+      },
+      "action": {
+        "gained": "Получено",
+        "lost": "Утеряно",
+        "bought": "Куплено",
+        "sold": "Продано",
+        "dropped": "Выброшено",
+        "given": "Передано",
+        "stored": "Убрано"
+      }
+    },
+    "ContextMenu": {
+      "OpenSheet": "Открыть бланк",
+      "EditToken": "Настроить токен",
+      "Target": "Взять в цель",
+      "Whisper": "Личное сообщение",
+      "Trade": "Обмен",
+      "PortraitSettings": "Настройки портрета"
+    },
+    "Settings": {
+      "Save": "Сохранить",
+      "MenuTitle": "Панель портретов",
+      "Enabled": {
+        "Name": "Панель портретов",
+        "Hint": "Показывать панель портретов игроков на экране"
+      },
+      "Fieldset": {
+        "Main": "Основные",
+        "Display": "Отображение",
+        "Requests": "Заявки"
+      },
+      "PortraitSize": {
+        "Name": "Размер портретов",
+        "Hint": "Размер аватаров на панели",
+        "XS": "Очень маленький",
+        "Small": "Маленький",
+        "Medium": "Средний",
+        "Large": "Большой",
+        "XL": "Очень большой"
+      },
+      "ShowStats": {
+        "Name": "Пинг и FPS",
+        "Hint": "Показывать индикатор пинга и частоты кадров"
+      },
+      "SpeakingShake": {
+        "Name": "Анимация при разговоре",
+        "Hint": "Покачивать портрет говорящего игрока"
+      },
+      "RequestsEnabled": {
+        "Name": "Система заявок",
+        "Hint": "Позволяет игрокам поднимать руку в очередь или подавать важную заявку"
+      },
+      "RequestsSound": {
+        "Name": "Звуковые сигналы заявок",
+        "Hint": "Колокольчик у мастера при обычной заявке и звук разрыва при важной"
+      },
+      "RequestsChatAnnounce": {
+        "Name": "Анонс в чат",
+        "Hint": "Писать в чат сообщение, когда мастер передаёт слово игроку"
+      },
+      "MenuButton": {
+        "Name": "Панель портретов",
+        "Label": "Настроить",
+        "Hint": "Настройки панели портретов игроков"
+      }
+    },
+    "Portrait": {
+      "SettingsTitle": "Настройки портрета",
+      "SettingsTitleFor": "Портрет «{name}»",
+      "SectionIdentity": "Отображение",
+      "SectionImages": "Изображения портрета",
+      "DisplayName": "Отображаемое имя",
+      "DisplayMode": "Источник портрета",
+      "ModeCharacter": "Персонаж",
+      "ModeUser": "Игрок",
+      "IdleImage": "В покое",
+      "SpeakingImage": "При разговоре",
+      "ResetImage": "Сбросить изображение",
+      "PlaceholderDefault": "По умолчанию",
+      "Save": "Сохранить",
+      "AfkLabel": "ZZZ",
+      "BreakLabel": "Перерыв",
+      "ActiveLabel": "В игре",
+      "Quality": {
+        "Excellent": "Отличная связь",
+        "Good": "Хорошая связь",
+        "Poor": "Слабая связь",
+        "Lost": "Связь потеряна",
+        "Unknown": "Нет данных о связи"
+      },
+      "MsShort": "мс"
+    },
+    "Requests": {
+      "TierNormal": "Обычная",
+      "TierUrgent": "Важная",
+      "NormalWhisper": "<strong>{name}</strong> просит слово",
+      "SpotlightLabel": "Слово",
+      "SpotlightReleaseHint": "Нажмите, чтобы завершить слово",
+      "TriggerTooltip": "Заявки",
+      "ClearQueue": "Очистить очередь",
+      "GmBadgeHint": "ЛКМ дать слово · ПКМ сбросить",
+      "SelfBadgeHint": "Нажмите, чтобы снять",
+      "HintNormal": "Встать в очередь на слово",
+      "HintUrgent": "Поверх всей очереди",
+      "HintCancel": "Снять заявку",
+      "ChatSpeaker": "Очередь заявок",
+      "ChatAnnounce": "Слово передано персонажу <strong>{name}</strong>",
+      "CardTitleNormal": "Обычная заявка",
+      "CardTitleUrgent": "Важная заявка",
+      "CardTitleAnnounce": "Слово передано",
+      "StatusPending": "В очереди",
+      "StatusSpeaking": "Говорит",
+      "StatusReleased": "Завершено",
+      "StatusDismissed": "Сброшена",
+      "StatusCancelled": "Снята",
+      "StatusSuperseded": "Обновлена",
+      "StatusExpired": "Закрыта",
+      "ActionGrant": "Дать слово",
+      "ActionDismiss": "Сбросить",
+      "ActionRelease": "Завершить слово",
+      "ActionCancel": "Снять заявку"
+    },
+    "Keybindings": {
+      "RequestNormal": {
+        "Name": "Обычная заявка",
+        "Hint": "Встать в очередь на слово или снять свою заявку"
+      },
+      "RequestUrgent": {
+        "Name": "Важная заявка",
+        "Hint": "Подать важную заявку поверх текущей сцены или снять её"
+      },
+      "RequestAcceptNext": {
+        "Name": "Принять следующую заявку",
+        "Hint": "Передать слово первому игроку в очереди (только для ГМа)"
+      }
+    },
+    "Notifications": {
+      "SaveFailed": "Ошибка сохранения",
+      "TokenCreateFailed": "Не удалось создать токен",
+      "SelectTokenOrPosition": "Выберите токен или укажите точку",
+      "SequencerRequired": "Требуется модуль Sequencer"
+    },
+    "Stats": {
+      "Title": "Статистика игры",
+      "Overview": "Сводка",
+      "Characters": "Персонажи",
+      "OpenButton": "Открыть статистику",
+      "MenuHint": "Открыть окно статистики бросков, урона и боёв",
+      "SearchPlaceholder": "Поиск по имени или броску…",
+      "NoFilterMatches": "По выбранному фильтру ничего не найдено",
+      "NoRecentRolls": "Записей о бросках пока нет",
+      "ExportChat": "В чат",
+      "ExportSummary": "Отправить сводку в чат",
+      "OpenSheet": "Бланк",
+      "PlayerBadge": "Игрок",
+      "NpcBadge": "НИП",
+      "HealingGiven": "Дано исцеления",
+      "SummonDamage": "Из них призывами",
+      "Summoner": "Призыватель",
+      "D20Rolls": "Броски d20",
+      "SectionCombat": "Бой и атаки",
+      "SectionSurvival": "Урон и живучесть",
+      "SectionSaves": "Испытания и d20",
+      "DamageTypes": "Виды урона",
+      "UnknownType": "Прочий",
+      "LuckCol": "20 / 1",
+      "Outcome": "Исход",
+      "HoursShort": "ч",
+      "MinutesShort": "мин",
+      "AvgDC": "Ср. СЛ",
+      "SortedAsc": "Отсортировано по возрастанию столбца «{column}»",
+      "SortedDesc": "Отсортировано по убыванию столбца «{column}»",
+      "AllTime": "За всё время",
+      "NoData": "Данных пока нет",
+      "ConfirmResetTitle": "Сбросить статистику?",
+      "ConfirmResetContent": "<strong>Полностью очистить</strong> всю накопленную статистику? Это действие необратимо.",
+      "Crits": "Криты",
+      "Fumbles": "Крит. промахи",
+      "DamageDealt": "Нанесено",
+      "DamageUnits": "ед.",
+      "SpellLevels": "Круги заклинаний",
+      "HealingReceived": "Получено исцеления",
+      "Success": "Успехи",
+      "Fail": "Провалы",
+      "AbilityChecks": "Проверки характеристик",
+      "Tools": "Инструменты",
+      "Nat20": "Нат. 20",
+      "Nat1": "Нат. 1",
+      "Percent": "%",
+      "Session": "Сессия",
+      "Rolls": "Броски",
+      "ItemBreakdown": "По предметам",
+      "Best": "Рекорд",
+      "RollLog": "Последние броски",
+      "NewSession": "Новая сессия",
+      "ResetStats": "Сбросить",
+      "AllChars": "Все",
+      "PlayersOnly": "Игроки",
+      "Total": "Всего",
+      "UsesCount": "Использований",
+      "ConfirmNewSessionTitle": "Начать новую сессию?",
+      "ConfirmNewSessionContent": "Текущая сессия перейдёт в общую историю, а счётчик сессии обнулится.",
+      "NoStatsExport": "Нет данных для экспорта",
+      "StatsExported": "Статистика отправлена в чат",
+      "StatsEnabled": {
+        "Name": "Учёт статистики",
+        "Hint": "Автоматически записывать статистику бросков и боёв"
+      },
+      "Taken": "Получено",
+      "Kills": "Убийства",
+      "Downs": "Падения",
+      "Concentration": "Концентрация",
+      "Time": "Время",
+      "Character": "Персонаж",
+      "CritSave": "Крит. успех",
+      "CritFail": "Крит. провал",
+      "Accuracy": "Точность",
+      "Assists": "Помощь в убийстве",
+      "AvgD20": "Средний d20",
+      "BarelyHit": "Попадания на грани",
+      "BestCritStreak": "Серия критов",
+      "BestHitStreak": "Серия попаданий",
+      "BonusActions": "Бонусные действия",
+      "BossKills": "Убийства боссов",
+      "BuffsGiven": "Выдано усилений",
+      "Clutch": "Точно в цель",
+      "CombatTelemetry": "Боевая сводка",
+      "CombatTurns": "Ходов в бою",
+      "ConcBroken": "Потеряно концентраций",
+      "ConditionsActions": "Состояния и действия",
+      "ConditionsInflicted": "Наложено состояний",
+      "ConditionsReceived": "Получено состояний",
+      "ConfirmPurgeCharContent": "Удалить всю сохранённую статистику персонажа {name}?",
+      "ConfirmPurgeCharTitle": "Очистить статистику персонажа",
+      "ConfirmPurgeNonPartyContent": "Удалить статистику всех персонажей вне отряда (НИП, призываемые существа, несвязанные токены и исключённые)? Статистика отряда сохранится.",
+      "ConfirmPurgeNonPartyTitle": "Очистить лишних персонажей",
+      "Consumables": "Расходники",
+      "DistanceMoved": "Пройдено в бою",
+      "Dodged": "Уклонений",
+      "ExcludeFromParty": "Исключить из отряда",
+      "Features": "Умения",
+      "Finishers": "Добивания",
+      "FirstBloods": "Первая кровь",
+      "FriendlyFire": "Урон по союзникам",
+      "IncludeInParty": "Включить в отряд",
+      "Initiative": "Инициатива",
+      "MaxHit": "Макс. удар",
+      "MaxTaken": "Макс. полученный удар",
+      "Mitigated": "Смягчено урона",
+      "MultiKills": "Серии убийств за ход",
+      "NearFails": "Не хватило 1",
+      "NearMisses": "Промахи на грани",
+      "Overheal": "Избыточное исцеление",
+      "Overkill": "Избыточный урон",
+      "PartyFilter": {
+        "AllOwned": "Все персонажи игроков",
+        "AssignedOnly": "Только назначенные ПК",
+        "Auto": "Отряд (авто)",
+        "Hint": "Определяет, какие персонажи считаются участниками отряда в статистике, опенингах и эндингах",
+        "Name": "Фильтр отряда",
+        "PrimaryParty": "Только основной отряд"
+      },
+      "Potions": "Зелья",
+      "PurgeChar": "Удалить статистику персонажа",
+      "PurgeNonParty": "Очистить статистику лишних персонажей",
+      "PurgeNonPartyDone": "Очищена статистика персонажей вне отряда ({count})",
+      "Reactions": "Ответные действия",
+      "Rests": "Отдых (короткий / продолжительный)",
+      "Revives": "Поднятий с 0 ПЗ",
+      "Scrolls": "Свитки",
+      "SecondsShort": "с",
+      "TempHpGiven": "Выдано временных ПЗ",
+      "TempHpReceived": "Получено временных ПЗ",
+      "LevelShort": "ур.",
+      "SynergyDrama": "Командный вклад и драма",
+      "ClutchAdvGiven": "Решающее преимущество",
+      "ClutchAdvCrits": "Криты с преимущества",
+      "BonusRollsSaved": "Вытянутые броски",
+      "BonusHitsGiven": "Вытянутые попадания",
+      "BonusSavesGiven": "Вытянутые испытания",
+      "DisadvBlocksGiven": "Сорванные удары",
+      "TempHpAbsorbed": "Поглощено временными ПЗ",
+      "TempHpSaves": "Спасений временными ПЗ",
+      "TopPartner": "Главный напарник",
+      "DoubleNat20": "Двойная 20",
+      "DoubleNat1": "Двойная 1",
+      "StolenCrits": "Украденные криты",
+      "DisadvCrits": "Криты сквозь помеху",
+      "AdvTurnedMissToHit": "Преимущество спасло",
+      "DisadvTurnedHitToMiss": "Помеха сорвала",
+      "SurvivedOnBrink": "На волоске",
+      "MinHpShort": "мин.",
+      "HpShort": "ПЗ",
+      "SurvivedTwoDeathFails": "Выжил после 2 провалов",
+      "DeathCritComeback": "Возвращение на нат. 20",
+      "Vendettas": "Личные вендетты",
+      "Nemesis": "Заклятый враг",
+      "PersonalRecords": "Новые рекорды"
+    },
+    "SmoothCamera": {
+      "Title": "Плавная камера",
+      "Label": "Настроить",
+      "MenuHint": "Настройка плавного перемещения, масштабирования и следования камеры за токеном",
+      "SectionGeneral": "Основные",
+      "SectionSpeed": "Скорость камеры",
+      "Enable": "Плавная камера",
+      "PanSpeed": "Скорость перемещения",
+      "ZoomSpeed": "Скорость масштабирования",
+      "Save": "Сохранить",
+      "Enabled": {
+        "Name": "Плавная камера",
+        "Hint": "Плавное движение и приближение камеры на сцене"
+      },
+      "FollowToken": {
+        "Name": "Следовать за активным токеном",
+        "Hint": "Плавно вести камеру за выбранным токеном во время его передвижения"
+      },
+      "FollowSpeed": {
+        "Name": "Скорость следования",
+        "Hint": "Насколько плотно камера держится за движущимся токеном"
+      }
+    },
+    "SmoothScroll": {
+      "Title": "Плавный интерфейс",
+      "Label": "Настроить",
+      "MenuHint": "Плавная прокрутка, автоскролл чата и боя, перетаскивание окон на частоте экрана, папки, HUD и тултипы",
+      "TabScroll": "Прокрутка",
+      "TabUI": "Интерфейс",
+      "SectionGeneral": "Основные",
+      "SectionScroll": "Параметры прокрутки",
+      "SectionUI": "Окна, папки и HUD",
+      "Enable": "Плавная прокрутка колёсиком",
+      "Save": "Сохранить",
+      "Enabled": {
+        "Name": "Плавная прокрутка колёсиком",
+        "Hint": "Плавная прокрутка в сайдбаре, чате, листах персонажей, журналах, компендиумах и окнах на частоте экрана"
+      },
+      "SmoothAutoScroll": {
+        "Name": "Плавный автоскролл чата и боя",
+        "Hint": "Плавно докатывает чат при новых сообщениях или кнопке Вниз и центрирует трекер боя при смене хода"
+      },
+      "Speed": {
+        "Name": "Скорость затухания",
+        "Hint": "Чем выше значение, тем быстрее прокрутка догоняет цель; чем ниже, тем мягче инерция"
+      },
+      "StepMultiplier": {
+        "Name": "Множитель шага колеса",
+        "Hint": "Определяет, насколько далеко сдвигается список за один щелчок колёсика"
+      },
+      "SmoothWindowDrag": {
+        "Name": "Плавное перетаскивание окон",
+        "Hint": "Снимает ограничение Foundry в 60 FPS при перетаскивании окон и добавляет лёгкую инерцию на 144/240 Гц"
+      },
+      "SmoothWindows": {
+        "Name": "Плавные окна, HUD, меню и тултипы",
+        "Hint": "Мягкое появление, закрытие и сворачивание окон, Token HUD, контекстных меню и всплывающих подсказок"
+      },
+      "SmoothFolders": {
+        "Name": "Плавные папки в списках",
+        "Hint": "Плавное раскрытие и сворачивание папок в сайдбаре и компендиумах"
+      }
+    },
+    "blood": {
+      "splatterConflict": "Активен модуль Splatter. Чтобы избежать дублирования эффектов крови, отключите Splatter или систему крови Showstopper",
+      "settings": {
+        "enabled": "Система крови",
+        "enabledHint": "Брызги от урона, лужи, следы шагов и накопление снега",
+        "color": "Цвет крови",
+        "colorHint": "Формат #rrggbbaa. Свой цвет токена имеет приоритет",
+        "violence": "Обилие крови",
+        "violenceHint": "Количество пятен и капель при попадании",
+        "threshold": "Порог кровотечения",
+        "thresholdHint": "Процент ПЗ, ниже которого удары оставляют кровь",
+        "scale": "Масштаб пятен",
+        "scaleHint": "Общий множитель размера пятен крови",
+        "trail": "Кровавый след",
+        "trailHint": "Раненые и кровоточащие токены оставляют мазки при движении",
+        "bleedStatus": "Состояние «Кровотечение»",
+        "bleedStatusHint": "Токен с кровотечением капает на месте и оставляет след в движении",
+        "bleedInterval": "Интервал капель",
+        "bleedIntervalHint": "Пауза в секундах между каплями у стоящего токена",
+        "footprints": "Следы шагов",
+        "footprintsHint": "Наступившие в кровь или снег токены оставляют затухающие следы",
+        "deathPool": "Лужа при смерти",
+        "deathPoolHint": "Создавать лужу крови под токеном при падении до 0 ПЗ",
+        "onlyInCombat": "Только в бою",
+        "onlyInCombatHint": "Создавать кровь только во время активного боя",
+        "wallsBlock": "Преграда стен",
+        "wallsBlockHint": "Капли крови не пролетают сквозь стены",
+        "renderScale": "Качество текстур",
+        "renderScaleHint": "Разрешение запекания пятен. Низкое экономит видеопамять",
+        "snowAccumulation": "Накопление снега",
+        "snowAccumulationHint": "В снег и метель сцена постепенно укрывается снегом по игровому времени",
+        "snowRate": "Скорость снегопада",
+        "snowRateHint": "Скорость полного укрытия сцены снегом",
+        "snowRateSlow": "Медленно",
+        "snowRateNormal": "Обычно",
+        "snowRateFast": "Быстро",
+        "snowThaw": "Таяние снега",
+        "snowThawHint": "После снегопада снег постепенно тает, а под дождём смывается быстрее",
+        "creatureColors": "Цвет по типу существа",
+        "creatureColorsHint": "Подбирать цвет крови для нежити, конструктов, слизей и других существ",
+        "hpPath": "Путь к текущему ПЗ",
+        "hpPathHint": "Системное поле текущего ПЗ в данных актёра",
+        "hpMaxPath": "Путь к максимуму ПЗ",
+        "hpMaxPathHint": "Системное поле максимума ПЗ в данных актёра",
+        "useWounds": "Режим ран",
+        "useWoundsHint": "Для систем, где счётчик ран растёт по мере урона",
+        "creatureTypePath": "Путь к типу существа",
+        "creatureTypePathHint": "Системное поле типа существа в данных актёра",
+        "creatureTypeCustomPath": "Путь к особому типу",
+        "creatureTypeCustomPathHint": "Дополнительное поле пользовательского типа существа",
+        "menuName": "Система крови",
+        "menuHint": "Настройки крови, следов, погоды и типов существ",
+        "menuButton": "Настроить",
+        "menuTitle": "Система крови",
+        "gmOnly": "Настройки крови доступны только Мастеру",
+        "save": "Сохранить",
+        "sectionGeneral": "Генерация и рендер",
+        "sectionSnow": "Снег",
+        "sectionColors": "Цвета и типы существ",
+        "sectionPaths": "Системные пути данных",
+        "renderScaleLow": "Низкое",
+        "renderScaleBalanced": "Среднее",
+        "renderScaleHigh": "Высокое",
+        "renderScaleUltra": "Максимальное",
+        "particles": "Анимация брызг",
+        "particlesHint": "Разлетающиеся капли в момент удара",
+        "stationary": "Капли на месте",
+        "stationaryHint": "Раненый токен периодически роняет капли крови, стоя на месте",
+        "stepPuffs": "Брызги из-под ног",
+        "stepPuffsHint": "Облачка брызг или снега при каждом шаге",
+        "testButton": "Пробный всплеск",
+        "testButtonHint": "Сохранить настройки и проверить всплеск на выбранном токене",
+        "testNoToken": "Выберите токен на сцене для проверки",
+        "clearAll": "Очистить всё",
+        "clearTitle": "Очистить сцену?",
+        "clearConfirm": "Удалить все пятна со сцены, всего {count}? Можно отменить через Ctrl+Z",
+        "aging": "Высыхание крови",
+        "agingHint": "Свежая кровь темнеет и бледнеет с ходом игрового времени",
+        "dryHours": "Время высыхания",
+        "dryHoursHint": "Игровые часы до полного высыхания пятна",
+        "rainWash": "Смывание дождём",
+        "rainWashHint": "Дождь и гроза постепенно смывают кровь с пола и с токенов на открытых местах",
+        "tone": "Режим жестокости",
+        "toneHint": "«Гримдарк» усиливает брызги, «Мягкий» делает их сдержаннее",
+        "toneDefault": "Обычный",
+        "toneGrimdark": "Гримдарк",
+        "toneFamily": "Мягкий",
+        "damageProfiles": "Учёт типа урона",
+        "damageProfilesHint": "Некротика чернит кровь, кислота меняет оттенок, дробящий даёт меньше брызг",
+        "noBloodTypes": "Типы урона без крови",
+        "noBloodTypesHint": "Через запятую. Удары только этими типами не создают пятен крови и не пачкают токен. Очистите, чтобы кровь шла от любого урона",
+        "backSplash": "Обратные брызги",
+        "backSplashHint": "Часть брызг от удара летит в сторону атакующего",
+        "castOff": "След от взмаха",
+        "castOffHint": "Добивающий удар оставляет дугу капель по траектории оружия",
+        "wallDrips": "Потёки на стенах",
+        "wallDripsHint": "Сильные удары у стены оставляют на ней вертикальные потёки",
+        "bloodied": "Кровь на токене",
+        "bloodiedHint": "Накапливать пятна крови на токене от урона и кровотечения; сохраняется после лечения и смывается дождём, водой или вручную",
+        "nearbySplash": "Брызги на соседние токены",
+        "nearbySplashHint": "Кровь от сильных ударов и убийств разлетается и пачкает стоящие рядом токены с учётом направления удара и стен",
+        "corpseImprints": "Отпечатки тел",
+        "corpseImprintsHint": "Оставлять тёмный силуэт под погибшим НИП",
+        "sectionSimulation": "Погода и время",
+        "sectionView": "Эффекты и производительность"
+      },
+      "tools": {
+        "brush": "Кисть следов",
+        "splat": "Всплеск на выбранных токенах",
+        "wash": "Смыть кровь с выбранных токенов",
+        "splatWarn": "Сначала выберите хотя бы один токен"
+      },
+      "hud": {
+        "title": "Кисть следов",
+        "collapseTip": "Свернуть / развернуть панель",
+        "closeTip": "Закрыть",
+        "modePaint": "Кисть",
+        "eraseModeTitle": "Режим ластика",
+        "eraseAllMats": "Все вещества",
+        "eraseOnlyMat": "Только {material}",
+        "color": "Цвет следов",
+        "size": "Размер кисти",
+        "sizeShort": "Размер",
+        "density": "Плотность",
+        "alpha": "Непрозрачность",
+        "alphaShort": "Непрозр.",
+        "elevation": "Высота",
+        "elevManualTip": "Потолок высоты (Q / E, с Shift шаг 0.1)",
+        "erase": "Ластик",
+        "noWash": "Не смывать дождём",
+        "noWashShort": "Не смывать",
+        "eraseMatOnly": "Стирать только выбранное вещество",
+        "clearTitle": "Очистить все следы?",
+        "clearConfirm": "Удалить все пятна со сцены, всего {count}? Можно отменить через Ctrl+Z",
+        "clearAll": "Очистить всё",
+        "clearMaterial": "Вещество",
+        "clearMaterialFmt": "Очистить «{material}»",
+        "clearMaterialTip": "Очистить только выбранное вещество",
+        "clearMaterialTitle": "Очистить вещество?",
+        "clearMaterialConfirm": "Удалить все пятна «{material}», всего {count}? Можно отменить через Ctrl+Z",
+        "type": {
+          "splat": "Пятна",
+          "splash": "Всплеск",
+          "smear": "Мазки",
+          "droplet": "Капли",
+          "pool": "Лужи",
+          "footprint": "Шаги",
+          "handprint": "Ладони"
+        },
+        "substance": {
+          "blood": "Кровь",
+          "snow": "Снег"
+        },
+        "snowCardTitle": "Рельеф и глубина снега",
+        "snowAltShort": "Alt −1",
+        "snowAltHint": "Alt + ЛКМ понижает уровень снега на ступень",
+        "snowSkirt": "Откос",
+        "snowSkirtTip": "Мягкий переход по краям высоких сугробов",
+        "snowSizePresetsTip": "Масштаб кисти [ / ] или Shift + колесо",
+        "snowLayer": "Слой снега",
+        "snowFeetUnit": "фт",
+        "depthBadgeFmt": "{feet} фт (L{level})",
+        "depthBadgeFrostFmt": "Иней (L{level})",
+        "elevBadgeFmt": "В {value}",
+        "sizeBadgeFmt": "Р {value}",
+        "snowDepth": {
+          "auto": "Авто +1",
+          "lv1": "Иней",
+          "lv2": "0.5 фт",
+          "lv3": "1 фт",
+          "lv4": "2 фт",
+          "lv5": "3 фт",
+          "lv6": "4 фт",
+          "lv7": "5 фт"
+        },
+        "snowDepthTip": {
+          "auto": "Наращивает слой снега с каждым мазком до 5 фт (клавиша 0)",
+          "lv1": "Тонкий иней, только следы ног (клавиша 1)",
+          "lv2": "Покров 0.5 фт, продавливается до земли (клавиша 2)",
+          "lv3": "Сугроб 1 фут (клавиша 3)",
+          "lv4": "Сугроб 2 фута (клавиша 4)",
+          "lv5": "Сугроб 3 фута (клавиша 5)",
+          "lv6": "Сугроб 4 фута (клавиша 6)",
+          "lv7": "Сугроб 5 футов (клавиша 7)"
+        },
+        "countTip": "Пятен на сцене",
+        "touchOnly": "Кисть следов работает только с мышью"
+      },
+      "tokenColorLabel": "Цвет крови",
+      "tokenNoBloodLabel": "Не кровоточит",
+      "tokenFootprintLabel": "Следы ног",
+      "footprintStyles": {
+        "auto": "Авто по типу существа",
+        "boot": "Обувь / стопа",
+        "paw": "Звериная лапа",
+        "claw": "Когтистая лапа",
+        "hoof": "Копыто",
+        "slither": "Ползучий / слизь",
+        "none": "Не оставляет следов"
+      },
+      "api": {
+        "gmOnly": "Изменять данные крови на сцене может только Мастер"
+      }
+    },
+    "hud": {
+      "gmOnly": "Кисть следов доступна только Мастеру"
+    },
+    "regionBehaviors": {
+      "snowZone": {
+        "label": "Снежная зона",
+        "labelHint": "Управление накоплением снега в регионе",
+        "FIELDS": {
+          "mode": {
+            "label": "Режим снега",
+            "hint": "«Без снега» подходит для помещений. «Протоптано» создаёт редкий слой. «Расчистка» постепенно убирает снег"
+          }
+        },
+        "modes": {
+          "none": "Без снега",
+          "trampled": "Протоптано",
+          "clearing": "Расчистка"
+        }
+      },
+      "bloodZone": {
+        "label": "Кровавая зона",
+        "labelHint": "Управление появлением и сохранением крови в регионе",
+        "modes": {
+          "none": "Без крови",
+          "tracked": "Не смывается дождём"
+        },
+        "FIELDS": {
+          "mode": {
+            "label": "Режим крови",
+            "hint": "«Без крови» отключает генерацию пятен. «Не смывается» защищает следы от дождя"
+          }
+        }
+      }
+    },
+    "sanim": {
+      "menuTitle": "Боевые анимации",
+      "openLabel": "Настроить",
+      "menuHint": "Анимации атак, промахов и критических ударов для D&D 5e",
+      "save": "Сохранить",
+      "enableAnim": {
+        "label": "Боевые анимации",
+        "hint": "Главный переключатель анимаций атак"
+      },
+      "types": {
+        "legend": "Типы анимаций"
+      },
+      "attackAnim": {
+        "label": "Рукопашные атаки оружием",
+        "hint": "Попадания, промахи и блоки щитом в ближнем бою"
+      },
+      "rangedAnim": {
+        "label": "Дальнобойные атаки оружием",
+        "hint": "Отдача стрелка, полёт снаряда и реакция цели"
+      },
+      "spellAnim": {
+        "label": "Атаки заклинаниями",
+        "hint": "Рукопашные и дальнобойные атаки заклинаниями с цветом стихии"
+      },
+      "crit": {
+        "label": "Критические удары",
+        "hint": "Особая анимация при критическом попадании"
+      },
+      "closeDodge": {
+        "label": "Уклонение на грани в слоу-мо",
+        "hint": "Кинематографичное уклонение с замедлением времени, когда атаке не хватило 1 или 2 до попадания и у цели нет щита"
+      },
+      "general": {
+        "legend": "Основные"
+      },
+      "scene": {
+        "legend": "Сцена и камера"
+      },
+      "combatOnly": {
+        "label": "Только в бою",
+        "hint": "Воспроизводить анимации только в активном бою"
+      },
+      "bars": {
+        "label": "Кинополосы",
+        "hint": "Чёрные полосы сверху и снизу экрана при атаке"
+      },
+      "darken": {
+        "label": "Затемнение сцены",
+        "hint": "Приглушать освещение сцены во время удара"
+      },
+      "autoPan": {
+        "label": "Наведение камеры",
+        "hint": "Фокусировать камеру на участниках атаки"
+      },
+      "gmIgnoreCamera": {
+        "label": "Не двигать камеру Мастера",
+        "hint": "Отключить автонаведение камеры для Мастера"
+      },
+      "propDestruction": {
+        "label": "Разрушение окружения при промахах",
+        "hint": "Снаряды на промахе разбивают тайлы поблизости, а цели в ближнем бою подставляют мебель и пропы под удар"
+      },
+      "propDestructionChance": {
+        "label": "Шанс разрушения",
+        "hint": "Вероятность срабатывания разрушения или перехвата пропа при неудачной атаке"
+      },
+      "integrations": {
+        "legend": "Интеграции"
+      },
+      "midiTrigger": {
+        "label": "Запуск через midi-qol",
+        "hint": "Определять попадания, промахи и криты по данным midi-qol"
+      },
+      "aaSync": {
+        "label": "Синхронизация с Automated Animations",
+        "hint": "Совмещать рывки, выстрелы и реакцию цели с эффектами Automated Animations"
+      },
+      "autoFinisher": {
+        "label": "Автодобивания",
+        "hint": "Автоматически запускать добивание при снижении ПЗ НИП до 0. В умном режиме срабатывает на последнем враге в бою, опасном существе или при убийстве критом",
+        "modes": {
+          "off": "Выключено",
+          "smart": "Умный (босс, крит или последний враг)",
+          "always": "Всегда на любом НИП"
+        },
+        "pickerSetting": {
+          "label": "Окно выбора добивания",
+          "hint": "Показывать окно с превью и выбором добивания при срабатывании автодобивания"
+        },
+        "picker": {
+          "title": "Выбор добивания",
+          "random": "Случайный"
+        }
+      }
+    },
+    "tokenMovement": {
+      "MenuName": "Анимации токенов",
+      "MenuLabel": "Настроить",
+      "MenuHint": "Настройка передвижения, прыжков и вертикального отображения токенов",
+      "ConfigTitle": "Анимации токенов",
+      "SectionMovement": "Движение токена",
+      "WalkLabel": "Передвижение",
+      "WalkHint": "Анимация шага и покачивания при движении по земле",
+      "CrawlLabel": "Ползание",
+      "CrawlHint": "Приземистое ползание при типе движения «Ползание» или состоянии Опрокинутый",
+      "SwimLabel": "Плавание",
+      "SwimHint": "Волновое покачивание на воде и плавные гребки при типе движения «Плавание»",
+      "ClimbLabel": "Лазание",
+      "ClimbHint": "Подтягивания с перехватом и чередованием рук при типе движения «Лазание»",
+      "BurrowLabel": "Копание",
+      "BurrowHint": "Силовое рытьё грунта с разлётом комьев земли и пыли при типе движения «Копание»",
+      "JumpLabel": "Прыжок",
+      "JumpHint": "Прыжок по дуге с приседом и приземлением",
+      "FlyLabel": "Полёт и парение",
+      "FlyHint": "Плавный полёт, наклон корпуса и парение в воздухе",
+      "FallLabel": "Падение",
+      "FallHint": "Анимация свободного падения и удара при приземлении",
+      "SectionVertical": "Вертикальное отображение",
+      "VerticalLabel": "Вертикальное отображение",
+      "VerticalHint": "Объёмный масштаб, тень и параллакс токенов на высоте",
+      "BlurLabel": "Размытие глубины резкости",
+      "BlurHint": "Размывать фон и объекты вне текущей высоты обзора",
+      "CameraZoomLabel": "Отдаление камеры",
+      "CameraZoomHint": "Плавно отдалять камеру при выборе токена на высоте",
+      "Save": "Сохранить"
+    },
+    "damageNumbers": {
+      "SettingName": "Цифры урона",
+      "SettingHint": "Всплывающие числа урона, исцеления и временных ПЗ с цветом типа урона",
+      "MenuName": "Цифры урона",
+      "MenuLabel": "Настроить",
+      "MenuHint": "Настройка шрифта и масштаба всплывающих цифр урона",
+      "ConfigTitle": "Цифры урона",
+      "SectionGeneral": "Основные",
+      "SectionSettings": "Оформление",
+      "EnabledLabel": "Цифры урона",
+      "EnabledHint": "Заменять стандартные числовые подписи на токенах цветными дугами",
+      "Font": "Шрифт",
+      "Size": "Масштаб цифр",
+      "SizeSmall": "Маленький",
+      "SizeMedium": "Средний",
+      "SizeLarge": "Большой",
+      "Immune": "Иммунитет",
+      "Preview": "Предпросмотр",
+      "PreviewNoToken": "Выберите или разместите видимый токен на сцене",
+      "Save": "Сохранить"
+    },
+    "Vignette": {
+      "OpacitySection": "Интенсивность виньеток",
+      "HealthLabel": "Низкое здоровье",
+      "HealthHint": "Яркость красной рамки экрана при ранении",
+      "StatusLabel": "Активные состояния",
+      "StatusHint": "Яркость цветной рамки экрана при наложенных состояниях",
+      "PopupLabel": "Вспышка урона и лечения",
+      "PopupHint": "Яркость краткой вспышки по краям экрана при изменении ПЗ",
+      "Save": "Сохранить",
+      "MenuName": "Виньетки",
+      "MenuLabel": "Настроить",
+      "MenuHint": "Экранные рамки здоровья и состояний",
+      "ConfigTitle": "Виньетки"
+    },
+    "transform": {
+      "noToken": "Выберите токен",
+      "missingUuids": "Укажите UUID обоих актёров",
+      "actorsNotFound": "Актёры по указанным UUID не найдены",
+      "wrongToken": "Эффект предназначен для другого токена"
+    },
+    "tileSlicer": {
+      "toolTitle": "Разрубить тайлы",
+      "gmOnly": "Разрубать тайлы может только Мастер",
+      "hintDrag": "Проведите линию ЛКМ по тайлу, чтобы разрубить его (Shift для шага 15°, ПКМ или Esc для выхода)"
+    },
+    "DoorLighting": {
+      "SectionTitle": "Освещение дверей",
+      "Enabled": {
+        "Name": "Улучшенное освещение анимированных дверей",
+        "Hint": "Плавно обновляет освещение и обзор во время открытия и закрытия анимированных дверей, сохраняя блокировку обзора, звука и движения открытыми створками"
+      },
+      "BlockOpenLeaves": {
+        "Name": "Тени от створок двери",
+        "Hint": "Распахивающиеся и открытые створки отбрасывают геометрические тени от боковых источников света. Если выключено, свет плавно проходит через расширяющуюся щель проёма без чёрного клина тени от настенных факелов, а обзор и движение створки перекрывают как обычно"
+      }
+    },
+    "DoorPeek": {
+      "Enabled": {
+        "Name": "Плавное приоткрытие дверей скроллом",
+        "Hint": "Позволяет медленно приоткрывать и прикрывать анимированные двери колёсиком мыши над значком двери (удерживайте Alt для точного шага). Пока щель узкая, сквозь неё проходит свет и обзор, но токены не могут пройти"
+      },
+      "RequireAlt": {
+        "Name": "Требовать Alt для скролла дверей",
+        "Hint": "Защищает зум карты от случайного приоткрытия дверей. Колёсико над значком двери будет срабатывать только при зажатой клавише Alt"
+      }
+    },
+    "TwoWayDoors": {
+      "BothDirections": "Оба направления"
+    },
+    "ImmersiveVision": {
+      "Title": "Освещение и зрение",
+      "MenuName": "Освещение и зрение",
+      "MenuLabel": "Настроить",
+      "MenuHint": "Фотометрический свет, анимированные двери, периферийное зрение, профили существ и внешний свет",
+      "Save": "Сохранить",
+      "TabLights": "Свет",
+      "TabVision": "Зрение",
+      "TabOutdoor": "Улица",
+      "SectionLights": "Мягкий свет и фотометрическая кривая",
+      "SectionClient": "Личные настройки клиента",
+      "SectionPeripheral": "Периферийное зрение",
+      "SectionProfiles": "Профили зрения существ",
+      "SectionOutdoor": "Внешний свет и затекание в пещеры",
+      "LightsEnabled": {
+        "Name": "Включить мягкий фотометрический свет",
+        "Hint": "Убирает резкие круги у источников света, добавляя мягкие края и естественное физическое затухание"
+      },
+      "LightSoftEdge": {
+        "Name": "Мягкость края света (%)",
+        "Hint": "Минимальная ширина плавного затухания по краю факелов, ламп и света токенов"
+      },
+      "LightPhotometric": {
+        "Name": "Фотометрическая кривая (%)",
+        "Hint": "Делает ядро света ярким и насыщенным, а внешний ореол длинным и плавным"
+      },
+      "VisionSoftEdge": {
+        "Name": "Мягкость края зрения (%)",
+        "Hint": "Смягчает внешнюю границу радиуса зрения и тёмного зрения токенов"
+      },
+      "ClientEnabled": {
+        "Name": "Включить эффекты на этом клиенте",
+        "Hint": "Позволяет каждому игроку локально включать или отключать эффекты освещения и зрения"
+      },
+      "ClientPeripheralScale": {
+        "Name": "Сила периферийного зрения (%)",
+        "Hint": "Персональный множитель размытия, обесцвечивания и затемнения по краю обзора"
+      },
+      "PeripheralEnabled": {
+        "Name": "Включить периферийное зрение",
+        "Hint": "Плавно смягчает резкость, насыщенность и яркость ближе к краю обзора токена"
+      },
+      "PeripheralStart": {
+        "Name": "Начало периферии (% радиуса)",
+        "Hint": "Расстояние от токена, с которого начинается периферийный эффект"
+      },
+      "PeripheralRange": {
+        "Name": "Радиус фокуса при дневном свете (клетки)",
+        "Hint": "Используется, когда у токена не ограничен радиус обзора при хорошем освещении"
+      },
+      "PeripheralBlur": {
+        "Name": "Размытие на периферии (%)",
+        "Hint": "Мягкая расфокусировка на краю поля зрения"
+      },
+      "PeripheralDesat": {
+        "Name": "Обесцвечивание на периферии (%)",
+        "Hint": "Снижение насыщенности цветов по краю поля зрения"
+      },
+      "PeripheralDim": {
+        "Name": "Затемнение на периферии (%)",
+        "Hint": "Лёгкое затемнение к внешней границе обзора"
+      },
+      "ProfilesEnabled": {
+        "Name": "Включить профили зрения существ",
+        "Hint": "Меняет чувствительность в полутьме, контраст и цветовой оттенок в зависимости от вида существа"
+      },
+      "ProfilesAuto": {
+        "Name": "Автоподбор профиля по актёру",
+        "Hint": "Автоматически выбирает профиль по типу существа и виду персонажа в режиме Авто"
+      },
+      "TokenPreviewTool": "Предпросмотр глазами токена",
+      "TokenPreviewBtn": "Переключить просмотр",
+      "PreviewNotifyOn": "Включён просмотр глазами токена {name} ({profile})",
+      "PreviewNoToken": "Выделите или разместите токен на сцене для предпросмотра его зрения",
+      "LightOverride": {
+        "Legend": "Мягкий свет Showstopper",
+        "Mode": "Режим затухания",
+        "Inherit": "По умолчанию мира",
+        "Custom": "Свои настройки",
+        "Off": "Стандартный Foundry"
+      },
+      "TokenProfile": {
+        "Name": "Профиль зрения",
+        "Hint": "Цветовой тон, усиление в полутьме и периферия при просмотре глазами этого токена"
+      },
+      "Profiles": {
+        "Auto": "Авто (по виду существа)",
+        "Default": "Стандартный (Человек)",
+        "Elf": "Сумеречный (Эльфийский)",
+        "Dwarf": "Подземный (Дварфийский)",
+        "Beast": "Хищный (Звериный)",
+        "Dragon": "Драконий",
+        "Undead": "Призрачный (Нежить)",
+        "Fey": "Мистический (Фейский)",
+        "None": "Отключён"
+      },
+      "Outdoor": {
+        "Preset": "Пресет внешнего света",
+        "PresetHint": "Проецирует естественный свет от границ сцены, мягко затекающий в пещеры, окна и открытые двери",
+        "PresetOff": "Отключено",
+        "PresetDaylight": "Дневной свет",
+        "PresetSunset": "Закат и рассвет",
+        "PresetMoonlight": "Лунный свет",
+        "PresetStarlight": "Звёздный свет",
+        "PresetOvercast": "Пасмурное небо",
+        "Direction": "Направление света",
+        "DirSurround": "Со всех сторон",
+        "DirTop": "Север (сверху)",
+        "DirBottom": "Юг (снизу)",
+        "DirLeft": "Запад (слева)",
+        "DirRight": "Восток (справа)",
+        "DirTopLeft": "Северо-запад",
+        "DirTopRight": "Северо-восток",
+        "DirBottomLeft": "Юго-запад",
+        "DirBottomRight": "Юго-восток",
+        "SpillRadius": "Глубина затекания (клетки)",
+        "SpillRadiusHint": "Как далеко внешний свет проникает внутрь через открытые проёмы",
+        "Intensity": "Интенсивность (%)",
+        "Softness": "Мягкость затухания (%)",
+        "NoScene": "Откройте сцену, чтобы настроить внешний свет"
+      }
+    },
+    "Boundless": {
+      "PoiTool": "Метки локаций Boundless",
+      "PoiToolHint": "Режим меток. ЛКМ по карте создаёт метку, перетаскивание перемещает, ПКМ открывает меню, Esc выходит.",
+      "PoiAddHere": "Добавить метку локации",
+      "PoiEditTitle": "Редактировать метку локации",
+      "PoiNamePrompt": "Название локации",
+      "PoiDefaultName": "Новая локация",
+      "PoiSubtitle": "Подзаголовок",
+      "PoiSubtitlePlaceholder": "Необязательно",
+      "PoiCategory": "Иконка и уровень",
+      "PoiKindMajor": "Регион / Столица (издалека)",
+      "PoiKindMinor": "Локация / Район (средний зум)",
+      "PoiKindDetail": "Здание / Точка (вблизи)",
+      "PoiColorScale": "Цвет и масштаб прилёта",
+      "PoiUseCurrentScale": "Взять текущий масштаб камеры",
+      "PoiJournal": "Привязанный журнал",
+      "PoiJournalNone": "Не привязан",
+      "PoiJournalNoAccess": "У вас нет доступа к этому журналу.",
+      "PoiOpenJournal": "Открыть журнал",
+      "PoiHidden": "Скрытая (только для мастера)",
+      "PoiShowPlayers": "Показать игрокам",
+      "PoiHidePlayers": "Скрыть от игроков",
+      "PoiEdit": "Редактировать",
+      "PoiSave": "Сохранить",
+      "PoiCreate": "Создать",
+      "PoiFly": "Перелететь",
+      "PoiDelete": "Удалить",
+      "PoiIcons": {
+        "City": "Город / Столица",
+        "Village": "Деревня",
+        "Castle": "Крепость / Замок",
+        "Tavern": "Таверна",
+        "Dungeon": "Руины / Подземелье",
+        "Camp": "Лагерь",
+        "Port": "Порт / Гавань",
+        "Nature": "Природа / Лес",
+        "Bridge": "Мост / Переправа",
+        "Landmark": "Ориентир / Маяк",
+        "Pin": "Стандартная метка"
+      },
+      "CharFallbackName": "Персонаж",
+      "CharOtherLevel": "Другой уровень",
+      "FogBrushTool": "Кисть тумана Boundless",
+      "FogBrushHint": "Кисть тумана. ЛКМ открывает, Shift + ЛКМ скрывает, Alt + колесо меняет размер, Esc выходит."
+    },
+    "TimeDilation": {
+      "ToolTitle": "Замедление времени",
+      "KeybindingName": "Переключить замедление времени",
+      "KeybindingHint": "Включает или выключает глобальный режим замедления времени для всех игроков."
+    },
+    "epicRolls": {
+      "chatSpeaker": "Эпический бросок",
+      "chatButtonTooltip": "Эпический бросок",
+      "hiddenDcShort": "Скрытая сложность",
+      "modes": {
+        "group": "Обычная",
+        "individual": "Индивидуальная",
+        "contested": "Состязание"
+      },
+      "rules": {
+        "majority": "Половина группы",
+        "average": "Среднее значение группы",
+        "sum": "Суммарное значение группы",
+        "threshold": "Порог успехов группы"
+      },
+      "sides": {
+        "party": "Группа",
+        "opponent": "Оппоненты"
+      },
+      "groups": {
+        "skills": "Навыки",
+        "saves": "Испытания",
+        "abilities": "Характеристики",
+        "special": "Особые",
+        "custom": "Формула"
+      },
+      "prefixes": {
+        "save": "Испытание",
+        "ability": "Проверка"
+      },
+      "special": {
+        "concentration": "Концентрация",
+        "death": "Испытание против смерти",
+        "initiative": "Инициатива"
+      },
+      "badges": {
+        "crit": "Крит",
+        "fumble": "Провал",
+        "adv": "Преимущество",
+        "dis": "Помеха",
+        "rerolled": "Переброс"
+      },
+      "verdict": {
+        "success": "Успех",
+        "failure": "Провал",
+        "victory": "Победа",
+        "defeat": "Поражение",
+        "tie": "Ничья",
+        "complete": "Проверка завершена"
+      },
+      "config": {
+        "windowTitle": "Эпический бросок",
+        "titlePlaceholder": "Название сцены или проверки",
+        "presets": "Пресеты",
+        "presetPlaceholder": "Пресеты",
+        "savePreset": "Сохранить пресет",
+        "deletePreset": "Удалить пресет",
+        "defaultPresetName": "Новая проверка",
+        "presetNamePlaceholder": "Название пресета",
+        "save": "Сохранить",
+        "participants": "Участники",
+        "addSelected": "Выделенные",
+        "addSelectedHint": "Добавить выделенные токены",
+        "addPlayers": "Игроки",
+        "addPlayersHint": "Добавить персонажей игроков",
+        "clearAll": "Очистить список",
+        "noParticipants": "Выберите участников ниже или выделите токены",
+        "noOpponents": "Добавьте оппонентов",
+        "available": "Доступные",
+        "searchActors": "Поиск участников",
+        "allAdded": "Все доступные добавлены",
+        "addActor": "Добавить участника",
+        "addToParty": "Добавить в группу",
+        "addToOpponent": "Добавить в оппоненты",
+        "swapSide": "Перенести на другую сторону",
+        "remove": "Убрать",
+        "rollType": "Проверка",
+        "multiSelect": "Выбор игрока",
+        "multiSelectHint": "Разрешить игроку выбор из нескольких проверок",
+        "searchChecks": "Поиск проверок",
+        "useFormula": "Применить",
+        "parameters": "Параметры",
+        "dc": "Сложность",
+        "groupRule": "Условие успеха",
+        "successThreshold": "Нужно успехов",
+        "hideDc": "Скрыть сложность",
+        "allowReroll": "Разрешить переброс",
+        "showRollDialog": "Диалог броска",
+        "postRecap": "Отправлять в чат",
+        "start": "Запустить",
+        "cancel": "Отмена",
+        "noSelectedTokens": "На сцене нет выделенных токенов"
+      },
+      "overlay": {
+        "minimize": "Свернуть",
+        "hide": "Скрыть",
+        "waiting": "Ожидание броска",
+        "rolling": "Бросок",
+        "rollNow": "Бросить",
+        "rollAdv": "Бросить с преимуществом",
+        "rollDis": "Бросить с помехой",
+        "reroll": "Перебросить",
+        "rollNpcs": "Бросить за NPC",
+        "revealDc": "Раскрыть сложность",
+        "hiddenForPlayers": "Скрыто от игроков",
+        "awaitingReveal": "Ожидание вердикта мастера",
+        "finish": "Завершить",
+        "continue": "Продолжить",
+        "cancel": "Отменить",
+        "ruleThreshold": "От {count} успехов",
+        "difficultyClass": "Сложность",
+        "clickDieToRoll": "Нажмите на куб",
+        "normal": "Обычный",
+        "advantageShort": "Преимущество",
+        "disadvantageShort": "Помеха",
+        "bonuses": "Бонусы",
+        "critSuccess": "Критический успех",
+        "critFailure": "Критический провал",
+        "naturalRoll": "На кубе {value}",
+        "bonusAbility": "Характеристика",
+        "bonusProficiency": "Умение",
+        "bonusExpertise": "Экспертность",
+        "bonusModifier": "Модификатор",
+        "bonusMisc": "Бонус"
+      },
+      "boosts": {
+        "heroicInspiration": "Героическое вдохновение",
+        "bardicInspiration": "Бардовское вдохновение"
+      },
+      "chat": {
+        "notRolled": "Нет броска",
+        "average": "Среднее {value}",
+        "tally": "Успехи {success} из {total}"
+      },
+      "settings": {
+        "menuName": "Кинематографические броски",
+        "menuLabel": "Настроить",
+        "menuHint": "Настройка звуков и правил критических успехов для кинематографических бросков",
+        "menuTitle": "Кинематографические броски",
+        "sectionGeneral": "Основные",
+        "soundName": "Звуки эпических бросков",
+        "soundHint": "Воспроизводить звуковые эффекты при запуске, бросках и завершении эпических проверок.",
+        "allowCritsName": "Критические успехи и провалы в эпических бросках",
+        "allowCritsHint": "Считать натуральные 20 и 1 критическим успехом и критическим провалом на проверках характеристик, навыков и испытаниях. По умолчанию выключено по правилам D&D 5e."
+      },
+      "keybindings": {
+        "openName": "Открыть окно эпического броска",
+        "openHint": "Открывает окно настройки эпического броска для мастера."
+      },
+      "errors": {
+        "gmOnly": "Запускать эпические броски может только мастер",
+        "noOptions": "Выберите хотя бы одну проверку",
+        "noParticipants": "Добавьте хотя бы одного участника",
+        "needBothSides": "Для состязания нужны участники с обеих сторон"
+      }
+    },
+    "Cursors": {
+      "MenuName": "Курсор интерфейса",
+      "MenuLabel": "Выбрать курсор",
+      "MenuHint": "Выбор набора курсоров, размера и настройка отдельных иконок",
+      "Title": "Выбор курсора",
+      "ThemeSystem": "Стандартный",
+      "ThemeSystemDesc": "Системный курсор без замены",
+      "ThemeGauntlet": "Латная перчатка",
+      "ThemeGauntletDesc": "Стальная перчатка с латунью в духе WoW",
+      "SizeLabel": "Размер курсора",
+      "SizeReset": "Сбросить размер",
+      "CustomizeTitle": "Настройка отдельных иконок",
+      "GroupInterface": "Интерфейс",
+      "SlotDefault": "Обычный указатель",
+      "SlotPointer": "Наведение на кнопку",
+      "SlotGrab": "Захват предмета",
+      "SlotGrabDown": "Удержание предмета",
+      "SlotText": "Текстовое поле",
+      "ChooseIcon": "Выбрать иконку",
+      "ResetSlot": "Сбросить иконку",
+      "ResetAllIcons": "Сбросить все иконки",
+      "Apply": "Применить"
+    }
+  }
+}
