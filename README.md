@@ -34,10 +34,17 @@ Elevated tokens scale with height, cast ground shadows, shift with 360° 2.5D pa
 - **Door peeking & two-way doors**: smoothly crack animated doors open or shut with the mouse wheel over the door icon (hold `Alt` for fine steps), and swing doors open to either side (`Click` / `Shift+Click`). Door leaves dynamically block light, vision, sound, and movement in real time as they swing.
 - **Immersive lighting & vision**: peripheral vision profiles tuned by creature type, outdoor light spill, and GM Token-Eye vision preview.
 
+### Player Portraits & Request Queue
+
+On-screen player avatars with voice activity glow, speaking animation, health overlays, mute/AFK badges, quick context actions, an optional ping/FPS readout, and a raised-hand player request queue with interactive chat cards (`Normal` and `Urgent`).
+
+![Player Portrait Panel & Request Queue](screenshots/player-portraits.webp)
+
+![Portrait Panel Settings](screenshots/player-portraits-settings.webp)
+
 ### Time Dilation, Cursors & Table Tools
 - **Global time dilation (`showstopper.time`)**: real-time slow-mo, freeze, or speed-up across tokens, particles, blood, doors, and audio, with per-token time-stop immunity (`ignoreTokens`).
 - **Custom cursors**: built-in cursor switcher with size scaling and per-state icon overrides for UI and canvas interactions.
-- **Player portrait panel**: on-screen player avatars with voice activity, mute/AFK badges, raised-hand player request queue, quick context actions, and an optional ping/FPS readout.
 - **Smooth camera, scroll & drag preview**: unified smooth camera pan and cursor-anchored zoom, smooth scrolling in Foundry windows, and grid-snapped actor drag previews (`Shift` to ignore the grid, `Alt` for a ghost preview).
 - **Vignettes & inventory toasts**: screen-edge vignettes for low HP, conditions, and heal/damage flashes, plus item gain/loss toasts and rarity highlights on sheets and tooltips.
 
@@ -51,7 +58,7 @@ Tracks both session (with automatic 6-hour session rotation) and all-time stats:
 
 ![Showstopper Plus Finisher Picker & Finisher](screenshots/plus-finisher-demo.webp)
 
-[Showstopper Plus](https://boosty.to/sweetyhake) is an optional paid expansion pack built on top of the free Showstopper framework:
+[Showstopper Plus](https://www.patreon.com/c/SweetyHake) is an optional paid expansion pack built on top of the free Showstopper framework:
 
 - **56 cinematic scenes**: 11 character introductions, 3 openings, 6 endings (including Roll Statistics awards), and **36 weapon and elemental finishers**.
 - **Interactive finisher picker & auto-finishers**: on-screen finisher selector before lethal damage with live token previews, smart auto-finisher modes, and persistent battle damage.
@@ -84,6 +91,6 @@ Available in English (`en`) and Russian (`ru`).
 
 ## License
 
-Made by [SweetyHake](https://github.com/SweetyHake) · [Boosty](https://boosty.to/sweetyhake) · [Issues](https://github.com/SweetyHake/Showstopper/issues) · [Wiki](https://github.com/SweetyHake/Showstopper/wiki)
+Made by [SweetyHake](https://github.com/SweetyHake) · [Patreon](https://www.patreon.com/c/SweetyHake) · [Issues](https://github.com/SweetyHake/Showstopper/issues) · [Wiki](https://github.com/SweetyHake/Showstopper/wiki)
 
 Proprietary personal-use license (All Rights Reserved). See [LICENSE](LICENSE).
