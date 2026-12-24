@@ -54,17 +54,6 @@ On-screen player avatars with voice activity glow, speaking animation, health ov
 
 Tracks both session (with automatic 6-hour session rotation) and all-time stats: overview tables, per-character breakdowns for combat, survival, weapons, spells, and damage types, plus a searchable recent rolls feed with player filtering and chat export.
 
-## Showstopper Plus
-
-![Showstopper Plus Finisher Picker & Finisher](screenshots/plus-finisher-demo.webp)
-
-[Showstopper Plus](https://www.patreon.com/c/SweetyHake) is an optional paid expansion pack built on top of the free Showstopper framework:
-
-- **56 cinematic scenes**: 11 character introductions, 3 openings, 6 endings (including Roll Statistics awards), and **36 weapon and elemental finishers**.
-- **Interactive finisher picker & auto-finishers**: on-screen finisher selector before lethal damage with live token previews, smart auto-finisher modes, and persistent battle damage.
-- **Epic Rolls**: Baldur's Gate 3-inspired overlay for solo, group, and contested checks and saving throws.
-- **Canvas physics & weather**: Dynamic Items on tokens with collisions, Tile Slicer and destructible combat props, interactive tiles, Snow weather with 3D drift sculpting, boss special effects, and additional cursor sets.
-
 ## Extensibility & API
 
 If you want to hook into the module or register your own cut-ins (`introductions`, `openings`, `endings`, `finishers`), blood splatters, time dilation, cursors, cinematic bars, or vignettes, the public API is exposed on `globalThis.showstopper` and `game.modules.get('showstopper').api`.
