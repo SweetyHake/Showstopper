@@ -15,6 +15,8 @@ When an attack narrowly misses, **Close-Dodge** triggers brief slow-motion evasi
 
 The blood system adds directional hit splatters, collateral splashes onto nearby tokens, death pools, footprints, creature-type blood colors, and bloodied token overlays (including motion tracking on animated video tokens). Stains dry over time or wash away in rain, and GMs get a canvas brush and eraser for manual trails.
 
+![Dynamic Blood System Demo](screenshots/blood-demo.webp)
+
 ### Movement Animations & 2.5D Elevation
 
 Tokens get grounded step bounce, jump arcs with dynamic ground shadows, crawling, swimming, climbing, burrowing effects, hovering flight animations, and landing impacts after a fall (each client can toggle animations individually).
@@ -30,7 +32,7 @@ Elevated tokens scale with height, cast ground shadows, shift with 360° 2.5D pa
 ![Smart Door Peeking & Real-Time Door Lighting](screenshots/doors-peek-demo.webp)
 
 - **Door peeking & two-way doors**: smoothly crack animated doors open or shut with the mouse wheel over the door icon (hold `Alt` for fine steps), and swing doors open to either side (`Click` / `Shift+Click`). Door leaves dynamically block light, vision, sound, and movement in real time as they swing.
-- **Immersive lighting & vision**: soft photometric light falloff, soft vision borders, peripheral vision profiles tuned by creature type, outdoor light spill, and GM Token-Eye vision preview.
+- **Immersive lighting & vision**: peripheral vision profiles tuned by creature type, outdoor light spill, and GM Token-Eye vision preview.
 
 ### Time Dilation, Cursors & Table Tools
 - **Global time dilation (`showstopper.time`)**: real-time slow-mo, freeze, or speed-up across tokens, particles, blood, doors, and audio, with per-token time-stop immunity (`ignoreTokens`).
@@ -51,7 +53,7 @@ Tracks both session (with automatic 6-hour session rotation) and all-time stats:
 
 [Showstopper Plus](https://boosty.to/sweetyhake) is an optional paid expansion pack built on top of the free Showstopper framework:
 
-- **58 cinematic scenes**: 11 character introductions, 4 openings, 7 endings (including Roll Statistics awards), and **36 weapon and elemental finishers**.
+- **56 cinematic scenes**: 11 character introductions, 3 openings, 6 endings (including Roll Statistics awards), and **36 weapon and elemental finishers**.
 - **Interactive finisher picker & auto-finishers**: on-screen finisher selector before lethal damage with live token previews, smart auto-finisher modes, and persistent battle damage.
 - **Epic Rolls**: Baldur's Gate 3-inspired overlay for solo, group, and contested checks and saving throws.
 - **Canvas physics & weather**: Dynamic Items on tokens with collisions, Tile Slicer and destructible combat props, interactive tiles, Snow weather with 3D drift sculpting, boss special effects, and additional cursor sets.
