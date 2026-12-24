@@ -1466,6 +1466,7 @@ function refreshAffectedPerception(levels, dirtyBounds, doc, { includeSounds = f
     let needPriorityLights = false;
     let lightsUpdated = false;
     let needVision = false;
+    const animatedLightsToResync = [];
     if (affectsLight && anyVisible) {
         // Check darkness sources first (they generate priority edges)
         if (canvas.effects.darknessSources) {
@@ -1478,6 +1479,9 @@ function refreshAffectedPerception(levels, dirtyBounds, doc, { includeSounds = f
                 if (!dirtyBounds || circleIntersectsBounds(ds.x, ds.y, ds.radius, dirtyBounds)) {
                     invalidateSourceShape(ds);
                     needPriorityLights = true;
+                    if (ds.data?.animation?.type && typeof ds.animate === "function") {
+                        animatedLightsToResync.push(ds);
+                    }
                 }
             }
         }
@@ -1497,6 +1501,9 @@ function refreshAffectedPerception(levels, dirtyBounds, doc, { includeSounds = f
                 if (dirtyBounds && !circleIntersectsBounds(ls.x, ls.y, r, dirtyBounds))
                     continue;
                 invalidateSourceShape(ls);
+                if (ls.data?.animation?.type && typeof ls.animate === "function") {
+                    animatedLightsToResync.push(ls);
+                }
                 if ((ls.priority ?? 0) > 0) {
                     needPriorityLights = true;
                 }
@@ -1547,6 +1554,15 @@ function refreshAffectedPerception(levels, dirtyBounds, doc, { includeSounds = f
     // meshes render in the exact same frame with zero lag.
     if (immediate && typeof canvas.perception.applyRenderFlags === "function") {
         canvas.perception.applyRenderFlags();
+        // ls.refresh() resets animated shader uniforms (e.g. torch `ratio`) back to static base values.
+        // Since onTickerFrame runs after #animateSources, immediately resync uniforms with dt=0 so lighting never jitters.
+        for (const src of animatedLightsToResync) {
+            try {
+                if (src.active)
+                    src.animate(0);
+            }
+            catch { }
+        }
     }
 }
 /* ─── Door Lifecycle & Animation Tracking ─── */
@@ -2129,14 +2145,16 @@ function testOpenLeavesVisibility(doorControl) {
         const doorLevels = doc.levels;
         let anyInRange = false;
         for (const vs of visionSources) {
-            if (!vs?.hasActiveLayer || vs.isBlinded)
+            if ((!vs?.active && !vs?.hasActiveLayer) || vs.isBlinded)
                 continue;
-            if (doorLevels && vs.level !== undefined && typeof doorLevels.has === "function" && !doorLevels.has(vs.level)) {
+            const vsLevelId = getSourceLevelId(vs);
+            if (doorLevels?.size && vsLevelId && typeof doorLevels.has === "function" && !doorLevels.has(vsLevelId)) {
                 continue;
             }
             const rSight = Number(vs.radius) || 0;
             const rLight = Number(vs.lightRadius) || 0;
-            const maxR = Math.max(rSight, rLight);
+            const rLos = Number(vs.los?.config?.radius) || 0;
+            const maxR = Math.max(rSight, rLight, rLos);
             if (!Number.isFinite(maxR)) {
                 anyInRange = true;
                 break;
@@ -2161,10 +2179,10 @@ function testOpenLeavesVisibility(doorControl) {
         const len = Math.hypot(dx, dy);
         if (len < 0.5)
             continue;
-        const nx = (-dy / len) * 3;
-        const ny = (dx / len) * 3;
+        const nx = (-dy / len) * 4;
+        const ny = (dx / len) * 4;
         // Sample near hinge, middle, and handle/tip on both sides of the leaf
-        for (const t of [0.2, 0.5, 0.85]) {
+        for (const t of [0.15, 0.5, 0.85]) {
             const px = s.ax + dx * t;
             const py = s.ay + dy * t;
             points.push({ x: px + nx, y: py + ny }, { x: px - nx, y: py - ny });

@@ -391,7 +391,10 @@ export function canBakeCorpseHoles(token) {
         return false;
     if (canvas && canvas.ready === false)
         return false;
-    if (token.renderFlags?.has?.('refreshMesh'))
+    if (token.renderFlags?.has?.('refreshMesh')
+        || token.renderFlags?.has?.('refreshShader')
+        || token.renderFlags?.has?.('refreshSize')
+        || token.renderFlags?.has?.('refreshRingVisuals'))
         return false;
     const renderer = canvas?.app?.renderer;
     if (typeof renderer?.render !== 'function')
@@ -401,7 +404,14 @@ export function canBakeCorpseHoles(token) {
     if (hasUnrelatedFilters(mesh))
         return false;
     const existingBaked = _bakedStates.get(token);
-    const baseTexObj = (existingBaked && mesh.texture === existingBaked.rt)
+    const isCurrentlyBaked = Boolean(existingBaked && mesh.texture === existingBaked.rt);
+    // Never bake a Dynamic Token Ring mesh before `_refreshShader` has switched it to the ring shader
+    // (e.g. during `drawToken`, which fires BEFORE Foundry applies `renderFlags.set({ refresh: true })`).
+    const ringShaderCls = globalThis.CONFIG?.Token?.ring?.shaderClass;
+    if (token.hasDynamicRing && ringShaderCls && !isCurrentlyBaked && mesh.shader?.constructor !== ringShaderCls) {
+        return false;
+    }
+    const baseTexObj = isCurrentlyBaked
         ? existingBaked.origTexture
         : mesh.texture;
     if (!baseTexObj || baseTexObj.destroyed)
@@ -437,6 +447,10 @@ function computeBakeSignature(token, dmg, origTex, sx, sy) {
         ring?.colors?.ring ?? null,
         ring?.colors?.background ?? null,
         ring?.effects ?? null,
+        Number(ring?.subject?.scale) || 1,
+        doc?.texture?.fit ?? null,
+        Number(doc?.texture?.scaleX) || 1,
+        Number(doc?.texture?.scaleY) || 1,
         Math.round(dims.w * 10),
         Math.round(dims.h * 10),
         Math.round(sx * 10000),
@@ -461,6 +475,18 @@ function applyBakedToMesh(mesh, baked) {
     if (PBSS && typeof mesh.setShaderClass === 'function' && mesh.shader?.constructor !== PBSS) {
         try {
             mesh.setShaderClass(PBSS);
+        }
+        catch { /* noop */ }
+    }
+    if ('paddingX' in mesh && mesh.paddingX !== 0) {
+        try {
+            mesh.paddingX = 0;
+        }
+        catch { /* noop */ }
+    }
+    if ('paddingY' in mesh && mesh.paddingY !== 0) {
+        try {
+            mesh.paddingY = 0;
         }
         catch { /* noop */ }
     }
@@ -491,6 +517,18 @@ function restoreBakedMesh(token, baked, requestMeshRefresh) {
         }
         if (mesh.texture === baked.rt && baked.origTexture && !baked.origTexture.destroyed) {
             mesh.texture = baked.origTexture;
+        }
+        if ('paddingX' in mesh) {
+            try {
+                mesh.paddingX = baked.origPaddingX;
+            }
+            catch { /* noop */ }
+        }
+        if ('paddingY' in mesh) {
+            try {
+                mesh.paddingY = baked.origPaddingY;
+            }
+            catch { /* noop */ }
         }
         if (mesh.anchor?.set) {
             mesh.anchor.set(baked.origAnchorX, baked.origAnchorY);
@@ -531,6 +569,18 @@ function bakeTokenCorpseHoles(token, dmg) {
     if (existing) {
         _bakedStates.delete(token);
         restoreBakedMesh(token, existing, false);
+        if (typeof token._refreshMeshSizeAndScale === 'function') {
+            try {
+                token._refreshMeshSizeAndScale();
+            }
+            catch { /* noop */ }
+        }
+        if (token.hasDynamicRing && typeof token.ring?.configureVisuals === 'function') {
+            try {
+                token.ring.configureVisuals();
+            }
+            catch { /* noop */ }
+        }
     }
     // Remove any tracked live filter while we bake cleanly
     const liveFilter = _activeFilters.get(token);
@@ -550,6 +600,8 @@ function bakeTokenCorpseHoles(token, dmg) {
     const origScaleY = Number(mesh.scale?.y) || 1;
     const origAnchorX = Number(mesh.anchor?.x ?? 0.5);
     const origAnchorY = Number(mesh.anchor?.y ?? 0.5);
+    const origPaddingX = Math.max(0, Number(mesh.paddingX) || 0);
+    const origPaddingY = Math.max(0, Number(mesh.paddingY) || 0);
     // Measure unrotated local bounds in world px (including Dynamic Token Ring pop-out)
     const dims = getTokenCorpseDimensions(token);
     let maxAbsX = dims.w * 0.55;
@@ -660,6 +712,8 @@ function bakeTokenCorpseHoles(token, dmg) {
         origScaleY,
         origAnchorX,
         origAnchorY,
+        origPaddingX,
+        origPaddingY,
         meshRef: mesh
     };
     _bakedStates.set(token, baked);
@@ -721,13 +775,13 @@ function actorCacheKey(actor) {
  * Removes and destroys any baked corpse RenderTexture or live `CorpseHolesFilter`
  * from `token.mesh` (preserving unrelated filters attached by Foundry core or other modules).
  */
-export function detachTokenCorpseHoles(token) {
+export function detachTokenCorpseHoles(token, requestMeshRefresh = true) {
     if (!token)
         return;
     const baked = _bakedStates.get(token);
     if (baked) {
         _bakedStates.delete(token);
-        restoreBakedMesh(token, baked, true);
+        restoreBakedMesh(token, baked, requestMeshRefresh);
     }
     const filter = _activeFilters.get(token);
     _activeFilters.delete(token);
@@ -903,10 +957,36 @@ export function registerCorpseHolesHooks() {
         return;
     _hooksRegistered = true;
     Hooks.on('canvasReady', () => syncAllSceneCorpseHoles());
-    Hooks.on('drawToken', (token) => syncTokenCorpseHoles(token));
-    Hooks.on('refreshToken', (token) => {
-        if (!token || token.isPreview)
+    // `drawToken` fires inside `PlaceableObject#draw()` BEFORE `renderFlags.set({ refresh: true })`,
+    // while `token.mesh` still has default unresized scale and `PrimaryBaseSamplerShader` instead of
+    // `TokenRingSamplerShader`. Only clear stale state from a previous draw here; the immediate
+    // post-draw `refreshToken` performs the bake once mesh size, shader, and ring visuals are ready.
+    Hooks.on('drawToken', (token) => {
+        if (!token)
             return;
+        if (_bakedStates.has(token) || _activeFilters.has(token)) {
+            detachTokenCorpseHoles(token, false);
+        }
+    });
+    Hooks.on('refreshToken', (token, flags) => {
+        if (!token || token.destroyed)
+            return;
+        const dmg = readCorpseDamage(token.document);
+        if (!dmg) {
+            if (_activeFilters.has(token) || _bakedStates.has(token))
+                detachTokenCorpseHoles(token);
+            return;
+        }
+        const existing = _bakedStates.get(token);
+        if (existing && existing.rt && !existing.rt.destroyed && existing.meshRef === token.mesh) {
+            const meshChanged = !flags || Boolean(flags.refreshMesh || flags.refreshSize || flags.refreshShader || flags.refreshRingVisuals);
+            const PBSS = foundry?.canvas?.rendering?.shaders?.PrimaryBaseSamplerShader;
+            if (!meshChanged
+                && token.mesh?.texture === existing.rt
+                && (!PBSS || token.mesh?.shader?.constructor === PBSS)) {
+                return;
+            }
+        }
         syncTokenCorpseHoles(token);
     });
     Hooks.on('updateToken', (doc, changed) => {
@@ -917,11 +997,11 @@ export function registerCorpseHolesHooks() {
         if (token)
             syncTokenCorpseHoles(token);
     });
-    Hooks.on('destroyToken', (token) => detachTokenCorpseHoles(token));
+    Hooks.on('destroyToken', (token) => detachTokenCorpseHoles(token, false));
     Hooks.on('deleteToken', (doc) => {
         const token = doc?.object ?? canvas?.tokens?.get?.(doc?.id);
         if (token)
-            detachTokenCorpseHoles(token);
+            detachTokenCorpseHoles(token, false);
     });
     Hooks.on('canvasTearDown', () => teardownCorpseHoles());
     // Automatically restore corpse tokens when a downed creature is healed above 0 HP (GM only)

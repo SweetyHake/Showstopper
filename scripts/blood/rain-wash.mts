@@ -24,7 +24,7 @@ import { MODULE_ID } from '../config.mjs';
 import { STAIN } from './stains.mjs';
 import { isPointUnderCover, currentLevelId, elevationMatches } from './elevation.mjs';
 import { bloodZoneModeAt, isBloodZoneWriter } from './zones.mjs';
-import { getTokenBlood, reduceTokenBlood } from './bloodied.mjs';
+import { getTokenBlood, reduceTokenBlood, reduceTokensBloodBatch } from './bloodied.mjs';
 import {
   clamp,
   elevOf,
@@ -35,6 +35,7 @@ import {
 } from './util.mjs';
 
 const LIVE_TICK_MS = 3000;
+const CLEAR_WEATHER_RECHECK_MS = 12000; // throttle full weather polls when sky is clear (hooks still invalidate immediately)
 const LIVE_MAX_DT_SEC = 10;          // cap real-time step after tab sleep / lag spike
 const LIVE_FLOOR_ALPHA_PER_SEC = 0.011; // ~70s for a standard 0.85 splat in normal rain
 const LIVE_TOKEN_PER_SEC = 0.015;       // ~67s for a full 1.0 token blood coat in normal rain
@@ -110,6 +111,7 @@ export class RainWashEngine {
   declare _regionCache: { shelters: any[]; rainRegions: any[] } | null;
   declare _regionCacheScene: any;
   declare _regionCacheRegions: any;
+  declare _weatherCache: { scene: any; info: any; at: number } | null;
 
   constructor(getStore: () => any, { onTokenWashed = null }: { onTokenWashed?: ((tokenId: string) => void) | null } = {}) {
     this.getStore = getStore;
@@ -123,6 +125,7 @@ export class RainWashEngine {
     this._regionCache = null;
     this._regionCacheScene = null;
     this._regionCacheRegions = null;
+    this._weatherCache = null;
   }
 
   register(): void {
@@ -180,11 +183,13 @@ export class RainWashEngine {
     this._regionCache = null;
     this._regionCacheScene = null;
     this._regionCacheRegions = null;
+    this._weatherCache = null;
   }
 
   _onWeatherChanged(): void {
     this._invalidateRegions();
     const w = sceneWeatherInfo(canvas?.scene);
+    this._weatherCache = canvas?.scene ? { scene: canvas.scene, info: w, at: Date.now() } : null;
     if (!w.rain) {
       this._worldBudgetSec = 0;
       this._lastLiveAt = Date.now();
@@ -281,7 +286,13 @@ export class RainWashEngine {
     if (!isBloodZoneWriter() || !_rainWashEnabled()) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
-    const weather = sceneWeatherInfo(canvas.scene);
+    const cached = this._weatherCache;
+    let weather: any;
+    if (cached && cached.scene === canvas.scene && !cached.info?.rain && (now - cached.at) < CLEAR_WEATHER_RECHECK_MS) {
+      return;
+    }
+    weather = sceneWeatherInfo(canvas.scene);
+    this._weatherCache = { scene: canvas.scene, info: weather, at: now };
     if (!weather.rain) return;
 
     const dtSec = clamp((now - prev) / 1000, 0.5, LIVE_MAX_DT_SEC);
@@ -430,7 +441,7 @@ export class RainWashEngine {
     try {
       const grid = canvas?.grid?.size ?? 100;
       const seenCarriers = new Set<string>();
-      const ops: Promise<any>[] = [];
+      const batch: Array<{ token: any; delta: number }> = [];
 
       for (const token of placeables) {
         const doc = token?.document;
@@ -465,12 +476,11 @@ export class RainWashEngine {
 
         const delta = baseTokenDelta * intensity;
         if (!(delta > 0)) continue;
-        washed++;
-        ops.push(reduceTokenBlood(token, delta));
+        batch.push({ token, delta });
       }
 
-      if (ops.length) {
-        await Promise.allSettled(ops);
+      if (batch.length) {
+        washed = await reduceTokensBloodBatch(batch);
       }
     } finally {
       this._washingTokens = false;

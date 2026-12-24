@@ -152,12 +152,12 @@ export function initCursorsReady() {
         if (_readyBooted)
             maybeShowFirstRunCursorPicker();
     });
-    Hooks.callAll?.('showstopper.registerCursorSets', cursorsAPI);
-    preloadGlobalCursorThemes();
     const storedOverrides = getStoredCursorOverrides();
     const storedScale = getStoredCursorScale();
     setRuntimeCursorOverrides(storedOverrides);
     setRuntimeCursorScale(storedScale);
+    Hooks.callAll?.('showstopper.registerCursorSets', cursorsAPI);
+    preloadGlobalCursorThemes();
     void applyGlobalCursorTheme(getStoredCursorTheme(), storedOverrides, storedScale);
     Hooks.on?.('canvasReady', () => {
         rewriteCursorStylesheets();

@@ -438,60 +438,89 @@ export function createBrushHUD(ctx) {
   }
 
   /* ============ 4. State synchronization (refresh) ============ */
+  // Static localized labels & tooltips are applied once on mount instead of ~25 localize() calls per refresh
+  const titleStr = L('title');
+  const settingsTip = game.i18n.localize(`${MODULE_ID}.blood.settings.menuTitle`);
+  const closeTip = L('closeTip');
+  const bloodLabel = L('substance.blood');
+  const snowLabel = L('substance.snow');
+  const eraseLabel = L('erase');
+  const colorTip = L('color');
+  const noWashTip = L('noWash');
+  const snowSkirtLabel = L('snowSkirt');
+  const snowSkirtTip = L('snowSkirtTip');
+  const elevManualTip = L('elevManualTip');
+  const elevLabel = L('elevation');
+  const clearAllTip = L('clearAll');
+  const eraseOnlyMatFmt = L('eraseOnlyMat');
+  const eraseMatOnlyTip = L('eraseMatOnly');
+  const clearMatFmt = L('clearMaterialFmt');
+
+  root.setAttribute('aria-label', titleStr);
+  title.dataset.tooltip = titleStr;
+  gearBtn.setAttribute('aria-label', settingsTip);
+  gearBtn.dataset.tooltip = settingsTip;
+  closeBtn.setAttribute('aria-label', closeTip);
+  closeBtn.dataset.tooltip = closeTip;
+  modesRow.setAttribute('aria-label', titleStr);
+  bloodModeBtn.setAttribute('aria-label', bloodLabel);
+  bloodModeBtn.dataset.tooltip = bloodLabel;
+  snowModeBtn.setAttribute('aria-label', snowLabel);
+  snowModeBtn.dataset.tooltip = snowLabel;
+  eraseModeBtn.setAttribute('aria-label', eraseLabel);
+  eraseModeBtn.dataset.tooltip = eraseLabel;
+  snowTools.setAttribute('aria-label', snowLabel);
+  for (const btn of snowDepthBtns) {
+    const key = btn.dataset.snowKey;
+    btn.setAttribute('aria-label', L(`snowDepth.${key}`));
+    btn.dataset.tooltip = L(`snowDepthTip.${key}`);
+  }
+  for (const ctl of [sizeCtl, densityCtl, alphaCtl]) {
+    const lblText = L(ctl.labelKey);
+    ctl.lbl.setAttribute('aria-label', lblText);
+    ctl.lbl.dataset.tooltip = lblText;
+    ctl.range.setAttribute('aria-label', lblText);
+    ctl.num.setAttribute('aria-label', lblText);
+  }
+  colorPick.setAttribute('aria-label', colorTip);
+  colorPick.dataset.tooltip = colorTip;
+  noWashBtn.setAttribute('aria-label', noWashTip);
+  noWashBtn.dataset.tooltip = noWashTip;
+  snowSkirtBtn.setAttribute('aria-label', snowSkirtLabel);
+  snowSkirtBtn.dataset.tooltip = snowSkirtTip;
+  elevInputWrap.dataset.tooltip = elevManualTip;
+  elevInput.setAttribute('aria-label', elevLabel);
+  clearBtn.setAttribute('aria-label', clearAllTip);
+  clearBtn.dataset.tooltip = clearAllTip;
+
   const refresh = () => {
     const p = ctx.getParams();
     const mode = ctx.getMode();
     const isErase = mode === 'erase';
     const snowAvail = hasSnowAdapter();
     const isSnow = snowAvail && p.material === 2;
-    const subDef = SUBSTANCES.find(s => s.id === (isSnow ? 2 : 0)) ?? SUBSTANCES[0];
-    const subName = L(`substance.${subDef.key}`);
+    const subName = isSnow ? snowLabel : bloodLabel;
     const rgbHex = toRgbHex(p.color);
 
     root.classList.toggle('ss-blood-hud--erasing', isErase);
     root.classList.toggle('ss-blood-hud--collapsed', _hudCollapsed);
 
-    // Header localized labels & tooltips (icon-only drag badge)
-    const titleStr = L('title');
-    const settingsTip = game.i18n.localize(`${MODULE_ID}.blood.settings.menuTitle`);
-    const closeTip = L('closeTip');
-    root.setAttribute('aria-label', titleStr);
-    title.dataset.tooltip = titleStr;
-    gearBtn.setAttribute('aria-label', settingsTip);
-    gearBtn.dataset.tooltip = settingsTip;
-    closeBtn.setAttribute('aria-label', closeTip);
-    closeBtn.dataset.tooltip = closeTip;
-
     body.style.display = _hudCollapsed ? 'none' : '';
 
     // Mode toolbar: Blood | (Snow) | Eraser
-    modesRow.setAttribute('aria-label', titleStr);
-    const bloodLabel = L('substance.blood');
-    bloodModeBtn.setAttribute('aria-label', bloodLabel);
-    bloodModeBtn.dataset.tooltip = bloodLabel;
     bloodModeBtn.setAttribute('aria-pressed', String(!isErase && !isSnow));
 
     snowModeBtn.style.display = snowAvail ? '' : 'none';
-    const snowLabel = L('substance.snow');
-    snowModeBtn.setAttribute('aria-label', snowLabel);
-    snowModeBtn.dataset.tooltip = snowLabel;
     snowModeBtn.setAttribute('aria-pressed', String(!isErase && isSnow));
 
-    const eraseLabel = L('erase');
-    eraseModeBtn.setAttribute('aria-label', eraseLabel);
-    eraseModeBtn.dataset.tooltip = eraseLabel;
     eraseModeBtn.setAttribute('aria-pressed', String(isErase));
 
     // Contextual snow depth strip (Plus only: Auto +1 and layers 1..7)
     const showSnowDepth = snowAvail && !isErase && isSnow;
     snowToolsWrap.style.display = showSnowDepth ? '' : 'none';
-    snowTools.setAttribute('aria-label', snowLabel);
     const curDepth = clamp(Math.round(Number(p.snowDepth) || 0), 0, MAX_SNOW_LEVEL);
     for (const btn of snowDepthBtns) {
       const d = Number(btn.dataset.snowDepth);
-      const key = btn.dataset.snowKey;
-      btn.setAttribute('aria-label', L(`snowDepth.${key}`));
-      btn.dataset.tooltip = L(`snowDepthTip.${key}`);
       btn.setAttribute('aria-pressed', String(d === curDepth));
     }
 
@@ -504,11 +533,6 @@ export function createBrushHUD(ctx) {
     alphaCtl.num.disabled = isErase;
 
     for (const [ctl, rawVal] of [[sizeCtl, p.size], [densityCtl, p.density], [alphaCtl, p.alpha]] as any) {
-      const lblText = L(ctl.labelKey);
-      ctl.lbl.setAttribute('aria-label', lblText);
-      ctl.lbl.dataset.tooltip = lblText;
-      ctl.range.setAttribute('aria-label', lblText);
-      ctl.num.setAttribute('aria-label', lblText);
       const uiVal = ctl.toUI(rawVal);
       ctl.lastUi = uiVal;
       if (document.activeElement !== ctl.range) {
@@ -525,10 +549,7 @@ export function createBrushHUD(ctx) {
     bloodPalette.style.display = showBloodPalette ? '' : 'none';
     bloodPalette.classList.toggle('is-muted', isErase && !snowAvail);
 
-    const colorTip = L('color');
     colorPick.value = rgbHex;
-    colorPick.setAttribute('aria-label', colorTip);
-    colorPick.dataset.tooltip = colorTip;
 
     const curRgbLower = rgbHex.toLowerCase();
     for (const sw of swatchBtns) {
@@ -536,40 +557,29 @@ export function createBrushHUD(ctx) {
       sw.setAttribute('aria-pressed', String(!isErase && presetRgb === curRgbLower));
     }
 
-    const noWashTip = L('noWash');
-    noWashBtn.setAttribute('aria-label', noWashTip);
-    noWashBtn.dataset.tooltip = noWashTip;
     noWashBtn.setAttribute('aria-pressed', String(Boolean(p.noWash)));
 
     snowSkirtBtn.style.display = (snowAvail && isSnow && !isErase) ? '' : 'none';
     const skirtApplicable = curDepth === 0 || curDepth >= 3;
-    snowSkirtBtn.setAttribute('aria-label', L('snowSkirt'));
-    snowSkirtBtn.dataset.tooltip = L('snowSkirtTip');
     snowSkirtBtn.setAttribute('aria-pressed', String(Boolean(p.snowSkirt) && skirtApplicable));
     snowSkirtBtn.classList.toggle('is-muted', !skirtApplicable);
 
     eraseMatBtn.style.display = (isErase && snowAvail) ? '' : 'none';
-    const eraseMatLabel = L('eraseOnlyMat').replace('{material}', subName);
+    const eraseMatLabel = eraseOnlyMatFmt.replace('{material}', subName);
     eraseMatBtn.setAttribute('aria-label', eraseMatLabel);
-    eraseMatBtn.dataset.tooltip = `${eraseMatLabel}, ${L('eraseMatOnly')}`;
+    eraseMatBtn.dataset.tooltip = `${eraseMatLabel}, ${eraseMatOnlyTip}`;
     eraseMatBtn.setAttribute('aria-pressed', String(Boolean(p.eraseMatOnly)));
 
     // Bottom bar right controls
-    elevInputWrap.dataset.tooltip = L('elevManualTip');
     elevInputWrap.classList.toggle('active', p.elev !== 0);
-    elevInput.setAttribute('aria-label', L('elevation'));
     if (document.activeElement !== elevInput) {
       elevInput.value = String(p.elev);
     }
 
     clearMatBtn.style.display = snowAvail ? '' : 'none';
-    const clearMatTip = L('clearMaterialFmt').replace('{material}', subName);
+    const clearMatTip = clearMatFmt.replace('{material}', subName);
     clearMatBtn.setAttribute('aria-label', clearMatTip);
     clearMatBtn.dataset.tooltip = clearMatTip;
-
-    const clearAllTip = L('clearAll');
-    clearBtn.setAttribute('aria-label', clearAllTip);
-    clearBtn.dataset.tooltip = clearAllTip;
 
     root.style.display = '';
   };

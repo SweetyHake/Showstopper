@@ -2239,6 +2239,9 @@ let _wasdRepeatTimer = null;
 let _wasdFirstStepTimer = null;
 let _lastWasdDispatchMs = 0;
 let _wasdMoveManyInFlight = false;
+let _wasdRecentMoveRttMs = 0;
+let _wasdLastMoveRttAtMs = 0;
+let _wasdPendingTapDirs = null;
 let _coreMoveKeybindsPatched = false;
 const DEFAULT_MOVE_KEY_CODES = new Set([
     'KeyW', 'KeyA', 'KeyS', 'KeyD',
@@ -2353,6 +2356,7 @@ function _stopWasdRepeatPump() {
         clearTimeout(_wasdFirstStepTimer);
         _wasdFirstStepTimer = null;
     }
+    _wasdPendingTapDirs = null;
 }
 function _hasActiveRegionFloorTransition(region) {
     const behaviors = region?.behaviors;
@@ -2409,14 +2413,19 @@ function _isTokenBlockedByRegionTransition(tok) {
 /**
  * Compute adaptive segment progress threshold `readyU` at which the next held-WASD step
  * should be dispatched so it arrives and chains into `context.chain` right before `u = 1`
- * without inter-cell pauses (accounting for network RTT and token movement speed).
+ * without inter-cell pauses (accounting for real server `moveMany` RTT, network latency, and token speed).
  */
 function _getWasdReadyThresholdU(durMs) {
     const dur = Math.max(80, Number(durMs) || 310);
     const avgLatency = Math.max(0, Number(globalThis.game?.time?.averageLatency) || 0);
-    const rttMs = avgLatency * 2;
-    const leadMs = Math.max(95, Math.min(dur * 0.52, rttMs + 80));
-    return Math.max(0.45, Math.min(0.75, 1 - leadMs / dur));
+    const netRttMs = avgLatency * 2;
+    const now = nowWallMs();
+    if (_wasdRecentMoveRttMs > 0 && (now - _wasdLastMoveRttAtMs) > 10000) {
+        _wasdRecentMoveRttMs = 0;
+    }
+    const effectiveRtt = Math.max(netRttMs, _wasdRecentMoveRttMs);
+    const leadMs = Math.max(95, Math.min(dur * 0.85, effectiveRtt + 55));
+    return Math.max(0.15, Math.min(0.75, 1 - leadMs / dur));
 }
 /**
  * Check whether a token is ready to accept the next WASD step:
@@ -2467,8 +2476,14 @@ function _isTokenReadyForNextWasdStep(tok, isExplicitTap = false) {
  * Dispatch a single movement step for controlled tokens along the currently held WASD direction vector.
  */
 function _dispatchWasdStepNow(explicitDirs, isExplicitTap = false) {
-    if (_wasdMoveManyInFlight && !isExplicitTap)
+    if (_wasdMoveManyInFlight) {
+        // Never fire overlapping moveMany calls before server ack updates doc.x/y (avoids Foundry v14
+        // "does not match the origin" rejection); queue explicit taps to flush immediately on completion.
+        if (isExplicitTap) {
+            _wasdPendingTapDirs = Array.isArray(explicitDirs) && explicitDirs.length ? [...explicitDirs] : [];
+        }
         return false;
+    }
     try {
         const g = globalThis.game;
         const c = globalThis.canvas;
@@ -2523,8 +2538,9 @@ function _dispatchWasdStepNow(explicitDirs, isExplicitTap = false) {
                 stepDur = dur;
         }
         // Minimal debounce for explicit taps (55 ms), or adaptive threshold matching `_getWasdReadyThresholdU` for held auto-repeat
-        const adaptiveMin = Math.round(stepDur * Math.max(0.35, _getWasdReadyThresholdU(stepDur) - 0.12));
-        const minInterval = isExplicitTap ? 55 : Math.max(70, adaptiveMin);
+        const readyU = _getWasdReadyThresholdU(stepDur);
+        const adaptiveMin = Math.round(stepDur * Math.max(0.15, readyU - 0.12));
+        const minInterval = isExplicitTap ? 55 : Math.max(50, adaptiveMin);
         if (_lastWasdDispatchMs > 0 && (now - _lastWasdDispatchMs) < minInterval)
             return false;
         if (isExplicitTap) {
@@ -2555,12 +2571,30 @@ function _dispatchWasdStepNow(explicitDirs, isExplicitTap = false) {
                 moveKeys.delete?.('down');
         }
         const isShift = Boolean(g?.keyboard?.isModifierActive?.('Shift'));
+        const dispatchStartMs = nowWallMs();
         _lastWasdDispatchMs = now;
         _wasdMoveManyInFlight = true;
         Promise.resolve(layer.moveMany({ dx, dy, dz: 0, rotate: isShift }))
             .catch(() => { })
             .finally(() => {
+            const sampleRtt = Math.max(0, nowWallMs() - dispatchStartMs);
+            if (sampleRtt >= 10 && sampleRtt <= 1200) {
+                _wasdRecentMoveRttMs = _wasdRecentMoveRttMs <= 0
+                    ? sampleRtt
+                    : (sampleRtt > _wasdRecentMoveRttMs
+                        ? Math.max(_wasdRecentMoveRttMs * 0.5 + sampleRtt * 0.5, sampleRtt * 0.85)
+                        : _wasdRecentMoveRttMs * 0.7 + sampleRtt * 0.3);
+                _wasdLastMoveRttAtMs = nowWallMs();
+            }
             _wasdMoveManyInFlight = false;
+            const queuedDirs = _wasdPendingTapDirs;
+            _wasdPendingTapDirs = null;
+            if (queuedDirs !== null) {
+                setTimeout(() => _dispatchWasdStepNow(queuedDirs.length ? queuedDirs : undefined, true), 0);
+            }
+            else if (isMoveKeyHeld()) {
+                setTimeout(() => _dispatchWasdStepNow(), 0);
+            }
         });
         return true;
     }
@@ -7693,18 +7727,28 @@ export function syncTokenFlyHover(token, changed, options) {
     const isExplicitFallOpt = options?.fall === true || dndFallDist > 0 || isFallActionName(options?.action);
     const elevDrop = Math.max(0, prevElev - curElev);
     const elevGain = Math.max(0, curElev - prevElev);
-    const hasLandingSurface = _isSupportedAtElevation(token, curElev, undefined, undefined, curLevel);
+    let _landingSurfaceResolved = false;
+    let _landingSurfaceVal = false;
+    const getHasLandingSurface = () => {
+        if (!_landingSurfaceResolved) {
+            _landingSurfaceVal = _isSupportedAtElevation(token, curElev, undefined, undefined, curLevel);
+            _landingSurfaceResolved = true;
+        }
+        return _landingSurfaceVal;
+    };
     const activePlungeAtTarget = Boolean(token._ssFallPlunge &&
         Math.abs((Number(token._ssFallPlunge.toElevation) || 0) - curElev) <= 0.05);
     if (Number.isFinite(token._ssLandedPlungeElev)) {
-        if (!hasLandingSurface ||
+        if (!getHasLandingSurface() ||
             Math.abs(curElev - Number(token._ssLandedPlungeElev)) > 0.05 ||
             elevGain > 0.5 ||
             (!activePlungeAtTarget && elevDrop > 0.5)) {
             token._ssLandedPlungeElev = undefined;
         }
     }
-    const suppressStaleFalling = _isLandedPlungeSuppressed(token, curElev, hasLandingSurface);
+    const suppressStaleFalling = Number.isFinite(token._ssLandedPlungeElev)
+        ? _isLandedPlungeSuppressed(token, curElev, getHasLandingSurface())
+        : false;
     const justClearedLandedFalling = suppressStaleFalling && !isFallingLogical;
     if (justClearedLandedFalling) {
         token._ssLandedPlungeElev = undefined;
@@ -7739,8 +7783,8 @@ export function syncTokenFlyHover(token, changed, options) {
     //    - `Falling` status removed while already resting on a solid surface (`hasLandingSurface && wasFalling && !isFallingNow`).
     //    Suppressed while carried by a non-falling Rideable mount (height changes belong to the mount's RidingHeight sync).
     const shouldStartPlunge = !rideableMountSafe && fallAnimEnabled && !token._ssFallPlunge && hasTicker && ((isExplicitFallOpt && (elevDrop > 0.5 || dndFallDist > 0)) ||
-        (hasLandingSurface && elevDrop > 0.5 && (isFallingNow || wasFalling)) ||
-        (!token._ssActiveMoveAnim && !justClearedLandedFalling && hasLandingSurface && wasFalling && !isFallingNow && !_isLogicalTokenInFlyMode(token)));
+        ((elevDrop > 0.5 && (isFallingNow || wasFalling)) && getHasLandingSurface()) ||
+        (!token._ssActiveMoveAnim && !justClearedLandedFalling && wasFalling && !isFallingNow && getHasLandingSurface() && !_isLogicalTokenInFlyMode(token)));
     if (shouldStartPlunge) {
         token._ssActiveMoveAnim = false;
         const grid = globalThis.canvas?.grid?.size ?? 100;
@@ -7810,7 +7854,7 @@ export function syncTokenFlyHover(token, changed, options) {
         }
         token._ssAirJump = null;
         token._ssWasFalling = isFallingNow;
-        if (hasLandingSurface || isExplicitFallOpt) {
+        if (isExplicitFallOpt || getHasLandingSurface()) {
             token._ssLandedPlungeElev = toElevation;
         }
         token._ssVisualElevation = fromElevation;
@@ -7852,65 +7896,73 @@ export function syncTokenFlyHover(token, changed, options) {
     // 1b) Vertical upward jump into mid-air (`_ssAirJump`):
     //     triggers ONLY when jumping up off solid support (`wasSupportedAtOrigin`) while NOT already falling (`!isFallingLogical && !wasFalling`),
     //     leaving the token unsupported in mid-air (`!hasLandingSurface`) outside normal flight mode (`!logicalFlyAtTarget`), `climb`, or `changeLevel` regions.
-    const logicalFlyAtTarget = _isLogicalTokenInFlyMode(token, curElev, curLevel) && !_isTokenHiddenFromViewer(token);
-    const optActStr = typeof options?.action === 'string' ? options.action.trim() : '';
-    const docActStr = String(token.document?.movementAction ?? token.document?._source?.movementAction ?? '').trim();
-    const isTeleportOpt = _isTeleportOperation(options, undefined, token.document?.id) || Boolean(optActStr && TELEPORT_ACTION_RE.test(optActStr));
-    const isClimbOrStairs = options?.jump !== true && (levelChanged ||
-        isClimbActionName(optActStr || docActStr) ||
-        isBurrowActionName(optActStr || docActStr) ||
-        isSwimActionName(optActStr || docActStr) ||
-        isCrawlActionName(optActStr || docActStr) ||
-        isTokenProne(token) ||
-        isTokenInLevelChangeRegion(token));
-    const wasSupportedAtOrigin = _isSupportedAtElevation(token, prevElev, undefined, undefined, prevLevel);
-    const hasActiveGroundedJump = Boolean(token._ssAirJump?.startedGrounded) &&
-        (Number(token._ssAirJump?.elapsed) || 0) < (Number(token._ssAirJump?.durationMs) || 500) * AIR_JUMP_APEX_T;
-    const hasSameAirJumpTarget = Boolean(token._ssAirJump &&
-        (!changed || !('elevation' in changed) || Math.abs((Number(token._ssAirJump.toElevation) || 0) - curElev) <= 0.05));
-    // In-place vertical air-jump (`_ssAirJump`) is strictly for purely vertical steps (`distXY < 4`).
-    // Horizontal+vertical steps (e.g. holding `W` while pressing `E`) are animated by `attachJumpAnimationToContext`
-    // (`isJumpAnimationSegment`), even when `Hooks.on('updateToken')` fires before the chained `_prepareAnimation`.
-    let isHorizontalAnimatedStep = false;
-    if (changed && ('x' in changed || 'y' in changed) && options?.animate !== false) {
-        const movEntry = options?._movement?.[token.document?.id];
-        let distXY = 0;
-        if (movEntry?.origin && movEntry?.destination) {
-            distXY = Math.hypot((Number(movEntry.destination.x) || 0) - (Number(movEntry.origin.x) || 0), (Number(movEntry.destination.y) || 0) - (Number(movEntry.origin.y) || 0));
+    let _logicalFlyResolved = false;
+    let _logicalFlyVal = false;
+    const getLogicalFlyAtTarget = () => {
+        if (!_logicalFlyResolved) {
+            _logicalFlyVal = _isLogicalTokenInFlyMode(token, curElev, curLevel) && !_isTokenHiddenFromViewer(token);
+            _logicalFlyResolved = true;
         }
-        else {
-            const curPosX = Number(token.x ?? token.document?.x ?? 0);
-            const curPosY = Number(token.y ?? token.document?.y ?? 0);
-            const tgtPosX = ('x' in changed) ? Number(changed.x) : curPosX;
-            const tgtPosY = ('y' in changed) ? Number(changed.y) : curPosY;
-            distXY = Math.hypot(tgtPosX - curPosX, tgtPosY - curPosY);
-            if (distXY < 4 && (token._animation || token.movementAnimationPromise)) {
-                distXY = 4;
-            }
-        }
-        if (distXY >= 4)
-            isHorizontalAnimatedStep = true;
-    }
-    const canLaunchAirJump = options?.jump === true || wasSupportedAtOrigin || hasActiveGroundedJump;
-    const shouldStartAirJump = Boolean(!rideableMountSafe &&
+        return _logicalFlyVal;
+    };
+    let wasSupportedAtOrigin = false;
+    let shouldStartAirJump = false;
+    if (elevGain > 0.5 &&
+        !rideableMountSafe &&
         options?.RidingMovement !== true &&
         jumpAnimEnabled &&
         !token._ssActiveMoveAnim &&
-        !hasSameAirJumpTarget &&
-        !isHorizontalAnimatedStep &&
         hasTicker &&
-        !_isTokenHiddenFromViewer(token) &&
         !isFallingLogical &&
         !wasFalling &&
-        !isTeleportOpt &&
-        !isExplicitFallOpt &&
-        !isClimbOrStairs &&
         options?.animate !== false &&
-        options?.jump !== false &&
-        elevGain > 0.5 &&
-        canLaunchAirJump &&
-        !hasLandingSurface &&
-        !logicalFlyAtTarget);
+        options?.jump !== false) {
+        const optActStr = typeof options?.action === 'string' ? options.action.trim() : '';
+        const docActStr = String(token.document?.movementAction ?? token.document?._source?.movementAction ?? '').trim();
+        const isTeleportOpt = _isTeleportOperation(options, undefined, token.document?.id) || Boolean(optActStr && TELEPORT_ACTION_RE.test(optActStr));
+        const isClimbOrStairs = options?.jump !== true && (levelChanged ||
+            isClimbActionName(optActStr || docActStr) ||
+            isBurrowActionName(optActStr || docActStr) ||
+            isSwimActionName(optActStr || docActStr) ||
+            isCrawlActionName(optActStr || docActStr) ||
+            isTokenProne(token) ||
+            isTokenInLevelChangeRegion(token));
+        const hasActiveGroundedJump = Boolean(token._ssAirJump?.startedGrounded) &&
+            (Number(token._ssAirJump?.elapsed) || 0) < (Number(token._ssAirJump?.durationMs) || 500) * AIR_JUMP_APEX_T;
+        const hasSameAirJumpTarget = Boolean(token._ssAirJump &&
+            (!changed || !('elevation' in changed) || Math.abs((Number(token._ssAirJump.toElevation) || 0) - curElev) <= 0.05));
+        let isHorizontalAnimatedStep = false;
+        if (changed && ('x' in changed || 'y' in changed) && options?.animate !== false) {
+            const movEntry = options?._movement?.[token.document?.id];
+            let distXY = 0;
+            if (movEntry?.origin && movEntry?.destination) {
+                distXY = Math.hypot((Number(movEntry.destination.x) || 0) - (Number(movEntry.origin.x) || 0), (Number(movEntry.destination.y) || 0) - (Number(movEntry.origin.y) || 0));
+            }
+            else {
+                const curPosX = Number(token.x ?? token.document?.x ?? 0);
+                const curPosY = Number(token.y ?? token.document?.y ?? 0);
+                const tgtPosX = ('x' in changed) ? Number(changed.x) : curPosX;
+                const tgtPosY = ('y' in changed) ? Number(changed.y) : curPosY;
+                distXY = Math.hypot(tgtPosX - curPosX, tgtPosY - curPosY);
+                if (distXY < 4 && (token._animation || token.movementAnimationPromise)) {
+                    distXY = 4;
+                }
+            }
+            if (distXY >= 4)
+                isHorizontalAnimatedStep = true;
+        }
+        if (!hasSameAirJumpTarget &&
+            !isHorizontalAnimatedStep &&
+            !_isTokenHiddenFromViewer(token) &&
+            !isTeleportOpt &&
+            !isExplicitFallOpt &&
+            !isClimbOrStairs &&
+            !getHasLandingSurface() &&
+            !getLogicalFlyAtTarget()) {
+            wasSupportedAtOrigin = _isSupportedAtElevation(token, prevElev, undefined, undefined, prevLevel);
+            shouldStartAirJump = Boolean(options?.jump === true || wasSupportedAtOrigin || hasActiveGroundedJump);
+        }
+    }
     if (shouldStartAirJump) {
         const grid = globalThis.canvas?.grid?.size ?? 100;
         const wGrids = Math.abs(token.document?.width ?? 1);
@@ -7971,7 +8023,7 @@ export function syncTokenFlyHover(token, changed, options) {
         token._ssAirJump = null;
     }
     if (token._ssAirJump && hasTicker) {
-        if (changed && ('elevation' in changed) && (elevDrop > 0.5 || hasLandingSurface || logicalFlyAtTarget || isFallingLogical)) {
+        if (changed && ('elevation' in changed) && (elevDrop > 0.5 || getHasLandingSurface() || getLogicalFlyAtTarget() || isFallingLogical)) {
             token._ssAirJump = null;
         }
         else {
@@ -8036,11 +8088,12 @@ export function syncTokenFlyHover(token, changed, options) {
             }
         }
         else if (!token._ssActiveMoveAnim) {
-            if (!hasLandingSurface && !hadLastElev && !changed) {
+            const landed = getHasLandingSurface();
+            if (!landed && !hadLastElev && !changed) {
                 token._ssHoverBlend = 1;
             }
             else if (prevBlend <= 0.001) {
-                token._ssHoverBlend = !hasLandingSurface ? 0.35 : 0.25;
+                token._ssHoverBlend = !landed ? 0.35 : 0.25;
                 if (token._ssHoverPhase == null)
                     token._ssHoverPhase = 0;
                 if (_hoverTickerAttached)
@@ -8074,14 +8127,31 @@ export function syncTokenFlyHover(token, changed, options) {
     // During `PlaceableObject#draw()`, Foundry v14 sets `this.visible = false` before firing `drawToken`
     // and restores `this.visible = wasVisible` only after `drawToken` returns.
     const inFly = isTokenInFlyMode(token, curElev, curLevel) && !_isTokenHiddenFromViewer(token);
-    const rawSupportElev = getTokenSupportElevation(token, curElev, { forFlySuppression: true, levelOverride: curLevel });
-    const curSupportElev = Number.isFinite(rawSupportElev) ? rawSupportElev : (curElev - 100);
-    const curClearance = curElev - curSupportElev;
-    const prevClearance = Number.isFinite(token._ssLastClearance)
-        ? Number(token._ssLastClearance)
-        : (prevElev - curSupportElev);
-    if (!changed || ('elevation' in changed) || ('level' in (changed ?? {})) || ('x' in (changed ?? {})) || ('y' in (changed ?? {})) || !hadLastElev) {
-        token._ssLastClearance = curClearance;
+    const shouldUpdateClearance = !changed || ('elevation' in changed) || ('level' in (changed ?? {})) || ('x' in (changed ?? {})) || ('y' in (changed ?? {})) || !hadLastElev;
+    let curClearance = 0;
+    let prevClearance = 0;
+    if (inFly) {
+        const rawSupportElev = getTokenSupportElevation(token, curElev, { forFlySuppression: true, levelOverride: curLevel });
+        const curSupportElev = Number.isFinite(rawSupportElev) ? rawSupportElev : (curElev - 100);
+        curClearance = curElev - curSupportElev;
+        prevClearance = Number.isFinite(token._ssLastClearance)
+            ? Number(token._ssLastClearance)
+            : (prevElev - curSupportElev);
+        if (shouldUpdateClearance)
+            token._ssLastClearance = curClearance;
+    }
+    else if (shouldUpdateClearance) {
+        const sceneLevels = globalThis.canvas?.scene?.levels;
+        const defaultBottom = Number(globalThis.canvas?.level?.elevation?.bottom ?? 0) || 0;
+        const levelBot = Number((curLevel && sceneLevels?.get?.(curLevel)?.elevation?.bottom) ?? defaultBottom) || 0;
+        if (curElev <= levelBot + 0.05) {
+            token._ssLastClearance = 0;
+        }
+        else {
+            const rawSupportElev = getTokenSupportElevation(token, curElev, { forFlySuppression: true, levelOverride: curLevel });
+            const curSupportElev = Number.isFinite(rawSupportElev) ? rawSupportElev : (curElev - 100);
+            token._ssLastClearance = curElev - curSupportElev;
+        }
     }
     if (inFly) {
         const prevBlend = Number(token._ssHoverBlend) || 0;
@@ -10429,7 +10499,9 @@ let _pendingMovedTokenId = undefined;
  * moves, resizes, hides, or is deleted from underneath them.
  */
 function _scheduleSupportReeval(movedTokenId) {
-    invalidateSupportingSurfaces();
+    if (movedTokenId == null) {
+        invalidateSupportingSurfaces();
+    }
     if (movedTokenId !== undefined) {
         // When triggered by a tile/region (`null`), re-check every token; when triggered by a token, skip only that token itself
         _pendingMovedTokenId = _pendingMovedTokenId === null ? null : (movedTokenId ?? null);

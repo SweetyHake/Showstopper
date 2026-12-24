@@ -8446,6 +8446,641 @@ if (hasPlus) {
       );
       VM.clearVideoMotionCache();
     }
+
+    // 16) Performance optimizations regression suite (idle particles, WebGL2 texSubImage2D,
+    //     base canvas pool, wallProfile quadtree+cache, lazy ActorDelta, atomic flush, batched rain wash, LRU tint cache)
+    {
+      // 16a) Particles: idle containers hidden/non-renderable after warmup and after expiry
+      const P = await import(`${root}/scripts/blood/particles.mjs`);
+      P.stopAllBursts();
+      P.warmupBloodParticles(32);
+      const getPCs = () => canvas.primary.children.filter(c => c.maxSize != null);
+      const afterWarmupHidden = getPCs().length >= 1 && getPCs().every(c => c.visible === false && c.renderable === false);
+      P.spawnBurstLocal({ x: 100, y: 100, seed: 515, count: 24, size: 80 });
+      const pcsActive = getPCs();
+      const activeOnlyFirst = pcsActive[0]?.visible === true && pcsActive[0]?.renderable === true
+        && (pcsActive.length < 2 || (pcsActive[1].visible === false && pcsActive[1].renderable === false));
+      for (let i = 0; i < 120; i++) for (const fn of [...tickers]) fn({ deltaMS: 16 });
+      const afterExpiryHidden = P.debugStats().active === 0 && getPCs().every(c => c.visible === false && c.renderable === false);
+      check(
+        afterWarmupHidden && activeOnlyFirst && afterExpiryHidden,
+        `perf-particles-idle: warmupHidden=${afterWarmupHidden}, activeOnlyFirst=${activeOnlyFirst}, expiryHidden=${afterExpiryHidden}`
+      );
+      P.stopAllBursts();
+
+      // 16b) WebGL2 gl.texSubImage2D sub-rect upload + finally state reset + error & large-rect fallback
+      {
+        const prevRenderer = canvas.app.renderer;
+        const rSub = new BloodRenderer({ scale: 0.5 });
+        try {
+          const glStore = new Map();
+          const subCalls = [];
+          let mipCalls = 0;
+          let throwNext = false;
+          const glMock = {
+            TEXTURE_2D: 0x0DE1,
+            RGBA: 0x1908,
+            UNSIGNED_BYTE: 0x1401,
+            UNPACK_FLIP_Y_WEBGL: 0x9240,
+            UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+            UNPACK_ROW_LENGTH: 0x0CF2,
+            UNPACK_SKIP_PIXELS: 0x0CF4,
+            UNPACK_SKIP_ROWS: 0x0CF3,
+            bindTexture() {},
+            pixelStorei(k, v) { glStore.set(k, v); },
+            texSubImage2D(...args) {
+              if (throwNext) { throwNext = false; throw new Error('gl boom'); }
+              subCalls.push({
+                args: args.slice(0, 8),
+                rowLen: glStore.get(0x0CF2),
+                skipX: glStore.get(0x0CF4),
+                skipY: glStore.get(0x0CF3),
+                pma: glStore.get(0x9241)
+              });
+            },
+            generateMipmap() { mipCalls++; }
+          };
+          canvas.app.renderer = {
+            CONTEXT_UID: 7,
+            gl: glMock,
+            texture: { bind() {} }
+          };
+          let fullUpdates = 0;
+          const fakeBase = {
+            dirtyId: 3,
+            alphaMode: 1,
+            _glTextures: { 7: { texture: {}, dirtyId: 3, width: 512, height: 512, format: 0x1908, type: 0x1401, mipmap: true } },
+            update() { fullUpdates++; }
+          };
+          const fakeTex = { baseTexture: fakeBase };
+          const fakeCv = new FakeCanvas(512, 512);
+
+          // Localized rect (<65% area) → WebGL2 texSubImage2D + mipmap + UNPACK reset to 0
+          rSub._updateTex(fakeTex, fakeCv, { x0: 100, y0: 120, x1: 220, y1: 260 });
+          const c0 = subCalls[0];
+          const resetOk1 = glStore.get(0x0CF2) === 0 && glStore.get(0x0CF4) === 0 && glStore.get(0x0CF3) === 0;
+
+          // Oversized rect (>=65% area) → full update fallback
+          rSub._updateTex(fakeTex, fakeCv, { x0: 0, y0: 0, x1: 500, y1: 500 });
+
+          // Error during texSubImage2D → UNPACK still reset in finally + full update fallback
+          throwNext = true;
+          rSub._updateTex(fakeTex, fakeCv, { x0: 10, y0: 10, x1: 60, y1: 60 });
+          const resetOk2 = glStore.get(0x0CF2) === 0 && glStore.get(0x0CF4) === 0 && glStore.get(0x0CF3) === 0;
+
+          check(
+            subCalls.length === 1 &&
+            c0.args[2] === 100 && c0.args[3] === 120 && c0.args[4] === 120 && c0.args[5] === 140 &&
+            c0.rowLen === 512 && c0.skipX === 100 && c0.skipY === 120 && c0.pma === true &&
+            mipCalls === 1 &&
+            resetOk1 && resetOk2 &&
+            fullUpdates === 2,
+            `perf-texSubImage2D: subCalls=${subCalls.length}, mip=${mipCalls}, reset=${resetOk1}/${resetOk2}, fallbacks=${fullUpdates}`
+          );
+        } finally {
+          rSub.destroy();
+          canvas.app.renderer = prevRenderer;
+        }
+      }
+
+      // 16c) Renderer base canvas pool + O(1) _chunkFading cleanup
+      {
+        const rPool = new BloodRenderer({ scale: 0.5 });
+        const stPool = new BloodStore(game.scenes.get('scene1'));
+        stPool.setRenderer(rPool);
+        stPool.add([stPool.createStain({ x: 500, y: 500, s: 60, f: 40 })], { broadcast: false });
+        rPool.flush();
+        const ch = rPool.chunks.get('0|0,0');
+        const firstBase = ch?.base;
+        const hadChunkFade = (rPool._chunkFading.get('0|0,0')?.size ?? 0) === 1;
+        await new Promise(r => setTimeout(r, 60));
+        for (const fn of [...tickers]) fn({ deltaMS: 16 });
+        rPool.flush();
+        const pooledAfter1 = rPool._baseCanvasPool.length === 1 && rPool._chunkFading.size === 0;
+        stPool.add([stPool.createStain({ x: 520, y: 520, s: 60, f: 40 })], { broadcast: false });
+        rPool.flush();
+        const reusedBase = Boolean(firstBase && ch?.base === firstBase && rPool._baseCanvasPool.length === 0);
+        await new Promise(r => setTimeout(r, 60));
+        for (const fn of [...tickers]) fn({ deltaMS: 16 });
+        rPool.flush();
+        check(
+          Boolean(firstBase) && hadChunkFade && pooledAfter1 && reusedBase && rPool._chunkFading.size === 0 && rPool._baseCanvasPool.length === 1,
+          `perf-fade-pool: hadFade=${hadChunkFade}, pooled=${pooledAfter1}, reused=${reusedBase}`
+        );
+        rPool.destroy();
+      }
+
+      // 16d) wallProfile quadtree pre-filter + polygon cache + wallRayHit quadtree
+      {
+        const { wallProfile, wallRayHit } = await import(`${root}/scripts/blood/util.mjs`);
+        const prevWalls = canvas.walls;
+        const prevConfig = globalThis.CONFIG;
+        try {
+          let polyCreates = 0;
+          let qtCalls = 0;
+          const wallNear = { document: { c: [150, 50, 150, 250], move: 20, door: 0, ds: 0, disabled: false } };
+          canvas.walls = {
+            placeables: [wallNear],
+            quadtree: {
+              getObjects(rect) {
+                qtCalls++;
+                const hitX = rect.x <= 150 && rect.x + rect.width >= 150;
+                const hitY = rect.y <= 250 && rect.y + rect.height >= 50;
+                return hitX && hitY ? new Set([wallNear]) : new Set();
+              }
+            }
+          };
+          globalThis.CONFIG = {
+            ...(prevConfig || {}),
+            Canvas: {
+              ...(prevConfig?.Canvas || {}),
+              polygonBackends: {
+                move: {
+                  create() {
+                    polyCreates++;
+                    return { points: [0, 0, 150, 0, 150, 300, 0, 300] };
+                  }
+                }
+              }
+            }
+          };
+          // Far from any wall: quadtree rejects immediately with 0 polygon builds
+          const farW = wallProfile({ x: 1000, y: 1000 }, 120);
+          const createsAfterFar = polyCreates;
+          // Near wall: 5 calls at same center build polygon ONLY ONCE (cache hit)
+          for (let k = 0; k < 5; k++) wallProfile({ x: 100, y: 150 }, 100 + k * 5);
+          const createsAfter5 = polyCreates;
+          // wallRayHit uses quadtree and finds exact hit at x=150
+          const rayHit = wallRayHit(100, 150, 0, 120);
+          check(
+            farW === undefined && createsAfterFar === 0 && createsAfter5 === 1 && qtCalls >= 6 && rayHit && Math.abs(rayHit.x - 150) < 0.01,
+            `perf-wall-quadtree-cache: far=${farW}, createsFar=${createsAfterFar}, creates5=${createsAfter5}, qtCalls=${qtCalls}, rayX=${rayHit?.x}`
+          );
+        } finally {
+          canvas.walls = prevWalls;
+          globalThis.CONFIG = prevConfig;
+        }
+      }
+
+      // 16e) Lazy ActorDelta guard: vitals & token-color never touch doc.actor when isLazyDelta === true
+      {
+        const V = await import(`${root}/scripts/blood/vitals.mjs`);
+        const TC = await import(`${root}/scripts/blood/token-color.mjs`);
+        let actorMaterialized = 0;
+        const baseDragon = {
+          system: { attributes: { hp: { value: 200, max: 200 } }, details: { type: { value: 'dragon' } } },
+          effects: []
+        };
+        const lazyDoc = {
+          id: 'lazyNpc1',
+          documentName: 'Token',
+          name: 'Red Dragon',
+          actorLink: false,
+          isLazyDelta: true,
+          baseActor: baseDragon,
+          flags: {},
+          get actor() {
+            actorMaterialized++;
+            return baseDragon;
+          }
+        };
+        const lazyTok = { id: 'lazyNpc1', document: lazyDoc };
+        const dead = V.isDeadDoc(lazyDoc);
+        const bleed = V.isBleeding(lazyTok);
+        const depth = V.woundDepth(lazyTok);
+        const col = TC.tokenBloodColor(lazyTok);
+        const style = TC.resolveTokenFootprintStyle(lazyTok);
+        check(
+          actorMaterialized === 0 && !dead && !bleed && depth === 0 && col?.r === 0x94 && style === 'claw',
+          `perf-lazy-delta: materialized=${actorMaterialized}, style=${style}, r=${col?.r}`
+        );
+      }
+
+      // 16f) Atomic Scene.update() in BloodStore.flush() + incremental reconcile()
+      {
+        const updates = [];
+        const mockFlags = { showstopper: {} };
+        const atomicScene = {
+          id: 'atomicScene',
+          flags: mockFlags,
+          async update(patch) { updates.push(patch); }
+        };
+        const prevGet = game.scenes.get;
+        game.scenes.get = (id) => (id === 'atomicScene' ? atomicScene : prevGet(id));
+        try {
+          const stA = new BloodStore(atomicScene);
+          stA.add([
+            stA.createStain({ i: 1, x: 10, y: 10, s: 50 }),
+            stA.createStain({ i: 2005, x: 20, y: 20, s: 50 })
+          ], { broadcast: false, persist: false });
+          await stA.flush();
+          const p0 = updates[0] ?? {};
+          const oneCall = updates.length === 1
+            && Array.isArray(p0['flags.showstopper.blood.b0']?.stains)
+            && Array.isArray(p0['flags.showstopper.blood.b1']?.stains)
+            && p0['flags.showstopper.blood.nextId'] === 2006
+            && p0['flags.showstopper.blood.v'] === 2;
+
+          // Incremental reconcile on >64 stains: modifies 1, removes 1, adds 1, preserves 1 young stain
+          const seedList = [];
+          for (let i = 1; i <= 100; i++) seedList.push(stA.createStain({ i, x: i * 10, y: 50, s: 40 }));
+          const stInc = new BloodStore(atomicScene);
+          stInc.add(seedList, { broadcast: false, persist: false });
+          // Add young stain id=500 (above flag watermark 101)
+          stInc.add([stInc.createStain({ i: 500, x: 999, y: 999, s: 40 })], { broadcast: false, persist: false });
+          const remoteStains = seedList
+            .filter(s => s.i !== 10) // remove id=10
+            .map(s => (s.i === 20 ? { ...s, a: 0.42 } : { ...s })); // change id=20
+          remoteStains.push(stInc.createStain({ i: 101, x: 1234, y: 50, s: 40 })); // add id=101
+          stInc.reconcile({ v: 2, nextId: 102, stains: remoteStains });
+          const incOk = stInc.count === 101
+            && !stInc._ids.has(10)
+            && stInc._ids.has(101)
+            && stInc._ids.has(500)
+            && stInc.stains[stInc._idxById.get(20)]?.a === 0.42
+            && stInc.queryCircle(1234, 50, 20).some(s => s.i === 101);
+          check(
+            oneCall && incOk,
+            `perf-store-atomic-reconcile: updateCalls=${updates.length}, incOk=${incOk}, count=${stInc.count}`
+          );
+        } finally {
+          game.scenes.get = prevGet;
+        }
+      }
+
+      // 16g) Batched rain wash: N unlinked tokens -> 1 scene.updateEmbeddedDocuments('Token', ...)
+      {
+        const { reduceTokensBloodBatch, setTokenBlood, getTokenBlood } = await import(`${root}/scripts/blood/bloodied.mjs`);
+        const prevScene = canvas.scene;
+        const batchCalls = [];
+        try {
+          const mkUnlinked = (id) => {
+            const flags = {};
+            const doc = {
+              id, documentName: 'Token', actorLink: false, hidden: false,
+              flags,
+              getFlag(m, k) { return flags[m]?.[k]; },
+              async setFlag(m, k, v) { (flags[m] ??= {})[k] = v; },
+              async unsetFlag(m, k) { if (flags[m]) delete flags[m][k]; }
+            };
+            return { id, document: doc };
+          };
+          const toks = [mkUnlinked('rwB1'), mkUnlinked('rwB2'), mkUnlinked('rwB3')];
+          for (const t of toks) await setTokenBlood(t, 0.6);
+          const tokMap = new Map(toks.map(t => [t.id, t.document]));
+          canvas.scene = {
+            id: 'scene1',
+            async updateEmbeddedDocuments(type, patches) {
+              batchCalls.push({ type, patches });
+              for (const p of patches) {
+                const d = tokMap.get(p._id);
+                if (!d) continue;
+                for (const [k, v] of Object.entries(p)) {
+                  if (k === 'flags.showstopper.tokenBlood') d.flags.showstopper.tokenBlood = v;
+                }
+              }
+            }
+          };
+          const nWashed = await reduceTokensBloodBatch(toks.map(t => ({ token: t, delta: 0.2 })));
+          const allLowered = toks.every(t => Math.abs(getTokenBlood(t) - 0.4) < 0.01);
+          check(
+            nWashed === 3 && batchCalls.length === 1 && batchCalls[0].type === 'Token' && batchCalls[0].patches.length === 3 && allLowered,
+            `perf-rain-batch: washed=${nWashed}, calls=${batchCalls.length}, patches=${batchCalls[0]?.patches?.length}, allLowered=${allLowered}`
+          );
+        } finally {
+          canvas.scene = prevScene;
+        }
+      }
+
+      // 16h) BloodAtlas true LRU tint cache: hot entry survives eviction
+      {
+        BloodAtlas.reset();
+        const hot = BloodAtlas.tinted('splat', 0, '#aa1111ff', 0);
+        const cold = BloodAtlas.tinted('splat', 1, '#aa1111ff', 0);
+        // Touch `hot` again so it moves to the MRU end ahead of `cold`
+        const hotAgain = BloodAtlas.tinted('splat', 0, '#aa1111ff', 0);
+        // Fill past 384 cap with distinct colors
+        for (let i = 0; i < 390; i++) {
+          const hex = `#${(0x100000 + i).toString(16).padStart(6, '0')}ff`;
+          BloodAtlas.tinted('splat', 2, hex, 0);
+        }
+        // `cold` was evicted (new canvas), whereas if we re-touch `hot` right before cap overflow:
+        BloodAtlas.reset();
+        const hot2 = BloodAtlas.tinted('splat', 0, '#bb2222ff', 0);
+        for (let i = 0; i < 380; i++) {
+          const hex = `#${(0x200000 + i).toString(16).padStart(6, '0')}ff`;
+          BloodAtlas.tinted('splat', 2, hex, 0);
+        }
+        // Promote `hot2` right before pushing 20 more entries
+        const promoted = BloodAtlas.tinted('splat', 0, '#bb2222ff', 0);
+        for (let i = 380; i < 400; i++) {
+          const hex = `#${(0x200000 + i).toString(16).padStart(6, '0')}ff`;
+          BloodAtlas.tinted('splat', 2, hex, 0);
+        }
+        const survived = BloodAtlas.tinted('splat', 0, '#bb2222ff', 0);
+        const evictedCold = BloodAtlas.tinted('splat', 1, '#aa1111ff', 0);
+        check(
+          hot === hotAgain && hot2 === promoted && hot2 === survived && evictedCold !== cold,
+          `perf-atlas-lru: hotSurvived=${hot2 === survived}, coldEvicted=${evictedCold !== cold}`
+        );
+      }
+
+      // 16i) WebGL2 texSubImage2D: must switch activeTexture to TEXTURE0 when PIXI TextureSystem.currentLocation !== 0
+      //      and read format from baseTexture.format (GLTexture has no .format in PIXI 7.4.3)
+      {
+        const prevRenderer = canvas.app.renderer;
+        const rUnit = new BloodRenderer({ scale: 0.5 });
+        try {
+          let activeUnit = 0x84C3; // TEXTURE3 (stale from multi-texture batching)
+          let boundOnUnit = new Map([[0x84C0, 'bloodTex'], [0x84C3, 'otherMapTileTex']]);
+          let uploadedToTex = null;
+          let uploadedFormat = null;
+          const glMock = {
+            TEXTURE0: 0x84C0,
+            TEXTURE_2D: 0x0DE1,
+            RGBA: 0x1908,
+            UNSIGNED_BYTE: 0x1401,
+            UNPACK_FLIP_Y_WEBGL: 0x9240,
+            UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+            UNPACK_ROW_LENGTH: 0x0CF2,
+            UNPACK_SKIP_PIXELS: 0x0CF4,
+            UNPACK_SKIP_ROWS: 0x0CF3,
+            activeTexture(unit) { activeUnit = unit; },
+            bindTexture(_target, tex) { boundOnUnit.set(activeUnit, tex); },
+            pixelStorei() {},
+            texSubImage2D(_t, _l, _x, _y, _w, _h, fmt) {
+              uploadedToTex = boundOnUnit.get(activeUnit);
+              uploadedFormat = fmt;
+            },
+            generateMipmap() {}
+          };
+          const fakeBase = {
+            dirtyId: 1,
+            alphaMode: 1,
+            format: 0x1908,
+            target: 0x0DE1,
+            mipmap: 1,
+            _glTextures: { 9: { texture: 'bloodTex', dirtyId: 1, width: 512, height: 512, type: 0x1401, mipmap: true } },
+            update() {}
+          };
+          const texSys = {
+            currentLocation: 3,
+            boundTextures: [fakeBase],
+            // Mimic real PIXI 7.4.3 TextureSystem#bind: no-op when boundTextures[0] === baseTex && dirtyId matches
+            bind(bt, loc = 0) {
+              if (this.boundTextures[loc] !== bt) {
+                if (this.currentLocation !== loc) {
+                  this.currentLocation = loc;
+                  glMock.activeTexture(0x84C0 + loc);
+                }
+                glMock.bindTexture(0x0DE1, bt._glTextures[9].texture);
+                this.boundTextures[loc] = bt;
+              }
+            }
+          };
+          canvas.app.renderer = { CONTEXT_UID: 9, gl: glMock, texture: texSys };
+          rUnit._updateTex({ baseTexture: fakeBase }, new FakeCanvas(512, 512), { x0: 10, y0: 10, x1: 60, y1: 60 });
+          check(
+            uploadedToTex === 'bloodTex' && activeUnit === 0x84C0 && texSys.currentLocation === 0 && uploadedFormat === 0x1908,
+            `perf-texSubImage2D-unit: target=${uploadedToTex}, activeUnit=${activeUnit.toString(16)}, curLoc=${texSys.currentLocation}`
+          );
+        } finally {
+          rUnit.destroy();
+          canvas.app.renderer = prevRenderer;
+        }
+      }
+
+      // 16j) Client setting cache invalidation via `clientSettingChanged` (Foundry v14 scope:"client")
+      {
+        const { settingGet, invalidateSettingCache } = await import(`${root}/scripts/blood/util.mjs`);
+        const prevWin = globalThis.window;
+        const prevReady = game.ready;
+        const prevHooks = globalThis.Hooks;
+        const prevSize = game.settings.get('showstopper', 'bloodBrushSize');
+        const hookHandlers = new Map();
+        try {
+          globalThis.Hooks = {
+            on(ev, fn) {
+              let list = hookHandlers.get(ev);
+              if (!list) { list = []; hookHandlers.set(ev, list); }
+              list.push(fn);
+            },
+            once() {},
+            off() {},
+            callAll(ev, ...args) {
+              for (const fn of hookHandlers.get(ev) ?? []) fn(...args);
+            }
+          };
+          globalThis.window = globalThis;
+          game.ready = true;
+          invalidateSettingCache();
+          game.settings.set('showstopper', 'bloodBrushSize', 120);
+          const v1 = settingGet('bloodBrushSize', 60);
+          // Simulate Foundry v14 ClientSettings#setClient (updates storage + fires clientSettingChanged, NOT updateSetting)
+          game.settings.set('showstopper', 'bloodBrushSize', 240);
+          const subscribedClientHook = (hookHandlers.get('clientSettingChanged')?.length ?? 0) > 0;
+          Hooks.callAll('clientSettingChanged', 'showstopper.bloodBrushSize', 240, {});
+          const v2 = settingGet('bloodBrushSize', 60);
+          // Also verify invalidateSettingCache drops cached value immediately without hook
+          game.settings.set('showstopper', 'bloodBrushSize', 300);
+          invalidateSettingCache('bloodBrushSize');
+          const v3 = settingGet('bloodBrushSize', 60);
+          check(
+            subscribedClientHook && v1 === 120 && v2 === 240 && v3 === 300,
+            `perf-client-setting-cache: hook=${subscribedClientHook}, v1=${v1}, v2=${v2}, v3=${v3}`
+          );
+        } finally {
+          invalidateSettingCache();
+          game.settings.set('showstopper', 'bloodBrushSize', prevSize);
+          game.ready = prevReady;
+          globalThis.Hooks = prevHooks;
+          if (prevWin === undefined) delete globalThis.window;
+          else globalThis.window = prevWin;
+        }
+      }
+
+      // 16k) Lazy ActorDelta WITH persisted overrides (after F5 reload): must NOT return healthy baseActor
+      {
+        const { isWounded, hpShare } = await import(`${root}/scripts/blood/vitals.mjs`);
+        let matUntouched = 0;
+        let matDamaged = 0;
+        const baseNpc = {
+          id: 'baseGoblin',
+          name: 'Goblin',
+          system: { attributes: { hp: { value: 10, max: 10 } } },
+          effects: []
+        };
+        const damagedSynth = {
+          id: 'baseGoblin',
+          name: 'Goblin',
+          system: { attributes: { hp: { value: 2, max: 10 } } },
+          effects: []
+        };
+        const untouchedDoc = {
+          id: 'tokUntouched',
+          documentName: 'Token',
+          actorLink: false,
+          actorId: 'baseGoblin',
+          isLazyDelta: true,
+          baseActor: baseNpc,
+          _source: { delta: null },
+          get actor() { matUntouched++; return baseNpc; }
+        };
+        const damagedDoc = {
+          id: 'tokDamagedF5',
+          documentName: 'Token',
+          actorLink: false,
+          actorId: 'baseGoblin',
+          isLazyDelta: true,
+          baseActor: baseNpc,
+          _source: { delta: { system: { attributes: { hp: { value: 2 } } } } },
+          get actor() { matDamaged++; return damagedSynth; }
+        };
+        const uWound = isWounded(untouchedDoc);
+        const dWound = isWounded(damagedDoc);
+        const dShare = hpShare(damagedDoc);
+        check(
+          matUntouched === 0 && !uWound && matDamaged > 0 && dWound && Math.abs((dShare ?? 0) - 0.8) < 0.01,
+          `perf-lazy-delta-overrides: matUntouched=${matUntouched}, dWound=${dWound}, dShare=${dShare}`
+        );
+      }
+
+      // 16l) Two-layer fade: gapTail static stain + mid-fade static erase must not vanish or leave ghosts
+      {
+        const rGap = new BloodRenderer({ scale: 0.5 });
+        const stGap = new BloodStore(game.scenes.get('scene1'));
+        stGap.setRenderer(rGap);
+        // Bake initial static stain id=1 at (120, 120)
+        const s1 = stGap.createStain({ i: 1, x: 120, y: 120, s: 50 });
+        stGap.add([s1], { broadcast: false, persist: false });
+        rGap.flush();
+        const ch = rGap.chunks.get('0|0,0');
+        // Track drawImage calls to chunk.canvas to verify gapTail bbox is copied from chunk.base
+        const origDrawImg = ch.ctx.drawImage.bind(ch.ctx);
+        const drawnRects = [];
+        ch.ctx.drawImage = function (...args) {
+          if (args[0] === ch.base && args.length >= 9) {
+            drawnRects.push({ x0: args[5], y0: args[6], x1: args[5] + args[7], y1: args[6] + args[8] });
+          } else if (args[0] === ch.base) {
+            drawnRects.push({ x0: 0, y0: 0, x1: ch.px, y1: ch.px });
+          }
+          return origDrawImg(...args);
+        };
+        // Same batch: static gapTail id=2 at (180, 180) + fading id=3 at (880, 880)
+        const s2 = stGap.createStain({ i: 2, x: 180, y: 180, s: 50 });
+        const s3 = stGap.createStain({ i: 3, x: 880, y: 880, s: 50, f: 80 });
+        stGap.add([s2, s3], { broadcast: false, persist: false });
+        rGap.flush();
+        // s2 is at canvas px (90, 90); verify copied rect covers (90, 90)
+        const gapCovered = drawnRects.some(r => r.x0 <= 90 && r.y0 <= 90 && r.x1 >= 90 && r.y1 >= 90);
+        // Now erase static stain id=1 (< baseMinFade=3) mid-fade: must invalidate chunk.base (_fullRedraw)
+        stGap.remove([1], { broadcast: false, persist: false });
+        const baseInvalidated = ch.base === null && rGap._fullRedraw.has('0|0,0');
+        rGap.flush();
+        check(
+          gapCovered && baseInvalidated,
+          `perf-fade-gap-and-erase: gapCovered=${gapCovered}, baseInvalidated=${baseInvalidated}`
+        );
+        rGap.destroy();
+      }
+
+      // 16m) wallProfile cache must NOT reuse polygon across a thin wall within 1px
+      {
+        const { wallProfile } = await import(`${root}/scripts/blood/util.mjs`);
+        const prevWalls = canvas.walls;
+        const prevConfig = globalThis.CONFIG;
+        const prevPoly = PIXI.Polygon;
+        try {
+          // Real rectangular containment so wallProfile computes actual blocked sectors (not stub's constant true)
+          PIXI.Polygon = class {
+            constructor(pts) {
+              this.points = pts;
+              this.minX = Math.min(pts[0], pts[2], pts[4], pts[6]);
+              this.maxX = Math.max(pts[0], pts[2], pts[4], pts[6]);
+              this.minY = Math.min(pts[1], pts[3], pts[5], pts[7]);
+              this.maxY = Math.max(pts[1], pts[3], pts[5], pts[7]);
+            }
+            contains(x, y) { return x >= this.minX && x <= this.maxX && y >= this.minY && y <= this.maxY; }
+          };
+          let polyCreates = 0;
+          const thinWall = { document: { c: [150, 0, 150, 300], move: 20, door: 0, ds: 0, disabled: false } };
+          canvas.walls = {
+            placeables: [thinWall],
+            quadtree: { getObjects() { return new Set([thinWall]); } }
+          };
+          globalThis.CONFIG = {
+            ...(prevConfig || {}),
+            Canvas: {
+              ...(prevConfig?.Canvas || {}),
+              polygonBackends: {
+                move: {
+                  create(origin) {
+                    polyCreates++;
+                    return origin.x < 150
+                      ? { points: [0, 0, 150, 0, 150, 300, 0, 300] }
+                      : { points: [150, 0, 300, 0, 300, 300, 150, 300] };
+                  }
+                }
+              }
+            }
+          };
+          // Both round to 150|150| yet straddle opposite sides of wall x=150
+          const wLeft = wallProfile({ x: 149.6, y: 150 }, 80);
+          const wRight = wallProfile({ x: 150.4, y: 150 }, 80);
+          // Same exact point hits cache
+          const wRight2 = wallProfile({ x: 150.4, y: 150 }, 80);
+          check(
+            polyCreates === 2 && wLeft !== wRight && wRight === wRight2 && Boolean(wLeft) && Boolean(wRight),
+            `perf-wall-cross-side: creates=${polyCreates}, left=${wLeft}, right=${wRight}`
+          );
+        } finally {
+          PIXI.Polygon = prevPoly;
+          canvas.walls = prevWalls;
+          globalThis.CONFIG = prevConfig;
+        }
+      }
+
+      // 16n) _cullChunks VRAM LRU: offscreen chunk must NOT dispose on first pan out, only after >45s hidden
+      {
+        const rVram = new BloodRenderer({ scale: 0.5 });
+        const prevBounds = canvas.bounds;
+        const prevStage = canvas.stage;
+        const prevScreen = canvas.app.screen;
+        try {
+          canvas.stage = { worldTransform: { a: 1, d: 1, tx: 0, ty: 0 } };
+          canvas.app.screen = { width: 1000, height: 1000 };
+          let disposed = 0;
+          for (let i = 0; i < 42; i++) {
+            const key = `0|${i},0`;
+            rVram.chunks.set(key, {
+              sprite: { position: { x: i * 1024, y: 0 }, renderable: true },
+              baked: true,
+              texDirty: false,
+              tex: { baseTexture: { _glTextures: { 1: {} }, dispose() { disposed++; this._glTextures = {}; } } },
+              _hiddenSince: null,
+              uploadRect: null,
+              uploadFull: false
+            });
+          }
+          // First cull: offscreen chunks start their hidden timer, 0 disposed immediately
+          rVram._cullChunks();
+          const dispImmediate = disposed;
+          // Backdate hidden timer by 50s on one offscreen chunk -> now it disposes
+          rVram.chunks.get('0|10,0')._hiddenSince = performance.now() - 50000;
+          rVram._cullChunks();
+          const dispAfterIdle = disposed;
+          check(
+            dispImmediate === 0 && dispAfterIdle === 1,
+            `perf-vram-lru: immediate=${dispImmediate}, afterIdle=${dispAfterIdle}`
+          );
+        } finally {
+          rVram.destroy();
+          canvas.bounds = prevBounds;
+          canvas.stage = prevStage;
+          canvas.app.screen = prevScreen;
+        }
+      }
+    }
 }
 
 setTimeout(() => {

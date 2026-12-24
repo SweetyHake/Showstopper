@@ -235,11 +235,58 @@ let onCustomSetRegisteredHook: (() => void) | null = null;
 const imageCache = new Map<string, HTMLImageElement>();
 const imagePending = new Map<string, Promise<HTMLImageElement | null>>();
 const renderedSlotCache = new Map<string, string>();
+const SESSION_SLOT_CACHE_KEY = 'showstopper.cursorSlots.v1';
+const SESSION_SLOT_CACHE_LIMIT = 16;
+let sessionCacheHydrated = false;
 let cachedImageSetSyntax: 'standard' | 'webkit' | 'none' | null = null;
 let activeThemeId: CursorThemeId = 'system';
 let activeOverrides: CursorIconOverridesMap = {};
 let activeCursorScale = DEFAULT_CURSOR_SCALE;
 let applySeq = 0;
+
+function canCompositeCursorsInDom(): boolean {
+    if (typeof Image === 'undefined' || typeof document === 'undefined') return false;
+    if (typeof document.createElement !== 'function') return false;
+    try {
+        const c = document.createElement('canvas');
+        return Boolean(c && typeof c.getContext === 'function' && typeof c.toDataURL === 'function');
+    } catch {
+        return false;
+    }
+}
+
+function hydrateSessionSlotCache(): void {
+    if (sessionCacheHydrated) return;
+    sessionCacheHydrated = true;
+    try {
+        const storage = (globalThis as any).sessionStorage;
+        if (!storage || typeof storage.getItem !== 'function') return;
+        const raw = storage.getItem(SESSION_SLOT_CACHE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        for (const [k, v] of Object.entries(parsed)) {
+            if (typeof k === 'string' && typeof v === 'string' && v.includes('data:image/png')) {
+                renderedSlotCache.set(k, v);
+            }
+        }
+    } catch {
+        // Ignore unavailable or corrupted sessionStorage
+    }
+}
+
+function persistSessionSlotCache(): void {
+    try {
+        const storage = (globalThis as any).sessionStorage;
+        if (!storage || typeof storage.setItem !== 'function') return;
+        const entries = Array.from(renderedSlotCache.entries())
+            .filter(([, v]) => typeof v === 'string' && v.includes('data:image/png'))
+            .slice(-SESSION_SLOT_CACHE_LIMIT);
+        storage.setItem(SESSION_SLOT_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+        // Ignore quota / privacy mode errors
+    }
+}
 
 function notifyStateChanged(): void {
     for (const fn of stateListeners) {
@@ -788,17 +835,26 @@ async function resolveCompositedSlotCss(
     if (cached) return cached;
 
     const img = await loadImage(spec.src);
-    if (!img) return buildRawSlotCss(slot, spec, cursorScale);
+    if (!img) {
+        return canCompositeCursorsInDom()
+            ? GLOBAL_SLOT_NATIVE_FALLBACK[slot]
+            : buildRawSlotCss(slot, spec, cursorScale);
+    }
 
     const basePad = 4;
     const { logicalSize, hotspot } = resolveScaledMetrics(slot, spec, cursorScale);
     const fallback = GLOBAL_SLOT_NATIVE_FALLBACK[slot];
     const url1x = renderAssetToDataUrl(img, 1, spec, basePad, logicalSize, hotspot);
-    if (!url1x) return buildRawSlotCss(slot, spec, cursorScale);
+    if (!url1x) {
+        return canCompositeCursorsInDom()
+            ? fallback
+            : buildRawSlotCss(slot, spec, cursorScale);
+    }
     const syntax = detectImageSetSyntax();
     const url2x = syntax !== 'none' ? renderAssetToDataUrl(img, 2, spec, basePad, logicalSize, hotspot) : null;
     const css = buildCursorCssValue(url1x, url2x, hotspot, fallback);
     renderedSlotCache.set(key, css);
+    persistSessionSlotCache();
     return css;
 }
 
@@ -1178,15 +1234,23 @@ export async function applyGlobalCursorTheme(
 
     ensureStylesheetObserver();
     rewriteCursorStylesheets();
+    hydrateSessionSlotCache();
 
+    const canComposite = canCompositeCursorsInDom();
     const immediateMap = new Map<GlobalCursorSlot, string>();
     root.classList?.add?.(GLOBAL_CURSOR_THEME_CLASS);
     for (const slot of GLOBAL_CURSOR_SLOTS) {
         const varName = GLOBAL_SLOT_TO_CSS_VAR[slot];
         const spec = specs.get(slot);
-        const cssVal = !spec
-            ? (isScaledSystem ? buildScaledSystemSlotCss(slot, cursorScale) : GLOBAL_SLOT_NATIVE_FALLBACK[slot])
-            : (renderedSlotCache.get(buildSlotCacheKey(slot, spec, cursorScale)) ?? buildRawSlotCss(slot, spec, cursorScale));
+        let cssVal: string;
+        if (!spec) {
+            cssVal = isScaledSystem ? buildScaledSystemSlotCss(slot, cursorScale) : GLOBAL_SLOT_NATIVE_FALLBACK[slot];
+        } else {
+            const cached = renderedSlotCache.get(buildSlotCacheKey(slot, spec, cursorScale));
+            // Never apply raw full-resolution asset URLs (e.g. 128x128px) in the browser before
+            // canvas downscaling completes, or Chromium displays a giant cursor on F5 reload.
+            cssVal = cached ?? (canComposite ? GLOBAL_SLOT_NATIVE_FALLBACK[slot] : buildRawSlotCss(slot, spec, cursorScale));
+        }
         immediateMap.set(slot, cssVal);
         root.style?.setProperty?.(varName, cssVal);
     }

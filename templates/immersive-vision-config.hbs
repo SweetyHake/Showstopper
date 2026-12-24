@@ -2,7 +2,7 @@
   {{#if isGM}}
   <nav class="tab-bar" role="tablist">
     <button type="button" class="tab-btn {{#if (eq activeTab "lights")}}active{{/if}}" data-iv-tab="lights">
-      <i class="fas fa-fire" aria-hidden="true"></i>
+      <i class="fas fa-door-open" aria-hidden="true"></i>
       <span>{{localize "showstopper.ImmersiveVision.TabLights"}}</span>
     </button>
     <button type="button" class="tab-btn {{#if (eq activeTab "vision")}}active{{/if}}" data-iv-tab="vision">
@@ -19,48 +19,6 @@
   <div class="effect-settings-body">
   {{#if isGM}}
   <div class="sst-iv-panel {{#unless (eq activeTab "lights")}}hidden{{/unless}}" data-iv-panel="lights">
-    <fieldset class="settings-fieldset">
-      <legend>
-        <i class="fas fa-fire" aria-hidden="true"></i>
-        {{localize "showstopper.ImmersiveVision.SectionLights"}}
-      </legend>
-
-      <div class="form-group" data-field-type="checkbox">
-        <label>{{localize "showstopper.ImmersiveVision.LightsEnabled.Name"}}</label>
-        <div class="form-fields">
-          <input type="checkbox" name="lightsEnabled" {{#if cfg.lightsEnabled}}checked{{/if}} />
-        </div>
-        <p class="field-hint">{{localize "showstopper.ImmersiveVision.LightsEnabled.Hint"}}</p>
-      </div>
-
-      <div class="form-group" data-sub="lights">
-        <label>{{localize "showstopper.ImmersiveVision.LightSoftEdge.Name"}}</label>
-        <div class="form-fields range-field sst-field-pair">
-          <input type="range" name="lightSoftEdge" value="{{cfg.lightSoftEdge}}" min="0" max="100" step="5" />
-          <input type="number" value="{{cfg.lightSoftEdge}}" min="0" max="100" step="5" class="range-num sst-range-num" />
-        </div>
-        <p class="field-hint">{{localize "showstopper.ImmersiveVision.LightSoftEdge.Hint"}}</p>
-      </div>
-
-      <div class="form-group" data-sub="lights">
-        <label>{{localize "showstopper.ImmersiveVision.LightPhotometric.Name"}}</label>
-        <div class="form-fields range-field sst-field-pair">
-          <input type="range" name="lightPhotometric" value="{{cfg.lightPhotometric}}" min="0" max="100" step="5" />
-          <input type="number" value="{{cfg.lightPhotometric}}" min="0" max="100" step="5" class="range-num sst-range-num" />
-        </div>
-        <p class="field-hint">{{localize "showstopper.ImmersiveVision.LightPhotometric.Hint"}}</p>
-      </div>
-
-      <div class="form-group">
-        <label>{{localize "showstopper.ImmersiveVision.VisionSoftEdge.Name"}}</label>
-        <div class="form-fields range-field sst-field-pair">
-          <input type="range" name="visionSoftEdge" value="{{cfg.visionSoftEdge}}" min="0" max="100" step="5" />
-          <input type="number" value="{{cfg.visionSoftEdge}}" min="0" max="100" step="5" class="range-num sst-range-num" />
-        </div>
-        <p class="field-hint">{{localize "showstopper.ImmersiveVision.VisionSoftEdge.Hint"}}</p>
-      </div>
-    </fieldset>
-
     <fieldset class="settings-fieldset">
       <legend>
         <i class="fas fa-door-open" aria-hidden="true"></i>

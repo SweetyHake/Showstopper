@@ -3773,6 +3773,82 @@ if (syntheticFinisherRegistered) {
             if (isTokenCorpseBaked(bakeTok) || bakeTok.mesh.texture !== origTex || !(bakeTok.mesh.shader instanceof TopRingSamplerShader) || !createdRts[1].destroyed) {
               throw new Error('detachTokenCorpseHoles did not cleanly restore original mesh state and destroy baked RT');
             }
+
+            // Drag preview + drawToken sequencing regression test:
+            // `drawToken` fires BEFORE `_refreshShader` switches a Dynamic Ring token to TokenRingSamplerShader.
+            // Must NOT bake during `drawToken`, MUST bake cleanly on first `refreshToken` (clearing paddingX/Y),
+            // MUST skip re-bake on subsequent `refreshPosition` drags, and MUST destroy preview RT on `destroyToken`.
+            const prevConfig = globalThis.CONFIG;
+            try {
+              globalThis.CONFIG = {
+                ...(prevConfig || {}),
+                Token: {
+                  ...(prevConfig?.Token || {}),
+                  ring: { ...(prevConfig?.Token?.ring || {}), shaderClass: TopRingSamplerShader }
+                }
+              };
+              const dragPreview = makeToken('tok-corpse-drag-preview');
+              dragPreview.isPreview = true;
+              dragPreview._previewType = 'dragging';
+              dragPreview.hasDynamicRing = true;
+              dragPreview.w = 140;
+              dragPreview.h = 140;
+              dragPreview.mesh.texture = origTex;
+              dragPreview.mesh.shader = new PrimaryBaseSamplerShader(); // pre-refreshShader state during drawToken
+              dragPreview.mesh.setShaderClass = (cls) => { dragPreview.mesh.shader = new cls(); };
+              dragPreview.mesh.scale = { x: 1, y: 1, set(x, y) { this.x = x; this.y = y; } };
+              dragPreview.mesh.anchor = { x: 0.5, y: 0.5, set(x, y) { this.x = x; this.y = y; } };
+              dragPreview.mesh.paddingX = 64;
+              dragPreview.mesh.paddingY = 32;
+              dragPreview.mesh.filters = null;
+              dragPreview.renderFlags = { has: () => false, set() {} };
+              dragPreview.document = {
+                id: 'tok-corpse-drag-preview',
+                width: 1,
+                height: 1,
+                ring: { enabled: true, subject: { scale: 1.2 }, colors: {} },
+                texture: { scaleX: 1, scaleY: 1, fit: 'contain' },
+                flags: { showstopper: { corpseDamage: { ...savedFlag, holes: [...savedFlag.holes] } } }
+              };
+
+              const callsBeforeDrag = renderCalls;
+              Hooks.callAll('drawToken', dragPreview);
+              if (isTokenCorpseBaked(dragPreview) || dragPreview.mesh.texture !== origTex || renderCalls !== callsBeforeDrag) {
+                throw new Error('drawToken prematurely baked uninitialized drag preview mesh');
+              }
+
+              // Direct sync before `_refreshShader` must also refuse to bake a Dynamic Ring token
+              syncTokenCorpseHoles(dragPreview);
+              if (isTokenCorpseBaked(dragPreview) || dragPreview.mesh.texture !== origTex || renderCalls !== callsBeforeDrag) {
+                throw new Error('syncTokenCorpseHoles baked Dynamic Ring mesh before TokenRingSamplerShader was applied');
+              }
+
+              // Foundry applies refresh flags (switches to TokenRingSamplerShader + resizes) then fires refreshToken
+              dragPreview.mesh.setShaderClass(TopRingSamplerShader);
+              dragPreview.mesh.scale.set(0.25, 0.25);
+              Hooks.callAll('refreshToken', dragPreview, { refreshMesh: true, refreshShader: true, refreshSize: true, refreshPosition: true });
+              if (!isTokenCorpseBaked(dragPreview) || renderCalls !== callsBeforeDrag + 1) {
+                throw new Error(`drag preview did not bake cleanly on refreshToken: baked=${isTokenCorpseBaked(dragPreview)}, calls=${renderCalls - callsBeforeDrag}`);
+              }
+              if (!(dragPreview.mesh.shader instanceof PrimaryBaseSamplerShader) || dragPreview.mesh.paddingX !== 0 || dragPreview.mesh.paddingY !== 0) {
+                throw new Error(`drag preview baked mesh state invalid: paddingX=${dragPreview.mesh.paddingX}, paddingY=${dragPreview.mesh.paddingY}`);
+              }
+
+              // Moving drag preview fires refreshPosition only — must be a zero-cost no-op
+              Hooks.callAll('refreshToken', dragPreview, { refreshPosition: true, refreshRuler: true });
+              if (renderCalls !== callsBeforeDrag + 1) {
+                throw new Error('drag preview re-baked unnecessarily on refreshPosition');
+              }
+
+              // Dropping/cancelling drag destroys preview clone — must free RT and restore padding/texture
+              const previewRt = createdRts.at(-1);
+              Hooks.callAll('destroyToken', dragPreview);
+              if (isTokenCorpseBaked(dragPreview) || !previewRt?.destroyed || dragPreview.mesh.paddingX !== 64 || dragPreview.mesh.paddingY !== 32) {
+                throw new Error('destroyToken did not clean up baked drag preview state and RT');
+              }
+            } finally {
+              globalThis.CONFIG = prevConfig;
+            }
           } finally {
             globalThis.canvas.app = prevApp;
             globalThis.PIXI.RenderTexture = prevRt;

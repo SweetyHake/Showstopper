@@ -17,7 +17,7 @@ import { BloodAtlas } from './textures.mjs';
 import { BloodEventHooks, SYSTEM_HP_PATHS, DEFAULT_NO_BLOOD_TYPES, isBloodlessDamage, groundStainDefs } from './events.mjs';
 import { getSnowAdapter, hasSnowAdapter, onSnowAdapter, SNOW_LEVEL, snowLevelToFeet, snowLevelAt, meltSnowAt, blastSnowAt, freezeSnowAt, sweepDoorSnow, burySnowTracksAt } from './snow-bridge.mjs';
 import { registerBloodZoneBehavior } from './zones.mjs';
-import { registerBloodiedOverlay, teardownBloodied, getTokenBlood, getTokenBloodColor, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
+import { registerBloodiedOverlay, teardownBloodied, warmupWoundStamps, getTokenBlood, getTokenBloodColor, setTokenBlood, addTokenBlood, reduceTokenBlood, clearTokenBlood } from './bloodied.mjs';
 import { registerVideoMotionTrack, getVideoMotionStats } from './video-motion.mjs';
 import { RainWashEngine } from './rain-wash.mjs';
 import { clearCorpseImprints } from './corpse.mjs';
@@ -26,6 +26,7 @@ import { BloodSettingsApp } from './settings-app.mjs';
 import { wireBloodUndo, patchNativeUndo, resetBloodUndo, pushBloodOp, undoLastBloodOp } from './undo.mjs';
 import { initBloodParticles, stopAllBursts, playBurst, spawnBurstLocal, warmupBloodParticles, debugStats as particleDebugStats } from './particles.mjs';
 import { surfaceAt } from './elevation.mjs';
+import { hexOf } from './util.mjs';
 import { registerTokenColorField, tokenBloodColor, registerCreatureBloodColor, unregisterCreatureBloodColor, getCreatureBloodColors } from './token-color.mjs';
 import { registerBlood3DSource, syncBlood3DFromStore } from '../integrations/levels-3d.mjs';
 const L = (key) => `${MODULE_ID}.blood.settings.${key}`;
@@ -35,6 +36,8 @@ let _brush = null;
 let _events = null;
 let _rainWash = null;
 let _snow = null;
+let _idleAtlasHandle = null;
+let _idleAtlasIsRic = false;
 let _initDone = false;
 let _readyDone = false;
 let _snowBehaviorRegistered = false;
@@ -297,7 +300,41 @@ function _warnSplatterConflict() {
     }
     catch { /* splatter missing some keys — ignore */ }
 }
+function _cancelIdleAtlasWarmup() {
+    if (_idleAtlasHandle == null)
+        return;
+    try {
+        if (_idleAtlasIsRic && typeof globalThis.cancelIdleCallback === 'function') {
+            globalThis.cancelIdleCallback(_idleAtlasHandle);
+        }
+        else {
+            clearTimeout(_idleAtlasHandle);
+        }
+    }
+    catch { /* noop */ }
+    _idleAtlasHandle = null;
+    _idleAtlasIsRic = false;
+}
+function _scheduleIdleAtlasWarmup() {
+    if (_idleAtlasHandle != null)
+        return;
+    const run = () => {
+        _idleAtlasHandle = null;
+        _idleAtlasIsRic = false;
+        if (!_enabled() || !_renderer)
+            return;
+        try {
+            BloodAtlas.ensure();
+        }
+        catch { /* noop */ }
+    };
+    if (typeof globalThis.requestIdleCallback === 'function') {
+        _idleAtlasIsRic = true;
+        _idleAtlasHandle = globalThis.requestIdleCallback(run, { timeout: 3000 });
+    }
+}
 function _teardown() {
+    _cancelIdleAtlasWarmup();
     try {
         _brush?.exit();
     }
@@ -318,14 +355,17 @@ function _teardown() {
 function _boot() {
     if (!_enabled() || !canvas?.scene)
         return;
-    try {
-        BloodAtlas.ensure();
-    }
-    catch (e) {
-        console.warn(`${MODULE_ID} | blood atlas build failed`, e);
-    }
+    _cancelIdleAtlasWarmup();
     _store = new BloodStore(canvas.scene);
     _store.load();
+    if (_store.count > 0) {
+        try {
+            BloodAtlas.ensure();
+        }
+        catch (e) {
+            console.warn(`${MODULE_ID} | blood atlas build failed`, e);
+        }
+    }
     try {
         const scale = Number(game.settings.get(MODULE_ID, 'bloodRenderScale')) || 0.5;
         _renderer = new BloodRenderer({ scale });
@@ -338,6 +378,8 @@ function _boot() {
     }
     _store.setRenderer(_renderer);
     _renderer.rebuildFrom(_store.stains);
+    if (_store.count === 0)
+        _scheduleIdleAtlasWarmup();
     syncBlood3DFromStore({ immediate: true });
     _brush = _brush ?? new BloodBrush(() => _store, () => _renderer, {
         onTokenWashed: (tokenId) => _events?.clearSoles?.(tokenId)
@@ -652,7 +694,7 @@ function _buildAPI() {
                         for (const tok of toks) {
                             if (colors.size >= 4)
                                 break;
-                            const c = tokenBloodColor(tok);
+                            const c = hexOf(tok);
                             if (c)
                                 colors.add(c);
                         }
@@ -667,6 +709,7 @@ function _buildAPI() {
                         }
                     }
                 }
+                warmupWoundStamps();
             }
             catch { /* noop */ }
             return warmupBloodParticles(preallocSprites);

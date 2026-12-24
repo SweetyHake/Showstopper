@@ -126,6 +126,10 @@ export class StatsRepository {
             for (const { id, e, rev } of snapshot) {
                 if (this.#pendingActorData.get(id) !== e)
                     continue;
+                if (this.#isDocumentGone(e.actor)) {
+                    this.#pendingActorData.delete(id);
+                    continue;
+                }
                 try {
                     await e.actor.setFlag(MODULE_ID, 'statTracker', { session: e.session, lifetime: e.lifetime });
                     const cur = this.#pendingActorData.get(id);
@@ -168,6 +172,10 @@ export class StatsRepository {
             for (const { uuid, e, rev } of snapshot) {
                 if (this.#pendingItems.get(uuid) !== e)
                     continue;
+                if (this.#isDocumentGone(e.item)) {
+                    this.#pendingItems.delete(uuid);
+                    continue;
+                }
                 try {
                     await e.item.setFlag(MODULE_ID, 'statTracker.usage', e.usage);
                     const cur = this.#pendingItems.get(uuid);
@@ -235,6 +243,10 @@ export class StatsRepository {
             for (const { key, e, rev, written } of snapshot) {
                 if (this.#pendingWeapons.get(key) !== e)
                     continue;
+                if (this.#isDocumentGone(e.actor)) {
+                    this.#pendingWeapons.delete(key);
+                    continue;
+                }
                 try {
                     // Deep clone: getFlag returns a live REFERENCE to the document's flag
                     // object — mutating it before setFlag would survive a failed write
@@ -269,18 +281,55 @@ export class StatsRepository {
         });
     }
     /**
+     * Check whether a target Actor/Item document has been removed from its parent
+     * collection (Foundry v14 Documents do not expose a PIXI `.destroyed` flag).
+     */
+    #isDocumentGone(doc) {
+        if (!doc)
+            return true;
+        if (doc.destroyed)
+            return true;
+        const docName = doc.documentName;
+        if (docName === 'Actor') {
+            if (doc.isToken) {
+                const td = doc.token;
+                const scene = td?.parent;
+                if (!td || !scene)
+                    return true;
+                return scene.tokens?.get?.(td.id) !== td;
+            }
+            return game.actors?.get?.(doc.id) !== doc;
+        }
+        if (docName === 'Item') {
+            const parent = doc.parent;
+            if (parent) {
+                if (this.#isDocumentGone(parent))
+                    return true;
+                return parent.items?.get?.(doc.id) !== doc;
+            }
+            return game.items?.get?.(doc.id) !== doc;
+        }
+        return false;
+    }
+    /**
      * Drop a hopeless pending entry when its target document was destroyed or
      * consecutive setFlag failures reached PENDING_MAX_TRIES; otherwise it would
      * retry forever and retain deleted actor/item documents. Returns true if dropped.
      */
     #dropIfHopeless(map, key, entry, err) {
         entry.tries = (entry.tries ?? 0) + 1;
-        const dead = entry.actor?.destroyed || entry.item?.destroyed;
+        const msg = String(err?.message ?? err ?? '');
+        const missingErr = /does not exist/i.test(msg);
+        const dead = missingErr
+            || (entry.actor ? this.#isDocumentGone(entry.actor) : false)
+            || (entry.item ? this.#isDocumentGone(entry.item) : false);
         if (!dead && entry.tries < PENDING_MAX_TRIES)
             return false;
         if (map.get(key) === entry)
             map.delete(key);
-        console.warn('showstopper | stat-tracker pending write dropped', dead ? '(document deleted)' : '(repeated setFlag failures)', err?.message ?? err);
+        if (!dead) {
+            console.warn('showstopper | stat-tracker pending write dropped (repeated setFlag failures)', msg);
+        }
         return true;
     }
     // ── flush ────────────────────────────────────────

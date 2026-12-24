@@ -140,6 +140,10 @@ function _ensureContainers() {
       pc.zIndex = 1e6;
     }
     pc.elevation = levelBaseElevation();
+    // PIXI v7 ParticleContainer batches ALL children regardless of child.visible;
+    // keep idle containers hidden/non-renderable so 0 dead quads upload per frame.
+    pc.visible = false;
+    pc.renderable = false;
     canvas.primary.addChild(pc);
     containers.push(pc);
   }
@@ -151,6 +155,10 @@ const _cHasAlive = new Uint8Array(CONTAINERS);
 function _bumpContainerElev(slot: number, elev: number) {
   const pc = containers?.[(slot / CONTAINER_SIZE) | 0];
   if (!pc) return;
+  if (!pc.visible) {
+    pc.visible = true;
+    pc.renderable = true;
+  }
   if (activeCount <= 1 || elev > pc.elevation) pc.elevation = elev;
 }
 
@@ -338,6 +346,14 @@ export function warmupBloodParticles(preallocSprites = 192): boolean {
     s.visible = false;
     s.alpha = 0;
   }
+  if (activeCount === 0 && containers) {
+    for (let c = 0; c < CONTAINERS; c++) {
+      if (containers[c]) {
+        containers[c].visible = false;
+        containers[c].renderable = false;
+      }
+    }
+  }
   return true;
 }
 
@@ -489,7 +505,12 @@ function _tick(dms) {
   if (containers) {
     const baseElev = levelBaseElevation();
     for (let c = 0; c < CONTAINERS; c++) {
-      if (containers[c]) containers[c].elevation = _cHasAlive[c] ? _cMaxElev[c] : baseElev;
+      const pc = containers[c];
+      if (!pc) continue;
+      const has = _cHasAlive[c] !== 0;
+      pc.visible = has;
+      pc.renderable = has;
+      pc.elevation = has ? _cMaxElev[c] : baseElev;
     }
   }
   if (!activeCount) _stopTicker();
@@ -514,6 +535,14 @@ function _ensureTicker() {
 }
 
 function _stopTicker() {
+  if (containers && activeCount === 0) {
+    for (let c = 0; c < CONTAINERS; c++) {
+      if (containers[c]) {
+        containers[c].visible = false;
+        containers[c].renderable = false;
+      }
+    }
+  }
   if (!tickerFn) return;
   try { canvas.app?.ticker?.remove(tickerFn); } catch { /* noop */ }
   tickerFn = null;

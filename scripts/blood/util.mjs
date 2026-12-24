@@ -26,7 +26,48 @@ function _bindSettingCacheHooks() {
         if (!setting?.key || String(setting.key).startsWith(clearPrefix))
             _settingCache.clear();
     });
+    // Foundry v14 ClientSettings#setClient fires `clientSettingChanged` (NOT `updateSetting`)
+    // for `scope: "client"` settings such as brush parameters.
+    H.on('clientSettingChanged', (key) => {
+        if (!key || String(key).startsWith(clearPrefix))
+            _settingCache.clear();
+    });
     H.on('closeSettingsConfig', () => { _settingCache.clear(); });
+}
+/** Drop a cached module setting immediately (or all cached settings when `key` is omitted). */
+export function invalidateSettingCache(key) {
+    if (key)
+        _settingCache.delete(key);
+    else
+        _settingCache.clear();
+}
+/**
+ * Check whether a lazy unlinked TokenDocument (`!actorLink && isLazyDelta`) already carries
+ * persisted `ActorDelta` overrides in `_source.delta` (e.g. damaged HP, statuses, flags after F5).
+ * Untouched unlinked NPCs have `_source.delta == null`, so callers can safely read `baseActor`
+ * without triggering Foundry v14's expensive `ActorDelta` materialization.
+ */
+export function hasLazyDeltaOverrides(doc, { effectsOnly = false } = {}) {
+    if (!doc || doc.actorLink || !doc.isLazyDelta)
+        return false;
+    const src = doc._source?.delta;
+    if (!src || typeof src !== 'object')
+        return false;
+    if (effectsOnly)
+        return Array.isArray(src.effects) && src.effects.length > 0;
+    if (src.system && typeof src.system === 'object' && Object.keys(src.system).length > 0)
+        return true;
+    if (Array.isArray(src.effects) && src.effects.length > 0)
+        return true;
+    if (src.flags && typeof src.flags === 'object' && Object.keys(src.flags).length > 0)
+        return true;
+    if (Array.isArray(src.items) && src.items.length > 0)
+        return true;
+    if (typeof src.name === 'string' && src.name.length > 0)
+        return true;
+    if (typeof src.type === 'string' && src.type.length > 0)
+        return true;
+    return false;
 }
 /** Read a setting with a silent fallback (pre-ready world / unregistered keys).
  *  In a live browser session (`game.ready`), caches values briefly (1s TTL, invalidated
@@ -94,7 +135,132 @@ export function hexOf(token) {
 }
 /** Canonical wall profile radius multiplier relative to stain size (generation = revalidation). */
 export const WALL_RADIUS_K = 1.3;
-/** Wall profile: 16 sectors encoded as hex digits ('f' = unblocked). */
+const _wallPolyCache = new Map();
+const WALL_POLY_CACHE_MAX = 64;
+const WALL_POLY_CACHE_TTL_MS = 500;
+let _wallCacheHooksBound = false;
+function _bindWallCacheHooks() {
+    if (_wallCacheHooksBound)
+        return;
+    const H = globalThis.Hooks;
+    if (typeof H?.on !== 'function')
+        return;
+    _wallCacheHooksBound = true;
+    const clear = () => { _wallPolyCache.clear(); };
+    H.on('createWall', clear);
+    H.on('updateWall', clear);
+    H.on('deleteWall', clear);
+    H.on('canvasReady', clear);
+    H.on('canvasTearDown', clear);
+}
+/** Squared distance from point `(px, py)` to segment `(x1, y1)-(x2, y2)`. */
+function _pointToSegDistSq(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    if (len2 <= 1e-9) {
+        const ox = px - x1, oy = py - y1;
+        return ox * ox + oy * oy;
+    }
+    let t = ((px - x1) * dx + (py - y1) * dy) / len2;
+    if (t < 0)
+        t = 0;
+    else if (t > 1)
+        t = 1;
+    const cx = x1 + dx * t - px;
+    const cy = y1 + dy * t - py;
+    return cx * cx + cy * cy;
+}
+/** Whether closed segments `(ax,ay)-(bx,by)` and `(cx,cy)-(dx,dy)` intersect. */
+function _segsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+    const rX = bx - ax, rY = by - ay;
+    const sX = dx - cx, sY = dy - cy;
+    const denom = rX * sY - rY * sX;
+    const qpx = cx - ax, qpy = cy - ay;
+    if (Math.abs(denom) <= 1e-9) {
+        // Collinear overlap check
+        if (Math.abs(qpx * rY - qpy * rX) > 1e-6)
+            return false;
+        const minAX = Math.min(ax, bx), maxAX = Math.max(ax, bx);
+        const minAY = Math.min(ay, by), maxAY = Math.max(ay, by);
+        const minCX = Math.min(cx, dx), maxCX = Math.max(cx, dx);
+        const minCY = Math.min(cy, dy), maxCY = Math.max(cy, dy);
+        return maxAX >= minCX && maxCX >= minAX && maxAY >= minCY && maxCY >= minAY;
+    }
+    const t = (qpx * sY - qpy * sX) / denom;
+    const u = (qpx * rY - qpy * rX) / denom;
+    return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+}
+/** Query candidate walls overlapping an AABB via `canvas.walls.quadtree` (O(log N)), falling back to `placeables`. */
+function _wallsInBounds(minX, minY, maxX, maxY) {
+    const wallsLayer = globalThis.canvas?.walls;
+    if (!wallsLayer)
+        return null;
+    const qt = wallsLayer.quadtree;
+    if (qt && typeof qt.getObjects === 'function' && typeof globalThis.PIXI?.Rectangle === 'function') {
+        try {
+            // 1px padding ensures zero-width/zero-height axis-aligned walls overlap the query rect cleanly
+            const rect = new PIXI.Rectangle(minX - 1, minY - 1, Math.max(0, maxX - minX) + 2, Math.max(0, maxY - minY) + 2);
+            const res = qt.getObjects(rect);
+            if (res)
+                return res;
+        }
+        catch { /* fall through to placeables */ }
+    }
+    return Array.isArray(wallsLayer.placeables) ? wallsLayer.placeables : null;
+}
+function _isWallBlockingOnLevel(doc, lvl, lvlId) {
+    if (!doc || doc.disabled)
+        return false;
+    if (doc.move === 0)
+        return false;
+    if ((Number(doc.door) || 0) > 0 && Number(doc.ds) === 1)
+        return false; // open door
+    if (lvl && typeof doc.includedInLevel === 'function') {
+        if (!doc.includedInLevel(lvl))
+            return false;
+    }
+    else if (lvlId) {
+        if (typeof doc.level === 'string' && doc.level && doc.level !== lvlId)
+            return false;
+        if (doc.levels?.size && !doc.levels.has(lvlId))
+            return false;
+    }
+    return Array.isArray(doc.c) && doc.c.length >= 4;
+}
+/** Fast pre-filter: returns `false` when NO movement-blocking wall on `lvl` passes within `radius` of `center`. */
+function _hasBlockingWallNear(center, radius, lvl, lvlId) {
+    const walls = _wallsInBounds(center.x - radius, center.y - radius, center.x + radius, center.y + radius);
+    if (!walls)
+        return true; // no wall layer available (e.g. isolated polygonBackend stub) — do not skip
+    const r2 = radius * radius;
+    for (const w of walls) {
+        const doc = w?.document;
+        if (!_isWallBlockingOnLevel(doc, lvl, lvlId))
+            continue;
+        const c = doc.c;
+        if (_pointToSegDistSq(center.x, center.y, c[0], c[1], c[2], c[3]) <= r2) {
+            return true;
+        }
+    }
+    return false;
+}
+/** Whether any blocking wall separates two nearby origins (prevents cross-wall cache reuse). */
+function _segmentCrossesBlockingWall(x0, y0, x1, y1, lvl, lvlId) {
+    const walls = _wallsInBounds(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1));
+    if (!walls)
+        return false;
+    for (const w of walls) {
+        const doc = w?.document;
+        if (!_isWallBlockingOnLevel(doc, lvl, lvlId))
+            continue;
+        const c = doc.c;
+        if (_segsIntersect(x0, y0, x1, y1, c[0], c[1], c[2], c[3]))
+            return true;
+    }
+    return false;
+}
+/** Wall profile: 16 sectors encoded as hex digits ('f' = unblocked), or `undefined` if completely unblocked. */
 export function wallProfile(center, radius, levelOrId = null) {
     if (!settingGet('bloodWallsBlock', true))
         return undefined;
@@ -103,29 +269,61 @@ export function wallProfile(center, radius, levelOrId = null) {
         if (!backend?.create)
             return undefined;
         const lvl = resolveLevel(levelOrId);
-        const polyOpts = { type: 'move', density: 12 };
-        if (lvl)
-            polyOpts.level = lvl;
-        const poly = backend.create({ x: center.x, y: center.y }, polyOpts);
-        const pts = poly?.points;
-        if (!pts?.length)
+        const lvlId = typeof levelOrId === 'string' && levelOrId
+            ? levelOrId
+            : (typeof lvl?.id === 'string' && lvl.id ? lvl.id : '');
+        // O(log N) quadtree pre-filter: skip expensive scene-wide move-polygon construction
+        // whenever no solid wall/closed door passes within `radius` of `center`.
+        if (!_hasBlockingWallNear(center, radius, lvl, lvlId || null))
             return undefined;
-        const polygon = new PIXI.Polygon(pts);
+        _bindWallCacheHooks();
+        const now = performance.now();
+        const cacheKey = `${Math.round(center.x)}|${Math.round(center.y)}|${lvlId}`;
+        let polygon = null;
+        const hit = _wallPolyCache.get(cacheKey);
+        const hitValid = Boolean(hit &&
+            now - hit.at < WALL_POLY_CACHE_TTL_MS &&
+            ((hit.x === center.x && hit.y === center.y) || !_segmentCrossesBlockingWall(hit.x, hit.y, center.x, center.y, lvl, lvlId || null)));
+        if (hitValid) {
+            _wallPolyCache.delete(cacheKey);
+            _wallPolyCache.set(cacheKey, hit);
+            polygon = hit.poly;
+        }
+        else {
+            const polyOpts = { type: 'move', density: 12 };
+            if (lvl)
+                polyOpts.level = lvl;
+            const poly = backend.create({ x: center.x, y: center.y }, polyOpts);
+            const pts = poly?.points;
+            if (!pts?.length)
+                return undefined;
+            polygon = new PIXI.Polygon(pts);
+            if (_wallPolyCache.size >= WALL_POLY_CACHE_MAX) {
+                const oldest = _wallPolyCache.keys().next().value;
+                if (oldest !== undefined)
+                    _wallPolyCache.delete(oldest);
+            }
+            _wallPolyCache.set(cacheKey, { poly: polygon, x: center.x, y: center.y, at: now });
+        }
         const chars = [];
+        let allOpen = true;
         for (let s = 0; s < 16; s++) {
             const a = ((s + 0.5) / 16) * TAU;
-            let allowed = 1;
+            let allowed = 0;
             for (let f = 0.95; f >= 0.15; f -= 0.1) {
                 const px = center.x + Math.cos(a) * radius * f;
                 const py = center.y + Math.sin(a) * radius * f;
-                if (!polygon.contains(px, py)) {
+                if (polygon.contains(px, py)) {
                     allowed = f + 0.05;
                     break;
                 }
             }
-            chars.push(Math.max(0, Math.min(15, Math.round(allowed * 15))).toString(16));
+            const nib = Math.max(0, Math.min(15, Math.round(allowed * 15)));
+            if (nib < 15)
+                allOpen = false;
+            chars.push(nib.toString(16));
         }
-        return chars.join('');
+        return allOpen ? undefined : chars.join('');
     }
     catch {
         return undefined;
@@ -134,15 +332,15 @@ export function wallProfile(center, radius, levelOrId = null) {
 /**
  * Cast a ray from (x0,y0) at angle `ang` up to `maxD`: nearest intersection with a
  * scene wall (all walls including doors — blood hitting a closed door looks right).
- * Returns {x, y} or null. Classic line-segment intersection.
+ * Returns {x, y} or null. Classic line-segment intersection (quadtree-accelerated).
  */
 export function wallRayHit(x0, y0, ang, maxD, levelOrId = null) {
     try {
-        const walls = canvas.walls?.placeables;
-        if (!walls?.length)
+        const x1 = x0 + Math.cos(ang) * maxD, y1 = y0 + Math.sin(ang) * maxD;
+        const walls = _wallsInBounds(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1));
+        if (!walls)
             return null;
         const lvl = resolveLevel(levelOrId);
-        const x1 = x0 + Math.cos(ang) * maxD, y1 = y0 + Math.sin(ang) * maxD;
         const dx = x1 - x0, dy = y1 - y0;
         let best = null, bestT = maxD;
         for (const w of walls) {
@@ -201,8 +399,8 @@ export function isSplashBlockedByWall(x0, y0, x1, y1, levelOrId = null) {
             }
             catch { /* fall through to manual wall segment scan */ }
         }
-        const walls = canvas.walls?.placeables;
-        if (!walls?.length)
+        const walls = _wallsInBounds(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1));
+        if (!walls)
             return false;
         for (const w of walls) {
             const doc = w?.document;

@@ -17,6 +17,8 @@
 import { MODULE_ID } from '../config.mjs';
 const IMPRINT_PX = 320; // long-side pixel cap (PNG ~tens of KB)
 const SILHOUETTE = '#2e0c08'; // dried dark blood
+const SILHOUETTE_CACHE_MAX = 32;
+const _silhouetteCache = new Map();
 /** Whether this token already has an imprint (repeated deaths do not duplicate). */
 function _hasImprint(token) {
     try {
@@ -45,15 +47,27 @@ function _bakeSilhouette(token) {
         if (!src || !(tex.width > 0) || !(tex.height > 0))
             return null;
         const frame = tex.frame ?? { x: 0, y: 0, width: tex.width, height: tex.height };
+        const mirror = {
+            x: (Number(mesh.scale?.x) || 1) < 0 ? -1 : 1,
+            y: (Number(mesh.scale?.y) || 1) < 0 ? -1 : 1
+        };
+        const srcId = String(tex.baseTexture?.resource?.url ?? src.currentSrc ?? src.src ?? tex.baseTexture?.uid ?? '');
+        const cacheKey = srcId
+            ? `${srcId}|${frame.x}|${frame.y}|${frame.width}|${frame.height}|${mirror.x}|${mirror.y}`
+            : '';
+        if (cacheKey) {
+            const hit = _silhouetteCache.get(cacheKey);
+            if (hit !== undefined) {
+                _silhouetteCache.delete(cacheKey);
+                _silhouetteCache.set(cacheKey, hit);
+                return hit;
+            }
+        }
         const k = Math.min(1, IMPRINT_PX / Math.max(frame.width, frame.height));
         const cv = document.createElement('canvas');
         cv.width = Math.max(1, Math.round(frame.width * k));
         cv.height = Math.max(1, Math.round(frame.height * k));
         const ctx = cv.getContext('2d');
-        const mirror = {
-            x: (Number(mesh.scale?.x) || 1) < 0 ? -1 : 1,
-            y: (Number(mesh.scale?.y) || 1) < 0 ? -1 : 1
-        };
         ctx.save();
         if (mirror.x < 0)
             ctx.translate(cv.width, 0);
@@ -71,7 +85,16 @@ function _bakeSilhouette(token) {
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, cv.width, cv.height);
         ctx.globalCompositeOperation = 'source-over';
-        return cv.toDataURL('image/png');
+        const dataUrl = cv.toDataURL('image/png');
+        if (cacheKey && dataUrl) {
+            if (_silhouetteCache.size >= SILHOUETTE_CACHE_MAX) {
+                const oldest = _silhouetteCache.keys().next().value;
+                if (oldest !== undefined)
+                    _silhouetteCache.delete(oldest);
+            }
+            _silhouetteCache.set(cacheKey, dataUrl);
+        }
+        return dataUrl;
     }
     catch {
         return null;

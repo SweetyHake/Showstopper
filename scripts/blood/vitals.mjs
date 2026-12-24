@@ -6,7 +6,7 @@
  * (generation), trail (footprints/trails), bloodied (overlay).
  */
 import { MODULE_ID } from '../config.mjs';
-import { settingGet } from './util.mjs';
+import { hasLazyDeltaOverrides, settingGet } from './util.mjs';
 /** Bleeding status effect: name or status ID (en/ru taxonomy). */
 export const BLEED_RE = /bleed|кровотеч/i;
 /** Prone / knocked-down status effect. */
@@ -64,6 +64,13 @@ function _asTokenDoc(tokenOrDoc) {
 function _asTokenActor(tokenOrDoc) {
     if (!tokenOrDoc)
         return null;
+    const doc = _asTokenDoc(tokenOrDoc);
+    // Never force Foundry v14 lazy `ActorDelta` materialization on UNTOUCHED unlinked NPCs
+    // (where `_source.delta` has no overrides); tokens with persisted delta overrides (e.g.
+    // damaged HP or bleed effects after scene reload) resolve through `doc.actor`.
+    if (doc && !doc.actorLink && doc.isLazyDelta && !hasLazyDeltaOverrides(doc)) {
+        return doc.baseActor ?? (doc.actorId ? globalThis.game?.actors?.get?.(doc.actorId) ?? null : null);
+    }
     if (tokenOrDoc.actor)
         return tokenOrDoc.actor;
     if (tokenOrDoc.documentName === 'Token')

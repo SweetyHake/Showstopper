@@ -1258,6 +1258,8 @@ button.dvp-spotlight-pill.active,
   align-items: center;
   justify-content: center;
   gap: var(--ss-space-xs);
+  flex: 1 1 0;
+  min-width: 0;
   width: auto;
   min-height: 26px;
   height: 26px;
@@ -1280,6 +1282,11 @@ button.dvp-spotlight-pill.active,
               filter var(--ss-transition-fast) ease;
 }
 
+.ss-req-card button.ss-req-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ss-req-card button.ss-req-btn i {
   width: 12px;
   margin: 0;
@@ -1294,7 +1301,6 @@ button.dvp-spotlight-pill.active,
 }
 
 .ss-req-card button.ss-req-btn--primary {
-  flex: 1;
   background: var(--ss-accent);
   border-color: var(--ss-accent);
   color: var(--ss-accent-contrast);
@@ -1307,7 +1313,6 @@ button.dvp-spotlight-pill.active,
 }
 
 .ss-req-card button.ss-req-btn--secondary {
-  flex: 1;
   background: var(--ss-bg-tertiary);
   border-color: var(--ss-color-border);
   color: var(--ss-color-text-emphatic);
@@ -1334,7 +1339,7 @@ button.dvp-spotlight-pill.active,
 }
 
 .ss-req-card button.ss-req-btn--full {
-  flex: 1;
+  flex: 1 1 0;
 }
 
 /* ====== Request Cut-in Notification (Persona 5 Critical Eye Tear) ====== */

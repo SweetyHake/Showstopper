@@ -1,5 +1,10 @@
 # Changelog
 
+## 14.9.2
+- Remove soft photometric lighting overrides from Lighting & Vision settings and focus the panel on animated doors, vision profiles, and outdoor light spill
+- Optimize and refine the dynamic blood system (`bloodied`, `brush`, `corpse`, `particles`, `rain-wash`, `renderer`, `stains`, `textures`, `video-motion`, `vitals`) and token movement animations
+- Update custom cursors, damage numbers, door lighting, finisher corpse holes, and roll stat-tracker persistence
+
 ## 14.9.1
 - Upgrade Door Peek mouse-wheel opening to an analytical critically damped 2nd-order spring and defer server commits while actively scrolling
 - Fix Foundry v14 real-time animated door lighting by invalidating cached effect source polygons before perception refreshes

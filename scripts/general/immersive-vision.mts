@@ -1,7 +1,5 @@
 import { registerAPI } from "../core/runtime.mjs";
 import { clamp, getTokenActorSafe } from "../core/math-utils.mjs";
-import { registerBaseLightUniformsHook } from "../core/light-uniforms-hook.mjs";
-import { registerLightingShaderUniformsHook, registerLightingShaderCreateHook } from "../core/lighting-shader-hook.mjs";
 
 /* ─── Constants & Defaults ─── */
 
@@ -10,10 +8,6 @@ const SK = "immersiveVision";
 const SPILL_PREFIX = "ss-outdoor-spill.";
 
 const WORLD_DEFAULTS = {
-  lightsEnabled: true,
-  lightSoftEdge: 65,
-  lightPhotometric: 65,
-  visionSoftEdge: 55,
   peripheralEnabled: true,
   peripheralStart: 65,
   peripheralRange: 10,
@@ -203,8 +197,6 @@ const _cfg = {
   ...CLIENT_DEFAULTS
 };
 
-let _shadersPatched = false;
-let _sourcesPatched = false;
 let _postFilter: any = null;
 let _outdoorSources: any[] = [];
 let _outdoorPreviewOverride: OutdoorSpillConfig | null = null;
@@ -217,10 +209,6 @@ function readSetting(key: string, fallback: any) {
 }
 
 function syncCache() {
-  _cfg.lightsEnabled = Boolean(readSetting("lightsEnabled", WORLD_DEFAULTS.lightsEnabled));
-  _cfg.lightSoftEdge = clamp(Number(readSetting("lightSoftEdge", WORLD_DEFAULTS.lightSoftEdge)), 0, 100);
-  _cfg.lightPhotometric = clamp(Number(readSetting("lightPhotometric", WORLD_DEFAULTS.lightPhotometric)), 0, 100);
-  _cfg.visionSoftEdge = clamp(Number(readSetting("visionSoftEdge", WORLD_DEFAULTS.visionSoftEdge)), 0, 100);
   _cfg.peripheralEnabled = Boolean(readSetting("peripheralEnabled", WORLD_DEFAULTS.peripheralEnabled));
   _cfg.peripheralStart = clamp(Number(readSetting("peripheralStart", WORLD_DEFAULTS.peripheralStart)), 30, 90);
   _cfg.peripheralRange = clamp(Number(readSetting("peripheralRange", WORLD_DEFAULTS.peripheralRange)), 3, 30);
@@ -236,7 +224,6 @@ function syncCache() {
 let _outdoorSpillCacheScene: any = null;
 let _outdoorSpillCacheRaw: any = undefined;
 let _outdoorSpillCacheVal: OutdoorSpillConfig | null = null;
-const _resolvedLightCurveScratch = { softEdge: 0, photo: 0 };
 
 function getSceneOutdoorSpill(scene?: any): OutdoorSpillConfig {
   if (_outdoorPreviewOverride) return _outdoorPreviewOverride;
@@ -270,137 +257,7 @@ function refreshLightingAndVision(reinitLights = false) {
   if (canvas.app?.renderer) canvas.app.render();
 }
 
-/* ─── Subsystem 1: Soft Light Edges & Photometric Falloff Shaders ─── */
-
-function patchAdaptiveLightingShaders() {
-  if (_shadersPatched) return;
-  const ALS = foundry.canvas?.rendering?.shaders?.AdaptiveLightingShader;
-  if (!ALS) return;
-  _shadersPatched = true;
-
-  // 1) Inject uniform declarations into AdaptiveLightingShader.FRAGMENT_UNIFORMS (inherited by ALL light/vision shaders)
-  registerLightingShaderUniformsHook((base: string) => {
-    if (base.includes("ssSoftEdge")) return base;
-    return `${base}\n  uniform float ssSoftEdge;\n  uniform float ssPhotoStrength;\n`;
-  });
-
-  // 2) Smooth bright-to-dim transition without harsh concentric rings
-  ALS.SWITCH_COLOR = `
-    vec3 switchColor( in vec3 innerColor, in vec3 outerColor, in float dist ) {
-      float effAtt = max(attenuation, max(ssSoftEdge, ssPhotoStrength));
-      float attenuationStrength = effAtt * 0.7;
-      float lowerEdge = 0.99 - attenuationStrength;
-      float upperEdge = 1.01 + attenuationStrength;
-      float t = smoothstep(ratio * lowerEdge, clamp(ratio * upperEdge, 0.0001, 1.0), dist);
-      if ( !globalLight && (ssPhotoStrength > 0.001) ) {
-        float pBlend = smoothstep(max(0.0, ratio * 0.35), min(1.0, ratio + 0.45 * (1.0 - ratio) + 0.15), dist);
-        t = mix(t, pBlend, ssPhotoStrength * 0.75);
-      }
-      return mix(innerColor, outerColor, t);
-    }`;
-
-  // 3) Photometric inverse-square falloff + soft outer edge (strictly 0 at dist=1, vanilla when disabled)
-  ALS.FALLOFF = `
-    float ssVanillaFall = (attenuation != 0.0) ? smoothstep(1.0, 1.0 - attenuation, dist) : 1.0;
-    if ( !globalLight && ((ssSoftEdge > 0.001) || (ssPhotoStrength > 0.001)) ) {
-      float effAtt = max(attenuation, ssSoftEdge * 0.85);
-      float softOuter = (effAtt > 0.001) ? smoothstep(1.0, max(0.0, 1.0 - effAtt), dist) : 1.0;
-      float targetFall = softOuter;
-      if ( ssPhotoStrength > 0.001 ) {
-        float k = mix(0.4, 2.2, ssPhotoStrength);
-        float invMax = 1.0 / (1.0 + k);
-        float invSq = clamp((1.0 / (1.0 + k * dist * dist) - invMax) / (1.0 - invMax), 0.0, 1.0);
-        float taper = smoothstep(1.0, 0.86, dist);
-        float photo = invSq * taper;
-        float coreBoost = smoothstep(min(1.0, ratio + 0.45), 0.0, dist);
-        photo = mix(photo, max(photo, softOuter), 0.48 * coreBoost);
-        targetFall = mix(softOuter, photo, ssPhotoStrength * 0.75);
-      }
-      depth *= targetFall;
-    } else {
-      depth *= ssVanillaFall;
-    }
-  `;
-
-  // 4) Ensure every created shader instance carries 0.0 fallback for ssSoftEdge/ssPhotoStrength
-  // (AbstractBaseShader.create strips unknown keys via insertKeys: false before constructing the shader).
-  registerLightingShaderCreateHook((shader: any, defaultUniforms?: any) => {
-    const u = shader?.uniforms;
-    if (u) {
-      if (u.ssSoftEdge === undefined) u.ssSoftEdge = defaultUniforms?.ssSoftEdge ?? 0.0;
-      if (u.ssPhotoStrength === undefined) u.ssPhotoStrength = defaultUniforms?.ssPhotoStrength ?? 0.0;
-    }
-  });
-}
-
-function resolveLightCurveForSource(source: any): { softEdge: number; photo: number } {
-  _resolvedLightCurveScratch.softEdge = 0;
-  _resolvedLightCurveScratch.photo = 0;
-  if (!_cfg.clientEnabled || !_cfg.lightsEnabled) return _resolvedLightCurveScratch;
-  const GlobalCls = foundry.canvas?.sources?.GlobalLightSource;
-  if (GlobalCls && source instanceof GlobalCls) return _resolvedLightCurveScratch;
-  const DarknessCls = foundry.canvas?.sources?.PointDarknessSource;
-  if (DarknessCls && source instanceof DarknessCls) return _resolvedLightCurveScratch;
-
-  // Check per-light override flag (AmbientLightDocument or TokenDocument)
-  const doc = source?.object?.document;
-  const ov = doc?.flags?.[MODULE_ID]?.immersiveLight;
-  if (ov && typeof ov === "object") {
-    if (ov.mode === "off") return _resolvedLightCurveScratch;
-    if (ov.mode === "custom") {
-      _resolvedLightCurveScratch.softEdge = clamp(Number(ov.softEdge ?? _cfg.lightSoftEdge), 0, 100) / 100;
-      _resolvedLightCurveScratch.photo = clamp(Number(ov.photometric ?? _cfg.lightPhotometric), 0, 100) / 100;
-      return _resolvedLightCurveScratch;
-    }
-  }
-
-  // Outdoor spill virtual sources use their own high-softness photometric tail
-  if (typeof source?.sourceId === "string" && source.sourceId.startsWith(SPILL_PREFIX)) {
-    const spill = getSceneOutdoorSpill();
-    _resolvedLightCurveScratch.softEdge = clamp(spill.softness, 20, 100) / 100;
-    _resolvedLightCurveScratch.photo = 0.55;
-    return _resolvedLightCurveScratch;
-  }
-
-  _resolvedLightCurveScratch.softEdge = _cfg.lightSoftEdge / 100;
-  _resolvedLightCurveScratch.photo = _cfg.lightPhotometric / 100;
-  return _resolvedLightCurveScratch;
-}
-
-function patchLightAndVisionSources() {
-  if (_sourcesPatched) return;
-  _sourcesPatched = true;
-
-  // BaseLightSource#_updateCommonUniforms (shared hook with door-lighting)
-  registerBaseLightUniformsHook((source: any, shader: any) => {
-    const u = shader?.uniforms;
-    if (!u) return;
-    const { softEdge, photo } = resolveLightCurveForSource(source);
-    u.ssSoftEdge = softEdge;
-    u.ssPhotoStrength = photo;
-  });
-
-  // PointVisionSource#_updateCommonUniforms
-  if (typeof libWrapper?.register !== "function") return;
-  const VisionCls = foundry.canvas?.sources?.PointVisionSource;
-  if (VisionCls?.prototype?._updateCommonUniforms) {
-    const wrapVisionUniforms = function (this: any, wrapped: Function, shader: any) {
-      wrapped.call(this, shader);
-      const u = shader?.uniforms;
-      if (!u) return;
-      if (_cfg.clientEnabled && _cfg.visionSoftEdge > 0 && !this.isBlinded) {
-        u.ssSoftEdge = _cfg.visionSoftEdge / 100;
-        u.ssPhotoStrength = 0.0;
-      } else {
-        u.ssSoftEdge = 0.0;
-        u.ssPhotoStrength = 0.0;
-      }
-    };
-    libWrapper.register(MODULE_ID, "foundry.canvas.sources.PointVisionSource.prototype._updateCommonUniforms", wrapVisionUniforms, "WRAPPER");
-  }
-}
-
-/* ─── Subsystem 2 & 3: Creature Vision Profiles + Peripheral Vision Filter ─── */
+/* ─── Subsystem 1 & 2: Creature Vision Profiles + Peripheral Vision Filter ─── */
 
 const _autoProfileCache = new WeakMap<object, { key: string; profileId: string }>();
 
@@ -1111,10 +968,6 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
       }
 
       const worldUpdates: [string, any][] = [
-        ["lightsEnabled", Boolean(d.lightsEnabled)],
-        ["lightSoftEdge", clamp(Number(d.lightSoftEdge ?? _cfg.lightSoftEdge), 0, 100)],
-        ["lightPhotometric", clamp(Number(d.lightPhotometric ?? _cfg.lightPhotometric), 0, 100)],
-        ["visionSoftEdge", clamp(Number(d.visionSoftEdge ?? _cfg.visionSoftEdge), 0, 100)],
         ["peripheralEnabled", Boolean(d.peripheralEnabled)],
         ["peripheralStart", clamp(Number(d.peripheralStart ?? _cfg.peripheralStart), 30, 90)],
         ["peripheralRange", clamp(Number(d.peripheralRange ?? _cfg.peripheralRange), 3, 30)],
@@ -1172,13 +1025,11 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
     // Sub-field dimming
     const syncDisabled = () => {
       const clientOn = Boolean(el.querySelector('input[name="clientEnabled"]')?.checked ?? true);
-      const lightsOn = Boolean(el.querySelector('input[name="lightsEnabled"]')?.checked ?? _cfg.lightsEnabled);
       const periphOn = Boolean(el.querySelector('input[name="peripheralEnabled"]')?.checked ?? _cfg.peripheralEnabled);
       const profOn = Boolean(el.querySelector('input[name="profilesEnabled"]')?.checked ?? _cfg.profilesEnabled);
       const outPreset = el.querySelector('select[name="outdoorPreset"]')?.value ?? "off";
       const doorOn = Boolean(el.querySelector('input[name="doorLightingEnabled"]')?.checked ?? true);
 
-      el.querySelectorAll('[data-sub="lights"]').forEach((r: any) => r.classList.toggle("is-sub-disabled", !lightsOn || !clientOn));
       el.querySelectorAll('[data-sub="periph"]').forEach((r: any) => r.classList.toggle("is-sub-disabled", !periphOn || !clientOn));
       el.querySelectorAll('[data-sub="profiles"]').forEach((r: any) => r.classList.toggle("is-sub-disabled", !profOn || !clientOn));
       el.querySelectorAll('[data-sub="outdoor"]').forEach((r: any) => r.classList.toggle("is-sub-disabled", outPreset === "off"));
@@ -1199,10 +1050,6 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
       _cfg.clientEnabled = readChk("clientEnabled", _cfg.clientEnabled);
       _cfg.clientPeripheralScale = clamp(readVal("clientPeripheralScale", _cfg.clientPeripheralScale), 0, 150);
       if (game.user?.isGM) {
-        _cfg.lightsEnabled = readChk("lightsEnabled", _cfg.lightsEnabled);
-        _cfg.lightSoftEdge = clamp(readVal("lightSoftEdge", _cfg.lightSoftEdge), 0, 100);
-        _cfg.lightPhotometric = clamp(readVal("lightPhotometric", _cfg.lightPhotometric), 0, 100);
-        _cfg.visionSoftEdge = clamp(readVal("visionSoftEdge", _cfg.visionSoftEdge), 0, 100);
         _cfg.peripheralEnabled = readChk("peripheralEnabled", _cfg.peripheralEnabled);
         _cfg.peripheralStart = clamp(readVal("peripheralStart", _cfg.peripheralStart), 30, 90);
         _cfg.peripheralRange = clamp(readVal("peripheralRange", _cfg.peripheralRange), 3, 30);
@@ -1289,63 +1136,7 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 }
 
-/* ─── Document Config Sheet Injections (AmbientLight & Token) ─── */
-
-function injectAmbientLightConfigFields(app: any, html: any) {
-  const root = html instanceof HTMLElement ? html : html?.[0];
-  if (!root || root.querySelector("[data-ss-immersive-light]")) return;
-  const tab = root.querySelector('section[data-tab="advanced"], div[data-tab="advanced"]');
-  if (!tab) return;
-
-  const doc = app?.document;
-  const cur = doc?.flags?.[MODULE_ID]?.immersiveLight ?? {};
-  const mode = (cur.mode === "custom" || cur.mode === "off") ? cur.mode : "inherit";
-  const softEdge = clamp(Number(cur.softEdge ?? _cfg.lightSoftEdge), 0, 100);
-  const photometric = clamp(Number(cur.photometric ?? _cfg.lightPhotometric), 0, 100);
-
-  const fs = document.createElement("fieldset");
-  fs.setAttribute("data-ss-immersive-light", "true");
-  fs.innerHTML = `
-    <legend>${game.i18n.localize("showstopper.ImmersiveVision.LightOverride.Legend")}</legend>
-    <div class="form-group">
-      <label>${game.i18n.localize("showstopper.ImmersiveVision.LightOverride.Mode")}</label>
-      <div class="form-fields">
-        <select name="flags.${MODULE_ID}.immersiveLight.mode">
-          <option value="inherit" ${mode === "inherit" ? "selected" : ""}>${game.i18n.localize("showstopper.ImmersiveVision.LightOverride.Inherit")}</option>
-          <option value="custom" ${mode === "custom" ? "selected" : ""}>${game.i18n.localize("showstopper.ImmersiveVision.LightOverride.Custom")}</option>
-          <option value="off" ${mode === "off" ? "selected" : ""}>${game.i18n.localize("showstopper.ImmersiveVision.LightOverride.Off")}</option>
-        </select>
-      </div>
-    </div>
-    <div class="form-group" data-ss-light-custom="true" ${mode !== "custom" ? 'style="display:none"' : ""}>
-      <label>${game.i18n.localize("showstopper.ImmersiveVision.LightSoftEdge.Name")}</label>
-      <div class="form-fields">
-        <input type="range" name="flags.${MODULE_ID}.immersiveLight.softEdge" value="${softEdge}" min="0" max="100" step="5" />
-        <span class="range-value">${softEdge}%</span>
-      </div>
-    </div>
-    <div class="form-group" data-ss-light-custom="true" ${mode !== "custom" ? 'style="display:none"' : ""}>
-      <label>${game.i18n.localize("showstopper.ImmersiveVision.LightPhotometric.Name")}</label>
-      <div class="form-fields">
-        <input type="range" name="flags.${MODULE_ID}.immersiveLight.photometric" value="${photometric}" min="0" max="100" step="5" />
-        <span class="range-value">${photometric}%</span>
-      </div>
-    </div>
-  `;
-
-  const modeSel = fs.querySelector("select");
-  const customRows = fs.querySelectorAll('[data-ss-light-custom="true"]');
-  modeSel?.addEventListener("change", () => {
-    const show = modeSel.value === "custom";
-    customRows.forEach((r: any) => { r.style.display = show ? "" : "none"; });
-  });
-  fs.querySelectorAll('input[type="range"]').forEach((r: any) => {
-    const span = r.nextElementSibling;
-    r.addEventListener("input", () => { if (span) span.textContent = `${r.value}%`; });
-  });
-
-  tab.appendChild(fs);
-}
+/* ─── Document Config Sheet Injections (Token) ─── */
 
 function injectTokenConfigProfileField(app: any, html: any) {
   const root = html instanceof HTMLElement ? html : html?.[0];
@@ -1432,26 +1223,10 @@ Hooks.once("init", () => {
   });
 
   syncCache();
-  patchAdaptiveLightingShaders();
-  patchLightAndVisionSources();
-
-const _lightCurveCache = { softEdge: 0, photo: 0 };
-
-function getActiveLightCurve() {
-  if (_cfg.clientEnabled && _cfg.lightsEnabled) {
-    _lightCurveCache.softEdge = _cfg.lightSoftEdge / 100;
-    _lightCurveCache.photo = _cfg.lightPhotometric / 100;
-  } else {
-    _lightCurveCache.softEdge = 0;
-    _lightCurveCache.photo = 0;
-  }
-  return _lightCurveCache;
-}
 
   registerAPI("immersiveVision", {
     openSettings: (tab?: string) => new ImmersiveVisionConfig(tab ? { initialTab: tab } : {}).render(true),
     getConfig: () => ({ ..._cfg }),
-    getLightCurve: getActiveLightCurve,
     getProfiles: () => Object.values(VISION_PROFILES).map(p => ({ ...p })),
     resolveTokenProfile: (token: any) => ({ ...resolveTokenProfile(token) }),
     getOutdoorSpill: (scene?: any) => ({ ...getSceneOutdoorSpill(scene) }),
@@ -1507,13 +1282,6 @@ Hooks.on("updateScene", (scene: any, changed: any) => {
   }
 });
 
-Hooks.on("updateAmbientLight", (doc: any, changed: any) => {
-  if (doc?.parent?.id !== canvas?.scene?.id) return;
-  if (changed?.flags?.[MODULE_ID]?.immersiveLight !== undefined) {
-    refreshLightingAndVision(false);
-  }
-});
-
 Hooks.on("updateToken", (doc: any, changed: any) => {
   if (doc?.parent?.id !== canvas?.scene?.id) return;
   if (changed?.flags?.[MODULE_ID]?.visionProfile !== undefined) {
@@ -1522,7 +1290,6 @@ Hooks.on("updateToken", (doc: any, changed: any) => {
   }
 });
 
-Hooks.on("renderAmbientLightConfig", injectAmbientLightConfigFields);
 Hooks.on("renderTokenConfig", injectTokenConfigProfileField);
 Hooks.on("renderPrototypeTokenConfig", injectTokenConfigProfileField);
 

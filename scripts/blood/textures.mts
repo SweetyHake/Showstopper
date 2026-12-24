@@ -1954,7 +1954,7 @@ function ensureSnowWorldTile() {
   const canvas = document.createElement('canvas');
   canvas.width = S;
   canvas.height = S;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
   if (!ctx || typeof ctx.getImageData !== 'function') return null;
   const img = ctx.getImageData(0, 0, S, S);
   const d = img?.data;
@@ -2316,7 +2316,7 @@ export const BloodAtlas = {
     try {
       const cv = document.createElement('canvas');
       cv.width = cv.height = 512;
-      const g = cv.getContext('2d');
+      const g = cv.getContext('2d', { willReadFrequently: true }) || cv.getContext('2d');
       if (!g || typeof g.getImageData !== 'function') return null;
       g.drawImage(_snowAlbedoImg, 0, 0, 512, 512);
       const rgba = g.getImageData(0, 0, 512, 512).data;
@@ -2345,7 +2345,7 @@ export const BloodAtlas = {
       const size = rawSize >= 1024 ? 1024 : 512;
       const cv = document.createElement('canvas');
       cv.width = cv.height = size;
-      const g = cv.getContext('2d');
+      const g = cv.getContext('2d', { willReadFrequently: true }) || cv.getContext('2d');
       if (!g || typeof g.getImageData !== 'function') return null;
       g.drawImage(_snowAlbedoImg, 0, 0, size, size);
       const rgba = g.getImageData(0, 0, size, size).data;
@@ -2481,7 +2481,12 @@ export const BloodAtlas = {
     // packing idx * 2^24 | rgb | mat <= 2^34 gives an exact integer Map key
     const key = (idx * 0x1000000 + (parsed.r << 16) + (parsed.g << 8) + parsed.b) * 8 + mat.id;
     const cached = _tintCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      // True LRU promotion: keep hot blood/snow tiles from being evicted by FIFO churn
+      _tintCache.delete(key);
+      _tintCache.set(key, cached);
+      return cached;
+    }
     this.ensure();
     const { sx, sy } = cellOrigin(idx);
     // snow uses its OWN mask (clumps/powder);
@@ -2636,7 +2641,8 @@ export const BloodAtlas = {
 
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = CELL;
-    const ctx = canvas.getContext('2d');
+    const isSnowTile = isSnowMound || isSnowTrench || isSnowPrint;
+    const ctx = (isSnowTile ? canvas.getContext('2d', { willReadFrequently: true }) : null) || canvas.getContext('2d');
     ctx.drawImage(body, 0, 0);
 
     ctx.globalCompositeOperation = 'source-atop';
@@ -2644,7 +2650,7 @@ export const BloodAtlas = {
     if (material !== 2 && mat.detailAlpha > 0) {
       ctx.globalAlpha = mat.detailAlpha;
       ctx.drawImage(_detailAtlas, sx, sy, CELL, CELL, 0, 0, CELL, CELL);
-    } else if (isSnowMound || isSnowTrench || isSnowPrint) {
+    } else if (isSnowTile) {
       applySnowSurfaceTexture(ctx, snowParsed, rawLum, idx, isSnowTrench, isSnowPrint, texStyle, isTintedSnow);
     }
 
@@ -2682,9 +2688,9 @@ export const BloodAtlas = {
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
 
-    if (_tintCache.size > 768) {
+    if (_tintCache.size >= 384) {
       const oldest = _tintCache.keys().next().value;
-      _tintCache.delete(oldest);
+      if (oldest !== undefined) _tintCache.delete(oldest);
     }
     _tintCache.set(key, canvas);
     return canvas;

@@ -755,16 +755,29 @@ export class BloodStore {
   reconcile(data) {
     if (!data || !Array.isArray(data.stains)) return;
     const remote = data.stains;
-    const remoteMap = new Map(remote.map(s => [s.i, s]));
-    const localMap = new Map(this.stains.map(s => [s.i, s]));
+    const remoteIds = new Set();
+    const added = [];
+    const changed = [];
+    for (let i = 0; i < remote.length; i++) {
+      const s = remote[i];
+      if (!s) continue;
+      remoteIds.add(s.i);
+      const idx = this._idxById.get(s.i);
+      if (idx === undefined) {
+        added.push(s);
+      } else {
+        const l = this.stains[idx];
+        if (l !== s && !stainEquals(l, s)) changed.push(s);
+      }
+    }
 
-    const added = remote.filter(s => !localMap.has(s.i));
     const removedIds = [];
-    for (const id of localMap.keys()) if (!remoteMap.has(id)) removedIds.push(id);
-    const changed = remote.filter(s => {
-      const l = localMap.get(s.i);
-      return l !== undefined && l !== s && !stainEquals(l, s);
-    });
+    if (remoteIds.size !== this.stains.length || added.length > 0) {
+      for (let i = 0; i < this.stains.length; i++) {
+        const id = this.stains[i].i;
+        if (!remoteIds.has(id)) removedIds.push(id);
+      }
+    }
 
     if (added.length || removedIds.length || changed.length) {
       // "Young" IDs: socket ops minted AFTER the flag snapshot (`id >= flag.nextId`)
@@ -774,28 +787,92 @@ export class BloodStore {
       // only: changed/added flag records are applied normally, while an erased young
       // stain survives until its removal flushes (<= PERSIST_DEBOUNCE_MS).
       const watermark = Number(data.nextId);
-      const young = Number.isFinite(watermark) && watermark > 0
-        ? (id) => id >= watermark
-        : () => false;
-      const aliveRemoved = removedIds.filter(id => !young(id));
-      const changedIds = changed.map(s => s.i);
-      const removeIds = [...aliveRemoved, ...changedIds];
-      // mark BEFORE replacing: outgoing IDs may belong to buckets absent from
-      // the new set — flush must explicitly DELETE those buckets from the flag
-      // rather than only rewriting surviving ones
-      this._markAllBucketsDirty();
-      // carry surviving young stains over into the new set: the rebuild below
-      // replaces `this.stains` with the flag contents, where they don't exist yet
-      const youngLocal = removedIds.length > aliveRemoved.length
-        ? this.stains.filter(s => young(s.i))
-        : [];
-      this.stains = [...remote.map(s => ({ ...s })), ...youngLocal];
-      this._idsRebuild();
-      this._gridRebuild();
-      this._renderer?.removeStains(removeIds);
-      // flag reconciliation = existing blood: no delayed appear animation;
-      // invalidate = true because stains may have moved, so incremental overdraw is invalid
-      this._renderer?.addStains([...changed, ...added], { defer: false, invalidate: true });
+      const hasWatermark = Number.isFinite(watermark) && watermark > 0;
+      const aliveRemoved = hasWatermark
+        ? removedIds.filter(id => id < watermark)
+        : removedIds;
+
+      if (added.length || aliveRemoved.length || changed.length) {
+        const changedIds = changed.map(s => s.i);
+        const removeIds = [...aliveRemoved, ...changedIds];
+        // mark BEFORE replacing: outgoing IDs may belong to buckets absent from
+        // the new set — flush must explicitly DELETE those buckets from the flag
+        // rather than only rewriting surviving ones
+        this._markAllBucketsDirty();
+
+        const deltaCount = added.length + aliveRemoved.length + changed.length;
+        if (this.stains.length > 64 && deltaCount < this.stains.length * 0.45) {
+          // Incremental update: touch only changed/removed/added entries instead of cloning
+          // and rebuilding the entire stain array + spatial grid on every 3s flag echo.
+          let needRecalcMaxS = false;
+          for (let i = 0; i < changed.length; i++) {
+            const next = { ...changed[i] };
+            const idx = this._idxById.get(next.i);
+            if (idx === undefined) continue;
+            const prev = this.stains[idx];
+            this.stains[idx] = next;
+            this._gridRemove(prev);
+            this._bucketRemove(prev);
+            this._gridAdd(next);
+            this._bucketAdd(next);
+            if (Math.min(Number(prev.s) || 0, MAX_STAIN_S) >= this._maxS && (Number(next.s) || 0) < (Number(prev.s) || 0)) {
+              needRecalcMaxS = true;
+            }
+          }
+          if (aliveRemoved.length) {
+            let minIdx = Infinity;
+            const kill = new Set();
+            for (let i = 0; i < aliveRemoved.length; i++) {
+              const id = aliveRemoved[i];
+              const idx = this._idxById.get(id);
+              if (idx === undefined || kill.has(id)) continue;
+              kill.add(id);
+              if (idx < minIdx) minIdx = idx;
+              const st = this.stains[idx];
+              this._ids.delete(id);
+              this._idxById.delete(id);
+              this._gridRemove(st);
+              this._bucketRemove(st);
+              if (Math.min(Number(st.s) || 0, MAX_STAIN_S) >= this._maxS) needRecalcMaxS = true;
+            }
+            if (minIdx < Infinity) {
+              let w = minIdx;
+              for (let r = minIdx; r < this.stains.length; r++) {
+                const st = this.stains[r];
+                if (!kill.has(st.i)) {
+                  this.stains[w] = st;
+                  this._idxById.set(st.i, w);
+                  w++;
+                }
+              }
+              this.stains.length = w;
+            }
+          }
+          for (let i = 0; i < added.length; i++) {
+            const next = { ...added[i] };
+            if (this._ids.has(next.i)) continue;
+            this._ids.add(next.i);
+            this._idxById.set(next.i, this.stains.length);
+            this.stains.push(next);
+            this._gridAdd(next);
+            this._bucketAdd(next);
+          }
+          if (needRecalcMaxS) this._recalcMaxS();
+        } else {
+          // carry surviving young stains over into the new set: the rebuild below
+          // replaces `this.stains` with the flag contents, where they don't exist yet
+          const youngLocal = removedIds.length > aliveRemoved.length
+            ? this.stains.filter(s => hasWatermark && s.i >= watermark)
+            : [];
+          this.stains = [...remote.map(s => ({ ...s })), ...youngLocal];
+          this._idsRebuild();
+          this._gridRebuild();
+        }
+        this._renderer?.removeStains(removeIds);
+        // flag reconciliation = existing blood: no delayed appear animation;
+        // invalidate = true because stains may have moved, so incremental overdraw is invalid
+        this._renderer?.addStains([...changed, ...added], { defer: false, invalidate: true });
+      }
     }
     const nextId = Number(data.nextId) || 1;
     for (const s of this.stains) if (s.i >= this.nextId) this.nextId = s.i + 1;
@@ -896,24 +973,46 @@ export class BloodStore {
 
     this._persisting = this._persisting.then(async () => {
       try {
-        for (const b of dirty) {
-          const list = byBucket.get(b);
-          if (list) {
-            await scene.setFlag(MODULE_ID, `${FLAG_KEY}.b${b}`, { stains: list });
-            this._knownBuckets.add(b);
-          } else {
-            await scene.setFlag(MODULE_ID, `${FLAG_KEY}.b${b}`, null); // empty bucket — delete key
-            this._knownBuckets.delete(b);
+        if (typeof scene.update === 'function') {
+          // Single atomic Scene.update() instead of N+2 sequential setFlag() round-trips:
+          // eliminates duplicate network broadcasts and repeated updateScene/reconcile spikes on all clients.
+          const prefix = `flags.${MODULE_ID}.${FLAG_KEY}`;
+          const patch: Record<string, any> = {};
+          for (const b of dirty) {
+            const list = byBucket.get(b);
+            if (list) patch[`${prefix}.b${b}`] = { stains: list };
+            else patch[`${prefix}.-=b${b}`] = null;
           }
-        }
-        if (legacy) await scene.setFlag(MODULE_ID, `${FLAG_KEY}.stains`, null); // legacy array migrated into buckets
-        if (writeNextId) {
-          await scene.setFlag(MODULE_ID, `${FLAG_KEY}.nextId`, nextId);
-          persisted.nextId = nextId;
-        }
-        if (writeVersion) {
-          await scene.setFlag(MODULE_ID, `${FLAG_KEY}.v`, 2);
-          persisted.v = 2;
+          if (legacy) patch[`${prefix}.-=stains`] = null;
+          if (writeNextId) patch[`${prefix}.nextId`] = nextId;
+          if (writeVersion) patch[`${prefix}.v`] = 2;
+          await scene.update(patch);
+          for (const b of dirty) {
+            if (byBucket.has(b)) this._knownBuckets.add(b);
+            else this._knownBuckets.delete(b);
+          }
+          if (writeNextId) persisted.nextId = nextId;
+          if (writeVersion) persisted.v = 2;
+        } else {
+          for (const b of dirty) {
+            const list = byBucket.get(b);
+            if (list) {
+              await scene.setFlag(MODULE_ID, `${FLAG_KEY}.b${b}`, { stains: list });
+              this._knownBuckets.add(b);
+            } else {
+              await scene.setFlag(MODULE_ID, `${FLAG_KEY}.b${b}`, null); // empty bucket — delete key
+              this._knownBuckets.delete(b);
+            }
+          }
+          if (legacy) await scene.setFlag(MODULE_ID, `${FLAG_KEY}.stains`, null); // legacy array migrated into buckets
+          if (writeNextId) {
+            await scene.setFlag(MODULE_ID, `${FLAG_KEY}.nextId`, nextId);
+            persisted.nextId = nextId;
+          }
+          if (writeVersion) {
+            await scene.setFlag(MODULE_ID, `${FLAG_KEY}.v`, 2);
+            persisted.v = 2;
+          }
         }
         this._flushRetries = 0;
       } catch (e) {

@@ -54,10 +54,23 @@ const CATEGORY_COLORS = {
 const PHYSICAL_CATEGORIES = new Set(["slashing", "piercing", "bludgeoning"]);
 const CALC_TTL_MS = 4500;
 const MUTE_TTL_MS = 2800;
-const BURST_WINDOW_MS = 420;
+const BURST_WINDOW_MS = 1150;
 const POPUP_LIFETIME_SEC = 1.56;
 const SPIN_START_RATIO = 0.57;
 const CACHE_CAP = 160;
+const OVERLAP_SOLVER_ITERS = 10;
+const OVERLAP_MIN_ALPHA = 0.14;
+/** Axis-aligned half-extents of a rotated rectangle (halfW x halfH rotated by rad). */
+function rotatedHalfExtents(halfW, halfH, rad) {
+    if (!rad)
+        return { hw: halfW, hh: halfH };
+    const c = Math.abs(Math.cos(rad));
+    const s = Math.abs(Math.sin(rad));
+    return {
+        hw: halfW * c + halfH * s,
+        hh: halfW * s + halfH * c
+    };
+}
 const _calcStore = new Map();
 const _preVitals = new Map();
 const PRE_VITALS_TTL_MS = 2000;
@@ -77,9 +90,13 @@ function _tickAll2DPopups() {
         return;
     }
     const rawDms = _shared2DTicker?.deltaMS;
-    const dtSec = Math.min(Math.max((Number.isFinite(rawDms) ? rawDms : 16.67) / 1000, 0), 0.1);
-    for (const popup of _active2DPopups) {
+    const rawDtSec = Math.min(Math.max((Number.isFinite(rawDms) ? rawDms : 16.67) / 1000, 0), 0.1);
+    const dtSec = rawDtSec * getTimeScale();
+    for (const popup of [..._active2DPopups]) {
         popup._stepFrame(dtSec);
+    }
+    if (_active2DPopups.size > 1) {
+        _resolve2DPopupOverlaps();
     }
     if (!_active2DPopups.size)
         _stopShared2DTicker();
@@ -115,8 +132,11 @@ function _tickAll3DPopups(nowMs) {
         ? Math.min(Math.max((ts - _shared3DLastMs) / 1000, 0), 0.1) * getTimeScale()
         : 0;
     _shared3DLastMs = ts;
-    for (const popup of _active3DPopups) {
+    for (const popup of [..._active3DPopups]) {
         popup._stepFrame3D(dtSec);
+    }
+    if (_active3DPopups.size > 1) {
+        _resolve3DPopupOverlaps();
     }
     if (_active3DPopups.size && typeof requestAnimationFrame === "function") {
         _shared3DRafId = requestAnimationFrame(_tickAll3DPopups);
@@ -288,23 +308,138 @@ function claimBurstSlot(tokenId) {
     const now = Date.now();
     const prev = _burstSlots.get(tokenId);
     if (!prev || now - prev.lastAt > BURST_WINDOW_MS) {
-        _burstSlots.set(tokenId, { nextSlot: 1, lastAt: now });
+        const baseSide = Math.random() < 0.5 ? -1 : 1;
+        _burstSlots.set(tokenId, { nextSlot: 1, baseSide, lastAt: now });
         if (_burstSlots.size > CACHE_CAP) {
             const oldest = _burstSlots.keys().next().value;
             if (oldest)
                 _burstSlots.delete(oldest);
         }
-        return 0;
+        return { slot: 0, baseSide };
     }
     const slot = prev.nextSlot++;
     prev.lastAt = now;
-    return slot;
+    return { slot, baseSide: prev.baseSide };
+}
+/**
+ * Iterative AABB separation across all active 2D popups so simultaneous multi-type hits,
+ * rapid attacks, and tightly packed AoE targets never visually overlap.
+ */
+function _resolve2DPopupOverlaps() {
+    const list = [];
+    for (const p of _active2DPopups) {
+        if (!p.disposed && p.root && !p.root.destroyed && p.curAlpha >= OVERLAP_MIN_ALPHA) {
+            list.push(p);
+        }
+    }
+    if (list.length < 2)
+        return;
+    const gridScale = (Number(canvas?.dimensions?.size) || 100) / 100;
+    const pad = Math.max(6, Math.round(8 * gridScale));
+    const extents = list.map((p) => rotatedHalfExtents(p.halfW, p.halfH, Number(p.root?.rotation) || 0));
+    for (let iter = 0; iter < OVERLAP_SOLVER_ITERS; iter++) {
+        let moved = false;
+        for (let i = 0; i < list.length; i++) {
+            const a = list[i];
+            const ea = extents[i];
+            for (let j = i + 1; j < list.length; j++) {
+                const b = list[j];
+                const eb = extents[j];
+                const ax = a.baseX + a.sepX;
+                const ay = a.baseY + a.sepY;
+                const bx = b.baseX + b.sepX;
+                const by = b.baseY + b.sepY;
+                const dx = bx - ax;
+                const dy = by - ay;
+                const minW = ea.hw + eb.hw + pad;
+                const minH = ea.hh + eb.hh + pad;
+                const ox = minW - Math.abs(dx);
+                const oy = minH - Math.abs(dy);
+                if (ox <= 0 || oy <= 0)
+                    continue;
+                moved = true;
+                // Prefer separating along the shorter penetration axis; break ties cleanly using fan side / age
+                if (ox < oy * 0.92) {
+                    const dirX = dx !== 0 ? Math.sign(dx) : (b.side !== a.side ? b.side : (b.slot >= a.slot ? 1 : -1));
+                    const push = ox * 0.5 + 0.5;
+                    a.sepX -= dirX * push;
+                    b.sepX += dirX * push;
+                }
+                else {
+                    // Older popup rises higher, newer stays slightly lower to preserve natural cascade flow
+                    const dirY = dy !== 0 ? Math.sign(dy) : (b.elapsedSec <= a.elapsedSec ? 1 : -1);
+                    const push = oy * 0.5 + 0.5;
+                    a.sepY -= dirY * push;
+                    b.sepY += dirY * push;
+                }
+            }
+        }
+        if (!moved)
+            break;
+    }
+    for (const p of list) {
+        p.root.position.set(p.baseX + p.sepX, p.baseY + p.sepY);
+    }
+}
+/** Iterative AABB separation in screen coordinates for active 3D Canvas popups. */
+function _resolve3DPopupOverlaps() {
+    const list = [];
+    for (const p of _active3DPopups) {
+        if (!p.disposed && p.domEl && p.curVisible3D && p.curAlpha >= OVERLAP_MIN_ALPHA) {
+            list.push(p);
+        }
+    }
+    if (list.length < 2)
+        return;
+    const pad = 8;
+    const extents = list.map((p) => rotatedHalfExtents(p.halfW, p.halfH, p.curRot3D));
+    for (let iter = 0; iter < OVERLAP_SOLVER_ITERS; iter++) {
+        let moved = false;
+        for (let i = 0; i < list.length; i++) {
+            const a = list[i];
+            const ea = extents[i];
+            for (let j = i + 1; j < list.length; j++) {
+                const b = list[j];
+                const eb = extents[j];
+                const ax = a.baseX + a.sepX;
+                const ay = a.baseY + a.sepY;
+                const bx = b.baseX + b.sepX;
+                const by = b.baseY + b.sepY;
+                const dx = bx - ax;
+                const dy = by - ay;
+                const ox = (ea.hw + eb.hw + pad) - Math.abs(dx);
+                const oy = (ea.hh + eb.hh + pad) - Math.abs(dy);
+                if (ox <= 0 || oy <= 0)
+                    continue;
+                moved = true;
+                if (ox < oy * 0.92) {
+                    const dirX = dx !== 0 ? Math.sign(dx) : (b.side !== a.side ? b.side : (b.slot >= a.slot ? 1 : -1));
+                    const push = ox * 0.5 + 0.5;
+                    a.sepX -= dirX * push;
+                    b.sepX += dirX * push;
+                }
+                else {
+                    const dirY = dy !== 0 ? Math.sign(dy) : (b.elapsedSec <= a.elapsedSec ? 1 : -1);
+                    const push = oy * 0.5 + 0.5;
+                    a.sepY -= dirY * push;
+                    b.sepY += dirY * push;
+                }
+            }
+        }
+        if (!moved)
+            break;
+    }
+    for (const p of list) {
+        const x = p.baseX + p.sepX;
+        const y = p.baseY + p.sepY;
+        p.domEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%) scale(${p.curScale3D.toFixed(3)}) rotate(${p.curRot3D.toFixed(3)}rad)`;
+    }
 }
 // ─────────────────────────────────────────────────────────────────────────────
 // Single Combat Popup Rendering & Animation
 // ─────────────────────────────────────────────────────────────────────────────
 class FloatingCombatPopup {
-    constructor(token, item, slot = 0) {
+    constructor(token, item, slot = 0, baseSide = 1) {
         this.token = token;
         this.item = item;
         this.root = null;
@@ -313,24 +448,40 @@ class FloatingCombatPopup {
         this.timerId = null;
         this.anchor3D = null;
         this.disposed = false;
+        this.slot = slot;
         this.elapsedSec = 0;
+        this.sepX = 0;
+        this.sepY = 0;
+        this.halfW = 20;
+        this.halfH = 18;
+        this.curAlpha = 1;
+        this.curVisible3D = false;
+        this.curScale3D = 1;
+        this.curRot3D = 0;
+        this.rawW3D = 40;
+        this.rawH3D = 36;
         const gridScale = (Number(canvas?.dimensions?.size) || 100) / 100;
         const center = token.center ?? { x: token.x ?? 0, y: token.y ?? 0 };
-        this.originX = center.x;
-        this.originY = center.y;
-        // Alternating left/right fan spread in bursts with natural velocity and acceleration jitter
-        const side = slot === 0
-            ? (Math.random() < 0.5 ? -1 : 1)
-            : (slot % 2 === 1 ? 1 : -1);
-        this.vx = side * (6 + Math.random() * 24) * gridScale;
-        this.ax = side * (26 + Math.random() * 34) * gridScale;
-        this.vy = -(48 + Math.random() * 32) * gridScale;
-        this.ay = (38 + Math.random() * 26) * gridScale;
-        this.spinVel = side * (1.8 + Math.random() * 2.6);
+        // Strict alternating left/right fan spread per burst so consecutive popups never launch into the same lane
+        const side = slot % 2 === 0 ? baseSide : -baseSide;
+        const tier = Math.floor(slot / 2);
+        this.side = side;
+        const spreadX = slot === 0 ? 0 : side * (16 + Math.min(tier, 3) * 18) * gridScale;
+        const spreadY = -Math.min(tier, 3) * 14 * gridScale;
+        this.originX = center.x + spreadX;
+        this.originY = center.y + spreadY;
+        this.baseX = this.originX;
+        this.baseY = this.originY;
+        const tierBoost = Math.min(tier, 4);
+        this.vx = side * (10 + tierBoost * 12 + Math.random() * 14) * gridScale;
+        this.ax = side * (26 + tierBoost * 8 + Math.random() * 22) * gridScale;
+        this.vy = -(52 + tierBoost * 14 + Math.random() * 18) * gridScale;
+        this.ay = (38 + Math.random() * 22) * gridScale;
+        this.spinVel = side * (1.8 + Math.random() * 2.2);
         _livePopups.add(this);
         const delayMs = slot === 0
-            ? Math.round(Math.random() * 90)
-            : Math.round(slot * 115 + Math.random() * 85);
+            ? 0
+            : Math.min(Math.round(slot * 85 + Math.random() * 30), 420);
         if (delayMs > 0) {
             this.timerId = timeController.setTimeout(() => {
                 this.timerId = null;
@@ -339,6 +490,63 @@ class FloatingCombatPopup {
         }
         else {
             this._mount();
+        }
+    }
+    _measureLabelBounds(spec, scale = 1) {
+        const estW = Math.max(spec.fontSize * 0.72, spec.caption.length * spec.fontSize * 0.56) + 10;
+        const estH = spec.fontSize * 1.05 + 8;
+        let w = estW;
+        let h = estH;
+        if (this.labelNode) {
+            const lw = Number(this.labelNode.width);
+            const lh = Number(this.labelNode.height);
+            if (Number.isFinite(lw) && lw > 4)
+                w = lw;
+            if (Number.isFinite(lh) && lh > 4)
+                h = lh;
+        }
+        else if (this.domEl) {
+            const dw = Number(this.domEl.offsetWidth);
+            const dh = Number(this.domEl.offsetHeight);
+            if (Number.isFinite(dw) && dw > 4)
+                w = dw;
+            if (Number.isFinite(dh) && dh > 4)
+                h = dh;
+        }
+        this.halfW = Math.max(10, w * 0.5 * scale);
+        this.halfH = Math.max(10, h * 0.5 * scale);
+    }
+    _placeClearOfActive2D() {
+        const gridScale = (Number(canvas?.dimensions?.size) || 100) / 100;
+        const pad = Math.max(4, Math.round(6 * gridScale));
+        for (let iter = 0; iter < OVERLAP_SOLVER_ITERS; iter++) {
+            let hit = false;
+            for (const other of _active2DPopups) {
+                if (other === this || other.disposed || other.curAlpha < OVERLAP_MIN_ALPHA)
+                    continue;
+                const oxX = other.baseX + other.sepX;
+                const oxY = other.baseY + other.sepY;
+                const myX = this.baseX + this.sepX;
+                const myY = this.baseY + this.sepY;
+                const dx = myX - oxX;
+                const dy = myY - oxY;
+                const penX = (this.halfW + other.halfW + pad) - Math.abs(dx);
+                const penY = (this.halfH + other.halfH + pad) - Math.abs(dy);
+                if (penX <= 0 || penY <= 0)
+                    continue;
+                hit = true;
+                if (penX < penY) {
+                    const dirX = dx !== 0 ? Math.sign(dx) : this.side;
+                    this.sepX += dirX * (penX + 1);
+                }
+                else {
+                    // Shift newly mounted popup upward if clear, otherwise away along dy
+                    const dirY = dy !== 0 ? Math.sign(dy) : -1;
+                    this.sepY += dirY * (penY + 1);
+                }
+            }
+            if (!hit)
+                break;
         }
     }
     _mount() {
@@ -358,12 +566,17 @@ class FloatingCombatPopup {
         root.zIndex = CONFIG?.Canvas?.groups?.interface?.zIndexScrollingText
             ?? CONFIG?.Canvas?.groups?.interface?.zIndex
             ?? 1000;
-        root.position.set(this.originX, this.originY);
-        const textObj = this._createLabel();
+        const spec = this._resolveLabelSpec();
+        const textObj = this._createLabel(spec);
         textObj.anchor.set(0.5, 0.5);
         root.addChild(textObj);
         this.root = root;
         this.labelNode = textObj;
+        this._measureLabelBounds(spec, 1);
+        this.baseX = this.originX;
+        this.baseY = this.originY;
+        this._placeClearOfActive2D();
+        root.position.set(this.baseX + this.sepX, this.baseY + this.sepY);
         canvas.interface.addChild(root);
         _active2DPopups.add(this);
         _ensureShared2DTicker();
@@ -396,8 +609,8 @@ class FloatingCombatPopup {
         const fontFamily = this.item.fontOverride || activeFontFamily();
         return { caption, color, fontSize, fontFamily, fontWeight, fontStyle };
     }
-    _createLabel() {
-        const { caption, color, fontSize, fontFamily, fontWeight, fontStyle } = this._resolveLabelSpec();
+    _createLabel(spec = this._resolveLabelSpec()) {
+        const { caption, color, fontSize, fontFamily, fontWeight, fontStyle } = spec;
         const PreciseText = foundry.canvas.containers.PreciseText;
         const style = PreciseText.getTextStyle({
             fontFamily,
@@ -447,6 +660,12 @@ class FloatingCombatPopup {
         el.style.opacity = "0";
         host.appendChild(el);
         this.domEl = el;
+        const estW = Math.max(spec.fontSize * 0.72, spec.caption.length * spec.fontSize * 0.56) + 10;
+        const estH = spec.fontSize * 1.05 + 8;
+        const dw = Number(el.offsetWidth);
+        const dh = Number(el.offsetHeight);
+        this.rawW3D = Number.isFinite(dw) && dw > 4 ? dw : estW;
+        this.rawH3D = Number.isFinite(dh) && dh > 4 ? dh : estH;
         this.anchor3D = this._resolveAnchor3D();
         this._stepFrame3D(0);
         if (!this.disposed) {
@@ -471,6 +690,7 @@ class FloatingCombatPopup {
             this.anchor3D = anchor;
         const proj = anchor ? project3DToScreen(anchor) : null;
         if (!proj || !proj.visible) {
+            this.curVisible3D = false;
             this.domEl.style.opacity = "0";
         }
         else {
@@ -481,9 +701,17 @@ class FloatingCombatPopup {
                 const spinSec = (u - SPIN_START_RATIO) * POPUP_LIFETIME_SEC;
                 rot = this.spinVel * spinSec;
             }
-            const x = proj.x + dx;
-            const y = proj.y + dy;
-            this.domEl.style.opacity = String(computePopupAlpha(u));
+            this.curVisible3D = true;
+            this.curScale3D = proj.scale;
+            this.curRot3D = rot;
+            this.curAlpha = computePopupAlpha(u);
+            this.halfW = Math.max(10, this.rawW3D * 0.5 * proj.scale);
+            this.halfH = Math.max(10, this.rawH3D * 0.5 * proj.scale);
+            this.baseX = proj.x + dx;
+            this.baseY = proj.y + dy;
+            const x = this.baseX + this.sepX;
+            const y = this.baseY + this.sepY;
+            this.domEl.style.opacity = String(this.curAlpha);
             this.domEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%) scale(${proj.scale.toFixed(3)}) rotate(${rot.toFixed(3)}rad)`;
         }
     }
@@ -498,8 +726,11 @@ class FloatingCombatPopup {
         // Uniformly accelerated ballistic trajectory s = v₀·t + ½·a·t²
         const dx = this.vx * s + 0.5 * this.ax * s * s;
         const dy = this.vy * s + 0.5 * this.ay * s * s;
-        this.root.position.set(this.originX + dx, this.originY + dy);
-        this.root.alpha = computePopupAlpha(u);
+        this.baseX = this.originX + dx;
+        this.baseY = this.originY + dy;
+        this.curAlpha = computePopupAlpha(u);
+        this.root.position.set(this.baseX + this.sepX, this.baseY + this.sepY);
+        this.root.alpha = this.curAlpha;
         // Keep the number upright during the first half of flight for legibility, then spin along the arc
         if (u >= SPIN_START_RATIO) {
             const spinSec = (u - SPIN_START_RATIO) * POPUP_LIFETIME_SEC;
@@ -552,8 +783,8 @@ function spawnLocalBatch(token, batch) {
     for (const entry of batch) {
         if (!entry || typeof entry !== "object")
             continue;
-        const slot = claimBurstSlot(key);
-        new FloatingCombatPopup(token, entry, slot);
+        const { slot, baseSide } = claimBurstSlot(key);
+        new FloatingCombatPopup(token, entry, slot, baseSide);
     }
 }
 function broadcastTokenPopups(token, batch) {

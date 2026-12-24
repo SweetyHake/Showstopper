@@ -589,6 +589,7 @@ function _createTrack(key) {
         complete: false,
         streaming: false,
         tainted: false,
+        uvBoxReady: false,
         firstSampleMs: 0,
         lastSampleMs: 0,
         lastBinIdx: -1,
@@ -789,7 +790,9 @@ export function sampleVideoMotionWarp(video, outWarp, texture, outRect) {
         const binIdx = Math.floor(phase * track.binCount) % track.binCount;
         if (!track.filled[binIdx] && (now - _lastGlobalSampleMs) >= GLOBAL_SAMPLE_COOLDOWN_MS) {
             _lastGlobalSampleMs = now;
-            if (!track.refModel) {
+            if (!track.uvBoxReady) {
+                // Split tight-box probe and LK reference capture across two frames so we never issue
+                // two synchronous drawImage+getImageData readbacks inside the same PIXI render frame.
                 const boxRes = _detectTightSubjectUvBox(video);
                 if (boxRes === 'tainted') {
                     track.tainted = true;
@@ -798,22 +801,25 @@ export function sampleVideoMotionWarp(video, outWarp, texture, outRect) {
                 }
                 if (boxRes !== 'not-ready') {
                     _setTrackUvBox(track, boxRes);
-                    const cap = _captureCroppedVideoFrame(video, track.uvBox, _rawLumaScratch, _rawAlphaScratch);
-                    if (cap === 'tainted') {
-                        track.tainted = true;
-                        outWarp.fill(0);
-                        return false;
-                    }
-                    if (cap === 'ok') {
-                        track.refModel = buildLkReferenceModel(_rawLumaScratch, _rawAlphaScratch, FINE_DIM);
-                        track.firstSampleMs = now;
-                        track.lastSampleMs = now;
-                        const off = binIdx * WARP_FLOATS;
-                        track.bins.fill(0, off, off + WARP_FLOATS);
-                        track.filled[binIdx] = 1;
-                        track.filledCount = 1;
-                        track.liveWarp.fill(0);
-                    }
+                    track.uvBoxReady = true;
+                }
+            }
+            else if (!track.refModel) {
+                const cap = _captureCroppedVideoFrame(video, track.uvBox, _rawLumaScratch, _rawAlphaScratch);
+                if (cap === 'tainted') {
+                    track.tainted = true;
+                    outWarp.fill(0);
+                    return false;
+                }
+                if (cap === 'ok') {
+                    track.refModel = buildLkReferenceModel(_rawLumaScratch, _rawAlphaScratch, FINE_DIM);
+                    track.firstSampleMs = now;
+                    track.lastSampleMs = now;
+                    const off = binIdx * WARP_FLOATS;
+                    track.bins.fill(0, off, off + WARP_FLOATS);
+                    track.filled[binIdx] = 1;
+                    track.filledCount = 1;
+                    track.liveWarp.fill(0);
                 }
             }
             else {
@@ -862,7 +868,7 @@ export function sampleVideoMotionWarp(video, outWarp, texture, outRect) {
     // Streaming fallback (>30s or non-finite duration)
     if ((now - track.lastSampleMs) >= STREAM_SAMPLE_INTERVAL_MS && (now - _lastGlobalSampleMs) >= GLOBAL_SAMPLE_COOLDOWN_MS) {
         _lastGlobalSampleMs = now;
-        if (!track.refModel) {
+        if (!track.uvBoxReady) {
             const boxRes = _detectTightSubjectUvBox(video);
             if (boxRes === 'tainted') {
                 track.tainted = true;
@@ -871,17 +877,20 @@ export function sampleVideoMotionWarp(video, outWarp, texture, outRect) {
             }
             if (boxRes !== 'not-ready') {
                 _setTrackUvBox(track, boxRes);
-                const cap = _captureCroppedVideoFrame(video, track.uvBox, _rawLumaScratch, _rawAlphaScratch);
-                if (cap === 'tainted') {
-                    track.tainted = true;
-                    outWarp.fill(0);
-                    return false;
-                }
-                if (cap === 'ok') {
-                    track.refModel = buildLkReferenceModel(_rawLumaScratch, _rawAlphaScratch, FINE_DIM);
-                    track.firstSampleMs = now;
-                    track.lastSampleMs = now;
-                }
+                track.uvBoxReady = true;
+            }
+        }
+        else if (!track.refModel) {
+            const cap = _captureCroppedVideoFrame(video, track.uvBox, _rawLumaScratch, _rawAlphaScratch);
+            if (cap === 'tainted') {
+                track.tainted = true;
+                outWarp.fill(0);
+                return false;
+            }
+            if (cap === 'ok') {
+                track.refModel = buildLkReferenceModel(_rawLumaScratch, _rawAlphaScratch, FINE_DIM);
+                track.firstSampleMs = now;
+                track.lastSampleMs = now;
             }
         }
         else {

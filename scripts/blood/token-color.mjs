@@ -11,6 +11,7 @@
  */
 import { MODULE_ID } from '../config.mjs';
 import { parseColor } from './colors.mjs';
+import { hasLazyDeltaOverrides } from './util.mjs';
 /** Showstopper's built-in creature physiology palette: creature type → #rrggbbaa
  *  (dnd5e / pf2e taxonomy). */
 const BUILTIN_CREATURE_ICHOR_PALETTE = Object.freeze({
@@ -94,6 +95,12 @@ function _asTokenDoc(tokenOrDoc) {
 function _asTokenActor(tokenOrDoc) {
     if (!tokenOrDoc)
         return null;
+    const doc = _asTokenDoc(tokenOrDoc);
+    // Avoid triggering Foundry v14 lazy ActorDelta materialization on untouched unlinked NPCs
+    // while still honoring persisted delta overrides (flags/type/name) after reload.
+    if (doc && !doc.actorLink && doc.isLazyDelta && !hasLazyDeltaOverrides(doc)) {
+        return doc.baseActor ?? (doc.actorId ? globalThis.game?.actors?.get?.(doc.actorId) ?? null : null);
+    }
     if (tokenOrDoc.actor)
         return tokenOrDoc.actor;
     if (tokenOrDoc.documentName === 'Token')
@@ -156,7 +163,7 @@ const OUR_COLOR_FLAG = Object.freeze({ scope: MODULE_ID, key: 'bloodColor' });
 const LEGACY_COLOR_FLAG = Object.freeze({ scope: 'splatter', key: 'bloodColor' });
 function _tokenFlagColor(token) {
     const doc = _asTokenDoc(token);
-    const actor = _asTokenActor(token) ?? doc?.actor;
+    const actor = _asTokenActor(token);
     const read = (flag) => parseColor(doc?.flags?.[flag.scope]?.[flag.key]
         ?? actor?.flags?.[flag.scope]?.[flag.key]);
     return read(OUR_COLOR_FLAG) ?? read(LEGACY_COLOR_FLAG);
@@ -193,6 +200,44 @@ export function footprintSubtypeOfStyle(style) {
         return 3;
     return 0;
 }
+const _footprintStyleCache = new Map();
+const FOOTPRINT_STYLE_CACHE_MAX = 512;
+function _classifyFootprintBio(bioTag, ctypes) {
+    const key = ctypes.length ? `${bioTag}\0${ctypes.join(',')}` : bioTag;
+    const hit = _footprintStyleCache.get(key);
+    if (hit !== undefined) {
+        _footprintStyleCache.delete(key);
+        _footprintStyleCache.set(key, hit);
+        return hit;
+    }
+    let res = 'boot';
+    if (bioTag && GHOST_CREATURE_RE.test(bioTag)) {
+        res = 'none';
+    }
+    else if (ctypes.some(t => t.includes('ooze')) || (bioTag && SLITHER_CREATURE_RE.test(bioTag))) {
+        res = 'slither';
+    }
+    else if (bioTag && HOOF_CREATURE_RE.test(bioTag)) {
+        res = 'hoof';
+    }
+    else if (bioTag && CLAW_CREATURE_RE.test(bioTag)) {
+        res = 'claw';
+    }
+    else if (ctypes.some(t => t.includes('dragon') || t.includes('monstrosity') || t.includes('fiend') || t.includes('aberration'))) {
+        // Exception: if a monstrosity/fiend is explicitly named as a wolf/hound/cat/bear/gnoll, give it paws
+        res = (bioTag && PAW_CREATURE_RE.test(bioTag)) ? 'paw' : 'claw';
+    }
+    else if ((bioTag && PAW_CREATURE_RE.test(bioTag)) || ctypes.some(t => t.includes('beast'))) {
+        res = 'paw';
+    }
+    if (_footprintStyleCache.size >= FOOTPRINT_STYLE_CACHE_MAX) {
+        const oldest = _footprintStyleCache.keys().next().value;
+        if (oldest !== undefined)
+            _footprintStyleCache.delete(oldest);
+    }
+    _footprintStyleCache.set(key, res);
+    return res;
+}
 /**
  * Resolve token footprint style (`'boot' | 'paw' | 'claw' | 'hoof' | 'slither' | 'none'`).
  * Priority:
@@ -203,7 +248,7 @@ export function footprintSubtypeOfStyle(style) {
  */
 export function resolveTokenFootprintStyle(tokenOrDoc) {
     const doc = _asTokenDoc(tokenOrDoc);
-    const actor = _asTokenActor(tokenOrDoc) ?? doc?.actor;
+    const actor = _asTokenActor(tokenOrDoc);
     let rawFlag = null;
     try {
         rawFlag = doc?.getFlag?.(MODULE_ID, 'footprintStyle')
@@ -240,32 +285,9 @@ export function resolveTokenFootprintStyle(tokenOrDoc) {
                 return 'none';
         }
     }
-    if (bioTag && GHOST_CREATURE_RE.test(bioTag))
-        return 'none';
-    // 2) Oozes, swarms, snakes, worms, and tentacles leave a wavy slither trail
-    if (swarm || ctypes.some(t => t.includes('ooze')))
+    if (swarm)
         return 'slither';
-    if (bioTag && SLITHER_CREATURE_RE.test(bioTag))
-        return 'slither';
-    // 3) Ungulates (horses, boars, deer, minotaurs, centaurs)
-    if (bioTag && HOOF_CREATURE_RE.test(bioTag))
-        return 'hoof';
-    // 4) Three-toed clawed feet (dragons, monstrosities, reptiles, birds, spiders, skeletons, ghouls, fiends)
-    if (bioTag && CLAW_CREATURE_RE.test(bioTag))
-        return 'claw';
-    if (ctypes.some(t => t.includes('dragon') || t.includes('monstrosity') || t.includes('fiend') || t.includes('aberration'))) {
-        // Exception: if a monstrosity/fiend is explicitly named as a wolf/hound/cat/bear/gnoll, give it paws
-        if (bioTag && PAW_CREATURE_RE.test(bioTag))
-            return 'paw';
-        return 'claw';
-    }
-    // 5) Soft padded animal paws (wolves, bears, cats, dogs, gnolls, tabaxi, lycanthropes)
-    if (bioTag && PAW_CREATURE_RE.test(bioTag))
-        return 'paw';
-    if (ctypes.some(t => t.includes('beast')))
-        return 'paw';
-    // 6) Default — humanoid boot / foot
-    return 'boot';
+    return _classifyFootprintBio(bioTag, ctypes);
 }
 /* --------------------------- blood color field in token config --------------------------- */
 /**

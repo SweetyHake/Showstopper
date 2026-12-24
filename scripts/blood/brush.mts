@@ -37,7 +37,7 @@ import { pushBloodOp } from './undo.mjs';
 import { getTokenBlood, getTokenBloodColor, clearTokenBlood } from './bloodied.mjs';
 import { SNOW_LEVEL, MAX_SNOW_LEVEL, snowLevelToFeet, SNOW_SHADOW_COLOR, burySnowTracksAt, hasSnowAdapter } from './snow-bridge.mjs';
 import { parseColor } from './colors.mjs';
-import { elevOf, wallProfile, WALL_RADIUS_K, worldTime } from './util.mjs';
+import { elevOf, invalidateSettingCache, settingGet, wallProfile, WALL_RADIUS_K, worldTime } from './util.mjs';
 import {
   is3DCanvasActive,
   get3DCanvasElement,
@@ -54,11 +54,11 @@ const TAU = Math.PI * 2;
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 const _cset = (key, value) => {
+  invalidateSettingCache(key);
   try { game.settings.set(MODULE_ID, key, value); } catch { /* noop */ }
+  invalidateSettingCache(key);
 };
-const _cget = (key, fallback) => {
-  try { return game.settings.get(MODULE_ID, key) ?? fallback; } catch { return fallback; }
-};
+const _cget = (key, fallback) => settingGet(key, fallback);
 
 export class BloodBrush {
   declare getStore; declare getRenderer; declare onTokenWashed; declare active; declare mode; declare _hud; declare _ring; declare _ringZoom; declare _ringSize; declare _elevTag; declare _elevTagTimer; declare _stroke; declare _eraseIds; declare _eraseRecs; declare _eraseTokens; declare _eraseAt; declare _eraseQueryBuf; declare _dragged; declare _uiPress; declare _bound; declare _prevCursor; declare _prevDrawingsInteractive; declare _touchWarned; declare _hudSyncPending;
@@ -156,7 +156,7 @@ export class BloodBrush {
     if (!silent) this._hud?.refresh();
   }
 
-  /** Current brush parameters read from client settings. */
+  /** Current brush parameters read from client settings (TTL-cached via `settingGet` in live sessions). */
   _params() {
     const material = (hasSnowAdapter() && Math.round(Number(_cget('bloodBrushMaterial', 0))) === 2) ? 2 : 0;
     return {
@@ -377,10 +377,10 @@ export class BloodBrush {
    *  Core uses `autoDensity`: the canvas bounding rect is ALREADY in logical CSS pixels
    *  expected by `stage.toLocal` — multiplying by `view.width / rect.width` is wrong
    *  (with `pixelRatioResolutionScaling` enabled it skewed stamps by DPR). */
-  _toScene(e) {
+  _toScene(e, hit3d: any = undefined) {
     if (is3DCanvasActive()) {
-      const hit3d = raycast3DCursor(e.clientX, e.clientY);
-      if (hit3d) return hit3d;
+      const hit = hit3d !== undefined ? hit3d : raycast3DCursor(e.clientX, e.clientY);
+      if (hit) return hit;
     }
     const view = canvas.app.view;
     const rect = view.getBoundingClientRect();
@@ -393,7 +393,7 @@ export class BloodBrush {
     }
   }
 
-  _startStroke(e) {
+  _startStroke(e, hit3d: any = undefined) {
     try { canvas?.currentMouseManager?.cancel?.(); } catch { /* noop */ }
     try {
       if (canvas?.controls?.select?.active) {
@@ -401,7 +401,7 @@ export class BloodBrush {
         canvas.controls.select.clear?.();
       }
     } catch { /* noop */ }
-    const p = this._toScene(e);
+    const p = this._toScene(e, hit3d);
     const captureEl = (is3DCanvasActive() ? get3DCanvasElement() : null) ?? canvas?.app?.view;
     try { captureEl?.setPointerCapture?.(e.pointerId); } catch { /* noop */ }
     this._dragged = true;
@@ -426,7 +426,7 @@ export class BloodBrush {
         elevation3D: Number.isFinite(p.elevation) ? p.elevation : null
       });
     } else if (this.mode === 'paint') {
-      this._stamp(p.x, p.y, null, Number.isFinite(p.elevation) ? p.elevation : null);
+      this._stamp(p.x, p.y, null, Number.isFinite(p.elevation) ? p.elevation : null, params);
     }
   }
 
@@ -451,18 +451,21 @@ export class BloodBrush {
       return;
     }
     this._uiPress = false;
-    this._moveRing(e);
+    const hit3d = is3DCanvasActive() ? raycast3DCursor(e.clientX, e.clientY) : undefined;
+    this._moveRing(e, hit3d);
     if (this._stroke) this._endStroke();
     const ae = document.activeElement as HTMLElement | null;
     if (ae && ae !== document.body && typeof ae.blur === 'function') ae.blur();
     e.preventDefault();
     e.stopPropagation();
-    this._startStroke(e);
+    this._startStroke(e, hit3d);
   }
 
   _onPointerMove(e) {
     if (!this.active) return;
-    this._moveRing(e);
+    const in3d = is3DCanvasActive();
+    const hit3d = in3d ? raycast3DCursor(e.clientX, e.clientY) : undefined;
+    this._moveRing(e, hit3d);
     // RMB-drag pans the camera natively — mark as DRAGGED so `contextmenu` on
     // release does not mistake it for a stationary click and exit brush mode
     if (e.buttons & 2) this._dragged = true;
@@ -474,7 +477,7 @@ export class BloodBrush {
       // Seamless continuation when LMB stays held over canvas without a UI drag (e.g.
       // after a transient blur/pointercancel or window-focus activation click)
       if (!this._uiPress && e.pointerType !== 'touch' && this._isCanvasTarget(e)) {
-        this._startStroke(e);
+        this._startStroke(e, hit3d);
       }
       return;
     }
@@ -486,8 +489,8 @@ export class BloodBrush {
       return;
     }
     this._dragged = true;
-    if (is3DCanvasActive()) e.stopPropagation();
-    const p = this._toScene(e);
+    if (in3d) e.stopPropagation();
+    const p = this._toScene(e, hit3d);
     const dx = p.x - this._stroke.lx;
     const dy = p.y - this._stroke.ly;
     const dist = Math.hypot(dx, dy);
@@ -521,7 +524,7 @@ export class BloodBrush {
       // `spacing`, which on the next event would push `t` negative and fling stamps
       // far BEHIND the cursor across the screen
       const t = Math.min(1, Math.max(0, (dist - budget + spacing) / Math.max(dist, 1e-6)));
-      this._stamp(this._stroke.lx + dx * t, this._stroke.ly + dy * t, dir, Number.isFinite(p.elevation) ? p.elevation : null);
+      this._stamp(this._stroke.lx + dx * t, this._stroke.ly + dy * t, dir, Number.isFinite(p.elevation) ? p.elevation : null, params);
       budget -= spacing;
       stamped++;
     }
@@ -717,10 +720,10 @@ export class BloodBrush {
     return Number.isFinite(z) && z > 0 ? z : 1;
   }
 
-  _moveRing(e) {
+  _moveRing(e, hit3d: any = undefined) {
     if (!this._ring) return;
     if (is3DCanvasActive()) {
-      this._updateRingSize3D(e);
+      this._updateRingSize3D(e, hit3d);
     } else if (this._stageZoom() !== this._ringZoom) {
       this._updateRingSize();
     }
@@ -728,11 +731,11 @@ export class BloodBrush {
     this._ring.style.top = `${e.clientY}px`;
   }
 
-  _updateRingSize3D(e) {
+  _updateRingSize3D(e, hit3d: any = undefined) {
     if (!this._ring) return;
     try {
       const size = this._params().size;
-      const hit = raycast3DCursor(e?.clientX, e?.clientY);
+      const hit = hit3d !== undefined ? hit3d : raycast3DCursor(e?.clientX, e?.clientY);
       const projPx = hit ? project3DBrushDiameterPx(hit, size) : null;
       const px = Math.max(8, Math.min(480, projPx ?? size));
       this._ringSize = size;
@@ -829,13 +832,7 @@ export class BloodBrush {
   }
 
   _syncCount() {
-    // Full DOM refresh at most once per frame — per-stamp-batch refresh causes layout thrash
-    if (this._hudSyncPending) return;
-    this._hudSyncPending = true;
-    requestAnimationFrame(() => {
-      this._hudSyncPending = false;
-      if (this.active) this._hud?.refresh();
-    });
+    // HUD has no live stain-count display; avoid triggering ~60 DOM/i18n mutations per stroke frame.
   }
 
   /* ------------------------------- painting ------------------------------- */
@@ -845,11 +842,11 @@ export class BloodBrush {
    * selected type. Lands on the highest surface NO HIGHER than `elev`; a surface
    * elevation jump (> 0.51) assigns a fall delay `d` so blood "drops down".
    */
-  _stamp(x, y, dir, overrideElev: number | null = null) {
+  _stamp(x, y, dir, overrideElev: number | null = null, params = this._params()) {
     const store = this.store;
     const renderer = this.renderer;
     if (!store || !renderer || !this._stroke) return;
-    const p = this._params();
+    const p = params;
 
     const curLvl = currentLevelId();
     const brushCeiling = levelBaseElevation() + p.elev;
@@ -1522,9 +1519,11 @@ export class BloodBrush {
       const tokId = doc?.id ?? token.id;
       if (tokId) this.onTokenWashed?.(tokId);
 
-      const actor = token.actor ?? doc?.actor;
-      const carrierKey = (doc?.actorLink && actor?.id)
-        ? `actor:${actor.id}`
+      const linkedActorId = doc?.actorLink
+        ? (doc.actorId ?? (doc.isLazyDelta ? null : (token.actor?.id ?? doc.actor?.id)))
+        : null;
+      const carrierKey = linkedActorId
+        ? `actor:${linkedActorId}`
         : `token:${tokId ?? i}`;
       if (this._eraseTokens.has(carrierKey)) continue;
 

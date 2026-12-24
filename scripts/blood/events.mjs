@@ -27,7 +27,7 @@ import { bloodZoneModeAt } from './zones.mjs';
 import { maybeCorpseImprint } from './corpse.mjs';
 import { registerRawHandler, emitGM } from '../core/socket-manager.mjs';
 import { SYSTEM_HP_PATHS, hpShare, deathFailsPath, hpPaths, prop, num, getHp, getHpMax, bloodEnabled, bloodDisabled, hasBleedStatus, statusBleedOn, isBleeding, isDeadDoc, PRONE_RE, isCrawlingOrDragged, resolveToken, woundDepth, isBloodlessWound, hasBloodyHit, markBloodlessWound, markBloodyHit, clearBloodlessWound, resetBloodlessWounds } from './vitals.mjs';
-import { TAU, clamp, settingGet, elevOf, tsizeOf, worldTime, hexOf, wallProfile, wallRayHit, isSplashBlockedByWall, WALL_RADIUS_K } from './util.mjs';
+import { TAU, clamp, hasLazyDeltaOverrides, settingGet, elevOf, tsizeOf, worldTime, hexOf, wallProfile, wallRayHit, isSplashBlockedByWall, WALL_RADIUS_K } from './util.mjs';
 import { WallProfiles } from './walls.mjs';
 import { TileSticker } from './tile-stick.mjs';
 import { TrailEngine, resolveMoveAction } from './trail.mjs';
@@ -754,7 +754,14 @@ export class BloodEventHooks {
         }
         clearBloodlessWound(doc, { clearBloody: true });
         this._trail.forget(doc.id);
-        if (doc.actor) {
+        if (doc && !doc.actorLink && doc.isLazyDelta) {
+            if (doc.uuid && doc.actorId) {
+                const synthUuid = `${doc.uuid}.Actor.${doc.actorId}`;
+                this._oldHp.delete(synthUuid);
+                this._oldDeathFails.delete(synthUuid);
+            }
+        }
+        else if (doc?.actor) {
             this._oldHp.delete(doc.actor.uuid); // keyed by actor uuid
             this._oldDeathFails.delete(doc.actor.uuid);
         }
@@ -2221,10 +2228,12 @@ export class BloodEventHooks {
                 const elev1 = hasElevChange ? Number(changes.elevation) : elev0;
                 if (hasElevChange) {
                     const moveAct = getMoveAction();
+                    const lazyNoEffects = Boolean(doc && !doc.actorLink && doc.isLazyDelta && !hasLazyDeltaOverrides(doc, { effectsOnly: true }));
                     const isFall = Boolean(options?.fall === true
-                        || doc?.actor?.statuses?.has?.('falling')
-                        || doc?.statuses?.has?.('falling')
-                        || (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('falling')));
+                        || (lazyNoEffects
+                            ? doc?.baseActor?.statuses?.has?.('falling')
+                            : (doc?.actor?.statuses?.has?.('falling') || (typeof doc?.hasStatusEffect === 'function' && doc.hasStatusEffect('falling'))))
+                        || doc?.statuses?.has?.('falling'));
                     const drop = elev0 - elev1;
                     const landSurfE = surfaceAt(cx, cy, elev1, lvlId).e;
                     // Falling from height (>= 10 ft) onto ground or elevated surface snow blasts a deep impact crater!

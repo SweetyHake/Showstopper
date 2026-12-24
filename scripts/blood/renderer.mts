@@ -48,9 +48,65 @@ const HF_PAD_SCENE = 160; // max world-space margin for crisp 3D snow heightfiel
 const HF_PAD_SE_SCENE = 116; // symmetric SE query margin for subMembers (covers L7 ~112 px shadow projection + 2.5D rim)
 const HF_CACHE_PAD_NW = Math.ceil(HF_PAD_SCENE * 0.5) + 2; // 82 hf-texels: world-chunk hfCache always covers L2..L7 without pad misses
 const HF_CACHE_PAD_SE = 24; // 24 hf-texels: covers rWide(10) + blur + margin (centered 3D snow domes, no upward prism shift)
-const HF_CACHE_SOFT_BUDGET_BYTES = 36 * 1024 * 1024; // Tier-1a soft LRU: drop rebuildable carvedH/finalH while keeping base H + sparse carveAcc/bermAcc warm!
-const HF_CACHE_HARD_BUDGET_BYTES = 44 * 1024 * 1024; // Tier-2 hard LRU cap for 30–50 chunk Boundless maps (prevents 400+ MB GC spikes)
+const HF_CACHE_SOFT_BUDGET_BYTES = 56 * 1024 * 1024; // Tier-1a soft LRU: drop rebuildable carvedH/finalH while keeping base H + sparse carveAcc/bermAcc warm!
+const HF_CACHE_HARD_BUDGET_BYTES = 80 * 1024 * 1024; // Tier-2 hard LRU cap for 40–60 chunk Boundless maps (prevents 400+ MB GC spikes)
 const HF_CACHE_MIN_HOT = 4; // keep the 4 most-recently-used chunks hot (eliminates thrashing at 4-chunk corner intersections)
+const CHUNK_VRAM_LRU_MIN = 40; // only dispose offscreen chunk GPU textures on huge maps (>40 chunks)
+const CHUNK_VRAM_IDLE_MS = 45000; // keep recently panned chunks resident on GPU for 45s
+const BASE_CANVAS_POOL_MAX = 4; // reuse 1024×1024 fade-in base canvases instead of 4 MB GC spikes per hit
+
+let _BloodOverlaySpriteClass: any = null;
+function _getBloodOverlaySpriteClass(): any {
+  if (_BloodOverlaySpriteClass) return _BloodOverlaySpriteClass;
+  class BloodOverlaySprite extends PIXI.Sprite {
+    declare _ssRenderer: any;
+    declare _ssFadeWrapped: boolean;
+    declare _ssAlphaTick: number;
+    constructor(tex: any, renderer: any) {
+      super(tex);
+      this.eventMode = 'none';
+      this._ssRenderer = renderer;
+      this._ssFadeWrapped = true;
+      this._ssAlphaTick = -1;
+    }
+    updateTransform() {
+      const parentMesh: any = this.parent;
+      if (parentMesh && this._ssRenderer) {
+        this.alpha = this._ssRenderer._computeOverlayAlpha(parentMesh);
+        const tick = canvas?.app?.ticker?.lastTime;
+        this._ssAlphaTick = typeof tick === 'number' ? tick : -1;
+      }
+      const baseUpdate = (PIXI.Sprite.prototype as any).updateTransform;
+      if (typeof baseUpdate === 'function') return baseUpdate.call(this);
+    }
+    _render(pixiRenderer: any) {
+      const parentMesh: any = this.parent;
+      if (parentMesh && this._ssRenderer) {
+        const tick = canvas?.app?.ticker?.lastTime;
+        const alreadySynced = typeof tick === 'number' && tick === this._ssAlphaTick;
+        const nextAlpha = alreadySynced ? this.alpha : this._ssRenderer._computeOverlayAlpha(parentMesh);
+        this.alpha = nextAlpha;
+        this.worldAlpha = nextAlpha * (parentMesh.worldAlpha ?? 1);
+        if (this.worldAlpha <= 0.001) return;
+      }
+      const baseRender = (PIXI.Sprite.prototype as any)._render;
+      if (typeof baseRender === 'function') return baseRender.call(this, pixiRenderer);
+    }
+  }
+  _BloodOverlaySpriteClass = BloodOverlaySprite;
+  return _BloodOverlaySpriteClass;
+}
+
+/** First index in `members` (sorted ascending by `i`) whose `i >= minId`. */
+function _lowerBoundById(members: any[], minId: number): number {
+  let lo = 0, hi = members.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (members[mid].i < minId) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 const FLUSH_SNOW_BUDGET_MS = 3.5; // tight frame budget for 3D snow heightfield bakes so erasing/walking stays locked at 60–144 FPS
 const STRIP_MAX_AREA_SNOW = 280 * 280; // max world px² per progressive snow strip bake (~2–3 ms/frame)
 const STRIP_MAX_AREA_BLOOD = 512 * 512; // max world px² per progressive dense-blood strip bake
@@ -6020,7 +6076,7 @@ function _hfClearCacheRect(chunk: any, bounds: { x0: number; y0: number; x1: num
 }
 
 export class BloodRenderer {
-  declare scale; declare stains; declare chunks; declare _dirty; declare _dirtyRects; declare _flushScheduled; declare _flushRafId; declare _uploadRafId; declare _lastFlushTick; declare _destroyed; declare _deferred; declare _deferredIds; declare _replacedHold; declare _fading; declare _clock; declare _ids; declare _stainIdx; declare _stainById; declare _members; declare _sorted; declare _carveMembers; declare _bloodMembers; declare _l1Members; declare _bloodCounts; declare _nonSnowCounts; declare _lowSnowCounts; declare _medSnowCounts; declare _driftCounts; declare _tallDriftCounts; declare _currentDriftPass; declare _fullRedraw; declare _opaqueTex; declare _scratchCarve; declare _scratchMask; declare _scratchOverlayCarve; declare _scratchOverlayMask; declare _hfOutCanvas; declare _hfShadowCanvas; declare _hfBodyCanvas; declare _hfMaskCanvas; declare _hfOutImg; declare _hfShadowImg; declare _hfBodyImg; declare _hfMaskImg; declare _hfOutU32; declare _hfShadowU32; declare _hfBodyU32; declare _hfDirtyBodySlot; declare _hfDirtyAuxSlot; declare _hfBlockMask; declare _hfBlockMaxH; declare _hfBlockMinH; declare _hfBlockUpMaxH; declare _hfChangedBlkMask; declare _hfChangedBlkMaxH; declare _hfMeltBlkMask; declare _hfH; declare _hfH2; declare _hfTierAcc; declare _hfSnowId; declare _hfTierId; declare _hfMaskBuf; declare _hfTintR; declare _hfTintG; declare _hfTintB; declare _hfTintA; declare _hfTierTintR; declare _hfTierTintG; declare _hfTierTintB; declare _hfTierTintA; declare _hfBloodR; declare _hfBloodG; declare _hfBloodB; declare _hfBloodCore; declare _hfBloodHalo; declare _hfBloodDry; declare _hfUseSeq; declare _flushSeq; declare _carveRebuildFlushSeq; declare _lastSnowPuffAt; declare _flushOnce; declare _frameUploads; declare _pendingUploads; declare _uploadScheduled; declare _flushPendingUploadsOnce; declare _elevContainers; declare _sortLayer; declare _sort; declare _age; declare _overlays; declare _panCullHook;
+  declare scale; declare stains; declare chunks; declare _dirty; declare _dirtyRects; declare _flushScheduled; declare _flushRafId; declare _uploadRafId; declare _lastFlushTick; declare _destroyed; declare _deferred; declare _deferredIds; declare _replacedHold; declare _fading; declare _chunkFading; declare _baseCanvasPool; declare _clock; declare _ids; declare _stainIdx; declare _stainById; declare _members; declare _sorted; declare _carveMembers; declare _bloodMembers; declare _l1Members; declare _bloodCounts; declare _nonSnowCounts; declare _lowSnowCounts; declare _medSnowCounts; declare _driftCounts; declare _tallDriftCounts; declare _currentDriftPass; declare _fullRedraw; declare _opaqueTex; declare _scratchCarve; declare _scratchMask; declare _scratchOverlayCarve; declare _scratchOverlayMask; declare _hfOutCanvas; declare _hfShadowCanvas; declare _hfBodyCanvas; declare _hfMaskCanvas; declare _hfOutImg; declare _hfShadowImg; declare _hfBodyImg; declare _hfMaskImg; declare _hfOutU32; declare _hfShadowU32; declare _hfBodyU32; declare _hfDirtyBodySlot; declare _hfDirtyAuxSlot; declare _hfBlockMask; declare _hfBlockMaxH; declare _hfBlockMinH; declare _hfBlockUpMaxH; declare _hfChangedBlkMask; declare _hfChangedBlkMaxH; declare _hfMeltBlkMask; declare _hfH; declare _hfH2; declare _hfTierAcc; declare _hfSnowId; declare _hfTierId; declare _hfMaskBuf; declare _hfTintR; declare _hfTintG; declare _hfTintB; declare _hfTintA; declare _hfTierTintR; declare _hfTierTintG; declare _hfTierTintB; declare _hfTierTintA; declare _hfBloodR; declare _hfBloodG; declare _hfBloodB; declare _hfBloodCore; declare _hfBloodHalo; declare _hfBloodDry; declare _hfUseSeq; declare _flushSeq; declare _carveRebuildFlushSeq; declare _lastSnowPuffAt; declare _flushOnce; declare _frameUploads; declare _pendingUploads; declare _uploadScheduled; declare _flushPendingUploadsOnce; declare _elevContainers; declare _sortLayer; declare _sort; declare _age; declare _overlays; declare _panCullHook;
   /** @param {{scale?: number}} opts bake resolution scale (0.25..1) */
   constructor({ scale = 0.5 } = {}) {
     this.scale = Math.min(1, Math.max(0.25, Number(scale) || 0.5));
@@ -6036,7 +6092,9 @@ export class BloodRenderer {
     this._deferred = [];   // stains awaiting delayed spawn (d): { st, due, replacePrev? }
     this._deferredIds = new Set();
     this._replacedHold = new Map(); // id → snapshot of removed stain during two-step replacement (removeStains + addStains with d > 0)
-    this._fading = new Map(); // i → { start, ms, grow, st } (st is a direct reference, avoiding O(N) lookup)
+    this._fading = new Map(); // i → { start, ms, grow, st, step, keys } (st is a direct reference, avoiding O(N) lookup)
+    this._chunkFading = new Map(); // chunkKey → Set<stainId>: O(1) animated check + O(k) minFade lookup
+    this._baseCanvasPool = []; // reusable fade-in base canvases (avoids 4 MB Canvas2D allocs on every combat hit)
     this._clock = null;    // ticker callback for deferred/fading stains
     this._ids = new Set(); // activated IDs — O(1) dedup in addStains
     this._stainIdx = new Map();  // id → index in this.stains (O(1) removal/replacement without indexOf/filter)
@@ -6145,11 +6203,13 @@ export class BloodRenderer {
     });
   }
 
-  /** Fast O(chunks) frustum culling (zero allocations on canvasPan). */
+  /** Fast O(chunks) frustum culling (zero allocations on canvasPan) + soft VRAM disposal on huge maps. */
   _cullChunks() {
     if (this._destroyed || !this.chunks.size) return;
     const vp = getViewportWorldRect(0.30);
-    for (const [, ch] of this.chunks) {
+    const checkVram = Boolean(vp && this.chunks.size > CHUNK_VRAM_LRU_MIN);
+    const now = checkVram ? performance.now() : 0;
+    for (const [key, ch] of this.chunks) {
       const sp = ch?.sprite;
       if (!sp) continue;
       if (!vp) {
@@ -6158,7 +6218,86 @@ export class BloodRenderer {
       }
       const x0 = sp.position?.x ?? 0;
       const y0 = sp.position?.y ?? 0;
-      sp.renderable = !(x0 + CHUNK < vp.x0 || x0 > vp.x1 || y0 + CHUNK < vp.y0 || y0 > vp.y1);
+      const visible = !(x0 + CHUNK < vp.x0 || x0 > vp.x1 || y0 + CHUNK < vp.y0 || y0 > vp.y1);
+      sp.renderable = visible;
+      if (checkVram) {
+        if (visible) {
+          ch._hiddenSince = null;
+        } else if (ch._hiddenSince == null) {
+          ch._hiddenSince = now;
+        } else if (
+          ch.baked &&
+          !ch.texDirty &&
+          !this._dirty.has(key) &&
+          !this._pendingUploads.has(ch) &&
+          (now - ch._hiddenSince) > CHUNK_VRAM_IDLE_MS
+        ) {
+          const baseTex = ch.tex?.baseTexture;
+          if (baseTex && typeof baseTex.dispose === 'function' && baseTex._glTextures && Object.keys(baseTex._glTextures).length > 0) {
+            try {
+              baseTex.dispose();
+              ch.uploadRect = null;
+              ch.uploadFull = false;
+            } catch { /* noop */ }
+          }
+        }
+      }
+    }
+  }
+
+  _acquireBaseCanvas(px: number) {
+    for (let i = this._baseCanvasPool.length - 1; i >= 0; i--) {
+      const cv = this._baseCanvasPool[i];
+      if (cv && cv.width === px && cv.height === px) {
+        this._baseCanvasPool.splice(i, 1);
+        const c = cv.getContext('2d');
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.clearRect(0, 0, px, px);
+        return cv;
+      }
+    }
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = px;
+    return cv;
+  }
+
+  _releaseBaseCanvas(chunk: any) {
+    if (!chunk?.base) return;
+    const cv = chunk.base;
+    chunk.base = null;
+    chunk.baseMinFade = 0;
+    chunk.lastFadeRect = null;
+    if (!this._destroyed && this._baseCanvasPool.length < BASE_CANVAS_POOL_MAX) {
+      this._baseCanvasPool.push(cv);
+    }
+  }
+
+  _addFading(st: any, now: number, keys: string[] | null) {
+    this._fading.set(st.i, { start: now, ms: Number(st.f), grow: !!st.g, st, step: -1, keys });
+    if (keys) {
+      for (let i = 0; i < keys.length; i++) {
+        const mk = keys[i];
+        let set = this._chunkFading.get(mk);
+        if (!set) { set = new Set(); this._chunkFading.set(mk, set); }
+        set.add(st.i);
+      }
+    }
+  }
+
+  _deleteFading(id: number) {
+    const f = this._fading.get(id);
+    if (!f) return;
+    this._fading.delete(id);
+    const keys = f.keys;
+    if (keys) {
+      for (let i = 0; i < keys.length; i++) {
+        const mk = keys[i];
+        const set = this._chunkFading.get(mk);
+        if (set) {
+          set.delete(id);
+          if (!set.size) this._chunkFading.delete(mk);
+        }
+      }
     }
   }
 
@@ -6513,8 +6652,7 @@ export class BloodRenderer {
     this._dirtyRects.set(key, null);
     const chunk = this.chunks.get(key);
     if (chunk) {
-      chunk.base = null;
-      chunk.baseMinFade = 0;
+      this._releaseBaseCanvas(chunk);
       chunk.snowBaseValid = false;
       chunk.snowBaseDirty = true;
       chunk.snowBaseDirtyRect = null;
@@ -6617,7 +6755,7 @@ export class BloodRenderer {
     for (const rec of this._overlays.values()) {
       if (rec.texDirty && rec.tex) {
         this._pendingUploads.delete(rec);
-        this._updateTex(rec.tex);
+        this._flushTargetUpload(rec);
         rec.lastUpload = performance.now();
         rec.texDirty = false;
         clearTimeout(rec.uploadTimer);
@@ -6711,7 +6849,33 @@ export class BloodRenderer {
           this._deferredIds.add(next.i);
         }
       } else {
-        if (!next.f) this._fading.delete(prev.i);
+        if (!next.f) {
+          this._deleteFading(prev.i);
+        } else {
+          const f = this._fading.get(prev.i);
+          if (f) {
+            const oldKeys = f.keys;
+            const newKeys = next.tid ? null : this._memberKeys(next);
+            if (oldKeys) {
+              for (let k = 0; k < oldKeys.length; k++) {
+                const set = this._chunkFading.get(oldKeys[k]);
+                if (set) {
+                  set.delete(prev.i);
+                  if (!set.size) this._chunkFading.delete(oldKeys[k]);
+                }
+              }
+            }
+            if (newKeys) {
+              for (let k = 0; k < newKeys.length; k++) {
+                let set = this._chunkFading.get(newKeys[k]);
+                if (!set) { set = new Set(); this._chunkFading.set(newKeys[k], set); }
+                set.add(next.i);
+              }
+            }
+            f.st = next;
+            f.keys = newKeys;
+          }
+        }
         this._replaceStainInPlace(prev, next);
         if (prev.tid || next.tid) {
           if (prev.tid && prev.tid === next.tid) {
@@ -6736,11 +6900,21 @@ export class BloodRenderer {
             }
           }
         } else {
+          const prevKeys = this._memberKeys(prev);
+          const nextKeys = this._memberKeys(next);
           this._replaceIndexedStain(prev, next);
-          this._invalidateSnowBaseForStain(prev);
-          this._invalidateSnowBaseForStain(next);
-          this._markDirtyStain(prev);
-          this._markDirtyStain(next);
+          this._invalidateSnowBaseForStain(prev, prevKeys);
+          this._invalidateSnowBaseForStain(next, nextKeys);
+          this._markDirtyStain(prev, prevKeys);
+          this._markDirtyStain(next, nextKeys);
+          for (let k = 0; k < prevKeys.length; k++) {
+            const ch = this.chunks.get(prevKeys[k]);
+            if (ch?.base && prev.i < ch.baseMinFade) this._markFullChunk(prevKeys[k]);
+          }
+          for (let k = 0; k < nextKeys.length; k++) {
+            const ch = this.chunks.get(nextKeys[k]);
+            if (ch?.base && next.i < ch.baseMinFade) this._markFullChunk(nextKeys[k]);
+          }
           this._touchStain(prev);
           this._touchStain(next);
         }
@@ -7089,7 +7263,7 @@ export class BloodRenderer {
     }
     else this._indexStain(st);
     if (live && Number(st.f) > 0) {
-      this._fading.set(st.i, { start: now, ms: Number(st.f), grow: !!st.g, st, step: -1 });
+      this._addFading(st, now, keys);
     }
     if (live && st.t === STAIN.FOOTPRINT && (Number(st.a) || 0) >= 0.55 && _stepPuffsOn()) {
       // step puff only on FRESH footprints (alpha 0.55–0.7): fading sole wear-off
@@ -7163,7 +7337,7 @@ export class BloodRenderer {
       const id = ids[i];
       if (kill.has(id)) continue;
       kill.add(id);
-      this._fading.delete(id);
+      this._deleteFading(id);
       const idx = this._stainIdx.get(id);
       if (idx === undefined) continue;
       mutated = true;
@@ -7217,6 +7391,33 @@ export class BloodRenderer {
         this._unindexStain(st, keys, batchSorted);
         for (let k = 0; k < keys.length; k++) {
           const key = keys[k];
+          const ch = this.chunks.get(key);
+          if (ch?.base) {
+            if (st.i < ch.baseMinFade) {
+              // Erasing a stain already baked into `chunk.base` invalidates the static base layer.
+              this._markFullChunk(key);
+            } else {
+              // Erasing a stain above `baseMinFade` during active fade: expand `lastFadeRect`
+              // so the localized sub-clip clears its pixels on the next composite pass.
+              const ox = ch.sprite?.position?.x ?? 0;
+              const oy = ch.sprite?.position?.y ?? 0;
+              const sr = this._stainSpanRadius(st);
+              const bx0 = Math.max(0, Math.floor((st.x - sr - ox) * this.scale - 4));
+              const by0 = Math.max(0, Math.floor((st.y - sr - oy) * this.scale - 4));
+              const bx1 = Math.min(ch.px, Math.ceil((st.x + sr - ox) * this.scale + 4));
+              const by1 = Math.min(ch.px, Math.ceil((st.y + sr - oy) * this.scale + 4));
+              if (bx1 > bx0 && by1 > by0) {
+                if (ch.lastFadeRect) {
+                  if (bx0 < ch.lastFadeRect.x0) ch.lastFadeRect.x0 = bx0;
+                  if (by0 < ch.lastFadeRect.y0) ch.lastFadeRect.y0 = by0;
+                  if (bx1 > ch.lastFadeRect.x1) ch.lastFadeRect.x1 = bx1;
+                  if (by1 > ch.lastFadeRect.y1) ch.lastFadeRect.y1 = by1;
+                } else {
+                  ch.lastFadeRect = { x0: bx0, y0: by0, x1: bx1, y1: by1 };
+                }
+              }
+            }
+          }
           this._dirty.add(key);
           if (!this._members.has(key)) {
             this._dirtyRects.delete(key);
@@ -7290,6 +7491,8 @@ export class BloodRenderer {
     this._deferredIds.clear();
     this._replacedHold.clear();
     this._fading.clear();
+    this._chunkFading.clear();
+    this._baseCanvasPool.length = 0;
     this._pendingUploads.clear();
     this._uploadScheduled = false;
     if (this._flushRafId && typeof cancelAnimationFrame === 'function') {
@@ -7483,21 +7686,34 @@ export class BloodRenderer {
     // snapshot aging context ONCE per flush (per-stain settings.get
     // across a 5-10k stain bake was a measurable bottleneck)
     this._age = { on: _agingOn(), hours: _dryHours(), wt: _worldTime() };
-    const keys = [...this._dirty];
+    let keys = [...this._dirty];
     // Viewport-first scheduling when multiple chunks are dirty (e.g. Boundless snowfall / brush strokes):
-    // chunks visible on screen bake immediately, while offscreen chunks trickle in subsequent frames
+    // O(K) 3-bucket partition without `.sort()` or `.split()` allocations.
     if (keys.length > 2) {
       const vp = getViewportWorldRect(0.25);
       if (vp) {
-        const scoreKey = (k: string) => {
-          if (k.startsWith('o:')) return 0;
-          const parts = k.split('|');
-          const xy = parts[1]?.split(',');
-          if (!xy || xy.length < 2) return 1;
-          const x0 = Number(xy[0]) * CHUNK, y0 = Number(xy[1]) * CHUNK;
-          return (x0 + CHUNK < vp.x0 || x0 > vp.x1 || y0 + CHUNK < vp.y0 || y0 > vp.y1) ? 2 : 0;
-        };
-        keys.sort((a, b) => scoreKey(a) - scoreKey(b));
+        const b0: string[] = [];
+        const b1: string[] = [];
+        const b2: string[] = [];
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (k.charCodeAt(0) === 111 && k.charCodeAt(1) === 58) { // 'o:'
+            b0.push(k);
+            continue;
+          }
+          const bar = k.indexOf('|');
+          const comma = bar >= 0 ? k.indexOf(',', bar + 1) : -1;
+          if (bar < 0 || comma < 0) {
+            b1.push(k);
+            continue;
+          }
+          const bar2 = k.indexOf('|', comma + 1);
+          const x0 = Number(k.slice(bar + 1, comma)) * CHUNK;
+          const y0 = Number(bar2 >= 0 ? k.slice(comma + 1, bar2) : k.slice(comma + 1)) * CHUNK;
+          if (x0 + CHUNK < vp.x0 || x0 > vp.x1 || y0 + CHUNK < vp.y0 || y0 > vp.y1) b2.push(k);
+          else b0.push(k);
+        }
+        keys = b0.concat(b1, b2);
       }
     }
     const flushStart = performance.now();
@@ -7609,7 +7825,7 @@ export class BloodRenderer {
       for (const [, f] of this._fading) {
         const p = Math.min(1, (now - f.start) / Math.max(1, f.ms));
         if (p >= 1) {
-          this._fading.delete(f.st.i);
+          this._deleteFading(f.st.i);
           // stain is now static: if the chunk contains snow trenches (hasCarve) or snow,
           // update only its local rectangle in snowBase and dirtyRect without resetting the whole chunk;
           // otherwise mark the full chunk for redraw (flattening the two-layer animation base)
@@ -7708,14 +7924,26 @@ export class BloodRenderer {
     // the fast path with `this._drawStain` is FORBIDDEN — otherwise a trench would draw as
     // a dull gray smudge over snow without 3D relief or pixel-perfect masking, and then
     // snap to a different appearance on the next `dirtyRect` redraw!
-    const animated = this._fading.size > 0 && members.some(m => this._fading.has(m.i));
+    const fadeSet = this._fading.size > 0 ? this._chunkFading.get(key) : null;
+    const animated = Boolean(fadeSet && fadeSet.size > 0);
     const hasCarveInChunk = Boolean(chunk?.hasCarve || (this._carveMembers.get(key)?.size ?? 0) > 0);
     const hasSnowInChunk = (this._lowSnowCounts.get(key) || 0) > 0 || (this._driftCounts.get(key) || 0) > 0;
-    if (chunk && !this._fullRedraw.has(key) && !animated && !hasCarveInChunk && !hasSnowInChunk && lastId > chunk.maxId) {
+    if (chunk && !chunk.base && !this._fullRedraw.has(key) && !animated && !hasCarveInChunk && !hasSnowInChunk && lastId > chunk.maxId) {
       const tail = [];
+      let mnX = Infinity, mnY = Infinity, mxX = -Infinity, mxY = -Infinity;
       for (let i = members.length - 1; i >= 0; i--) {
-        if (members[i].i <= chunk.maxId) break;
-        tail.push(members[i]);
+        const st = members[i];
+        if (st.i <= chunk.maxId) break;
+        tail.push(st);
+        const sr = this._stainSpanRadius(st);
+        const px0 = (st.x - sr - ox) * this.scale - 2;
+        const py0 = (st.y - sr - oy) * this.scale - 2;
+        const px1 = (st.x + sr - ox) * this.scale + 2;
+        const py1 = (st.y + sr - oy) * this.scale + 2;
+        if (px0 < mnX) mnX = px0;
+        if (py0 < mnY) mnY = py0;
+        if (px1 > mxX) mxX = px1;
+        if (py1 > mxY) mxY = py1;
       }
       tail.reverse();
       const { ctx } = chunk;
@@ -7723,7 +7951,8 @@ export class BloodRenderer {
       this._renderBaseMembersLayered(ctx, tail, null);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       chunk.maxId = lastId;
-      this._uploadChunkTex(chunk, false);
+      const uRect = mxX > mnX && mxY > mnY ? { x0: mnX, y0: mnY, x1: mxX, y1: mxY } : null;
+      this._uploadChunkTex(chunk, false, uRect);
       return;
     }
     // (Pure L1 snow chunks now route through the unified 3D heightfield + `canFastHfBasePatch` incremental path.)
@@ -7748,6 +7977,7 @@ export class BloodRenderer {
         maxId: 0,
         base: null,
         baseMinFade: 0,
+        lastFadeRect: null,
         baked: false,
         snowBase: null,
         snowMask: null,
@@ -7764,90 +7994,192 @@ export class BloodRenderer {
         hfUnderlayValid: false,
         lastUpload: -1e9,
         texDirty: false,
-        uploadTimer: null
+        uploadTimer: null,
+        uploadRect: null,
+        uploadFull: false,
+        _hiddenSince: null
       };
       this.chunks.set(key, chunk);
     }
 
     // TWO-LAYER animation baking (for blood-only chunks without snow): the static BASE
-    // is baked ONCE, and each animation step recomposites only the active fading layer.
-    // Snow chunks (`hasSnowInChunk`) use the localized `dirtyRect` path below instead so
-    // shadow passes (`ao`/`bank`/`slope`) of new drifts never composite on top of white base crests!
+    // is baked ONCE (using a pooled offscreen canvas to avoid 4 MB GC spikes per hit),
+    // and each animation step recomposites + texSubImage2D-uploads ONLY the active fading bbox.
     if (animated && !this._fullRedraw.has(key) && !hasCarveInChunk && !hasSnowInChunk) {
       let minFade = Infinity;
-      for (const m of members) if (this._fading.has(m.i) && m.i < minFade) minFade = m.i;
+      for (const fid of fadeSet!) if (fid < minFade) minFade = fid;
+      const startIdx = _lowerBoundById(members, minFade);
+      let newlySettled: any[] | null = null;
+      let gapTail: any[] | null = null;
+      let rebuiltBaseFromScratch = false;
       if (!chunk.base || minFade < chunk.baseMinFade) {
-        const bcv = document.createElement('canvas');
-        bcv.width = bcv.height = chunk.px;
+        const hadBase = Boolean(chunk.base);
+        const bcv = chunk.base ?? this._acquireBaseCanvas(chunk.px);
         const bctx = bcv.getContext('2d');
-        if (chunk.baked && chunk.maxId > 0 && !chunk.base && minFade > chunk.maxId) {
+        if (hadBase) {
+          bctx.setTransform(1, 0, 0, 1, 0, 0);
+          bctx.clearRect(0, 0, chunk.px, chunk.px);
+        }
+        if (chunk.baked && chunk.maxId > 0 && !hadBase && minFade > chunk.maxId) {
           bctx.drawImage(chunk.canvas, 0, 0);
-          const gapTail = [];
-          for (const st of members) {
-            if (st.i > chunk.maxId && st.i < minFade) gapTail.push(st);
-          }
-          if (gapTail.length) {
+          const gapStart = _lowerBoundById(members, chunk.maxId + 1);
+          if (gapStart < startIdx) {
+            gapTail = members.slice(gapStart, startIdx);
             bctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
             this._renderBaseMembersLayered(bctx, gapTail, null);
             bctx.setTransform(1, 0, 0, 1, 0, 0);
           }
         } else {
-          bctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
-          const staticBase = [];
-          for (const st of members) {
-            if (st.i < minFade) staticBase.push(st);
+          rebuiltBaseFromScratch = true;
+          if (startIdx > 0) {
+            bctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
+            this._renderBaseMembersLayered(bctx, members.slice(0, startIdx), null);
+            bctx.setTransform(1, 0, 0, 1, 0, 0);
           }
-          this._renderBaseMembersLayered(bctx, staticBase, null);
-          bctx.setTransform(1, 0, 0, 1, 0, 0);
         }
         chunk.base = bcv;
         chunk.baseMinFade = minFade;
       } else if (minFade > chunk.baseMinFade) {
-        const settled = [];
-        for (const st of members) {
-          if (st.i >= chunk.baseMinFade && st.i < minFade) settled.push(st);
-        }
-        if (settled.length) {
+        const s0 = _lowerBoundById(members, chunk.baseMinFade);
+        if (s0 < startIdx) {
+          newlySettled = members.slice(s0, startIdx);
           const bctx = chunk.base.getContext('2d');
           bctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
-          this._renderBaseMembersLayered(bctx, settled, null);
+          this._renderBaseMembersLayered(bctx, newlySettled, null);
           bctx.setTransform(1, 0, 0, 1, 0, 0);
         }
         chunk.baseMinFade = minFade;
       }
-      const { ctx } = chunk;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, chunk.px, chunk.px);
-      ctx.drawImage(chunk.base, 0, 0);
-      ctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
-      const activeFade = [];
-      for (const st of members) {
-        if (st.i >= minFade) activeFade.push(st);
+
+      const activeFade = members.slice(startIdx);
+      const { ctx, px } = chunk;
+      let mnX = Infinity, mnY = Infinity, mxX = -Infinity, mxY = -Infinity;
+      const growBounds = (st: any) => {
+        const sr = this._stainSpanRadius(st);
+        const bx0 = (st.x - sr - ox) * this.scale - 4;
+        const by0 = (st.y - sr - oy) * this.scale - 4;
+        const bx1 = (st.x + sr - ox) * this.scale + 4;
+        const by1 = (st.y + sr - oy) * this.scale + 4;
+        if (bx0 < mnX) mnX = bx0;
+        if (by0 < mnY) mnY = by0;
+        if (bx1 > mxX) mxX = bx1;
+        if (by1 > mxY) mxY = by1;
+      };
+      for (let i = 0; i < activeFade.length; i++) growBounds(activeFade[i]);
+      if (newlySettled) for (let i = 0; i < newlySettled.length; i++) growBounds(newlySettled[i]);
+      if (gapTail) for (let i = 0; i < gapTail.length; i++) growBounds(gapTail[i]);
+      const prevRect = chunk.lastFadeRect;
+      if (prevRect) {
+        if (prevRect.x0 < mnX) mnX = prevRect.x0;
+        if (prevRect.y0 < mnY) mnY = prevRect.y0;
+        if (prevRect.x1 > mxX) mxX = prevRect.x1;
+        if (prevRect.y1 > mxY) mxY = prevRect.y1;
       }
-      this._renderBaseMembersLayered(ctx, activeFade, null);
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const rx0 = Math.max(0, Math.floor(mnX));
+      const ry0 = Math.max(0, Math.floor(mnY));
+      const rx1 = Math.min(px, Math.ceil(mxX));
+      const ry1 = Math.min(px, Math.ceil(mxY));
+      const rw = rx1 - rx0, rh = ry1 - ry0;
+      const useSubClip = !rebuiltBaseFromScratch && chunk.baked && rw > 0 && rh > 0 && rw * rh < px * px * 0.72;
+
+      if (useSubClip) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.beginPath();
+        ctx.rect(rx0, ry0, rw, rh);
+        ctx.clip();
+        ctx.clearRect(rx0, ry0, rw, rh);
+        ctx.drawImage(chunk.base, rx0, ry0, rw, rh, rx0, ry0, rw, rh);
+        ctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
+        this._renderBaseMembersLayered(ctx, activeFade, null);
+        ctx.restore();
+      } else {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, px, px);
+        ctx.drawImage(chunk.base, 0, 0);
+        ctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
+        this._renderBaseMembersLayered(ctx, activeFade, null);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+
+      // Track active fading bbox for the next step (in case a stain finishes or is erased mid-fade)
+      let actX0 = Infinity, actY0 = Infinity, actX1 = -Infinity, actY1 = -Infinity;
+      for (let i = 0; i < activeFade.length; i++) {
+        const st = activeFade[i];
+        const sr = this._stainSpanRadius(st);
+        const bx0 = (st.x - sr - ox) * this.scale - 4;
+        const by0 = (st.y - sr - oy) * this.scale - 4;
+        const bx1 = (st.x + sr - ox) * this.scale + 4;
+        const by1 = (st.y + sr - oy) * this.scale + 4;
+        if (bx0 < actX0) actX0 = bx0;
+        if (by0 < actY0) actY0 = by0;
+        if (bx1 > actX1) actX1 = bx1;
+        if (by1 > actY1) actY1 = by1;
+      }
+      chunk.lastFadeRect = actX1 > actX0 && actY1 > actY0
+        ? { x0: Math.max(0, Math.floor(actX0)), y0: Math.max(0, Math.floor(actY0)), x1: Math.min(px, Math.ceil(actX1)), y1: Math.min(px, Math.ceil(actY1)) }
+        : null;
       chunk.maxId = lastId;
-      this._uploadChunkTex(chunk, false);
+      chunk.baked = true;
+      const uploadRect = useSubClip ? { x0: rx0, y0: ry0, x1: rx1, y1: ry1 } : null;
+      this._uploadChunkTex(chunk, _isNativeCanvas2D(), uploadRect);
       return;
     }
 
     if (chunk.base && !animated && !this._fullRedraw.has(key) && !hasCarveInChunk && !hasSnowInChunk) {
-      const { ctx } = chunk;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, chunk.px, chunk.px);
-      ctx.drawImage(chunk.base, 0, 0);
-      ctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
-      const tailSettled = [];
-      for (const st of members) {
-        if (st.i >= chunk.baseMinFade) tailSettled.push(st);
+      const { ctx, px } = chunk;
+      const s0 = _lowerBoundById(members, chunk.baseMinFade);
+      const tailSettled = s0 < members.length ? members.slice(s0) : [];
+      let mnX = Infinity, mnY = Infinity, mxX = -Infinity, mxY = -Infinity;
+      for (let i = 0; i < tailSettled.length; i++) {
+        const st = tailSettled[i];
+        const sr = this._stainSpanRadius(st);
+        const bx0 = (st.x - sr - ox) * this.scale - 4;
+        const by0 = (st.y - sr - oy) * this.scale - 4;
+        const bx1 = (st.x + sr - ox) * this.scale + 4;
+        const by1 = (st.y + sr - oy) * this.scale + 4;
+        if (bx0 < mnX) mnX = bx0;
+        if (by0 < mnY) mnY = by0;
+        if (bx1 > mxX) mxX = bx1;
+        if (by1 > mxY) mxY = by1;
       }
-      if (tailSettled.length) this._renderBaseMembersLayered(ctx, tailSettled, null);
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      chunk.base = null;
-      chunk.baseMinFade = 0;
+      if (chunk.lastFadeRect) {
+        if (chunk.lastFadeRect.x0 < mnX) mnX = chunk.lastFadeRect.x0;
+        if (chunk.lastFadeRect.y0 < mnY) mnY = chunk.lastFadeRect.y0;
+        if (chunk.lastFadeRect.x1 > mxX) mxX = chunk.lastFadeRect.x1;
+        if (chunk.lastFadeRect.y1 > mxY) mxY = chunk.lastFadeRect.y1;
+      }
+      const rx0 = Math.max(0, Math.floor(mnX));
+      const ry0 = Math.max(0, Math.floor(mnY));
+      const rx1 = Math.min(px, Math.ceil(mxX));
+      const ry1 = Math.min(px, Math.ceil(mxY));
+      const rw = rx1 - rx0, rh = ry1 - ry0;
+      const useSubClip = chunk.baked && rw > 0 && rh > 0 && rw * rh < px * px * 0.72;
+      if (useSubClip) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.beginPath();
+        ctx.rect(rx0, ry0, rw, rh);
+        ctx.clip();
+        ctx.clearRect(rx0, ry0, rw, rh);
+        ctx.drawImage(chunk.base, rx0, ry0, rw, rh, rx0, ry0, rw, rh);
+        if (tailSettled.length) {
+          ctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
+          this._renderBaseMembersLayered(ctx, tailSettled, null);
+        }
+        ctx.restore();
+      } else {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, px, px);
+        ctx.drawImage(chunk.base, 0, 0);
+        ctx.setTransform(this.scale, 0, 0, this.scale, -ox * this.scale, -oy * this.scale);
+        if (tailSettled.length) this._renderBaseMembersLayered(ctx, tailSettled, null);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+      this._releaseBaseCanvas(chunk);
       chunk.maxId = lastId;
       chunk.baked = true;
-      this._uploadChunkTex(chunk, false);
+      this._uploadChunkTex(chunk, false, useSubClip ? { x0: rx0, y0: ry0, x1: rx1, y1: ry1 } : null);
       return;
     }
 
@@ -8066,7 +8398,7 @@ export class BloodRenderer {
                 }
                 chunk.hasCarve = true;
                 chunk.maxId = lastId;
-                this._uploadChunkTex(chunk, true);
+                this._uploadChunkTex(chunk, true, { x0: fx0, y0: fy0, x1: fx0 + fw, y1: fy0 + fh });
                 this._fullRedraw.delete(key);
                 return;
               }
@@ -8130,9 +8462,15 @@ export class BloodRenderer {
         !chunk.snowBaseValid
       );
       // If a deep-snow chunk has no `hfCache` yet (e.g. previously L1/blood-only chunk or Tier-2 LRU eviction),
-      // bypass strip-slicing and fall through once to full-chunk bake so `hfCache` is populated and all
-      // subsequent brush strokes/steps immediately run on the ~1-3 ms incremental dirty-block fast path!
-      const needTier2Warmup = Boolean(useTightDirty && nativeCanvas && hasDeepSnow && !chunk.hfCache && !animated);
+      // only bypass strip-slicing when the dirty region already spans a large chunk area (>= 35%):
+      // small step/brush edits stay on the localized ~3-5 ms path instead of triggering a 50-120 ms main-thread stall!
+      const prePx = chunk.px;
+      const preRx0 = Math.max(0, Math.floor((drect.x0 - ox) * this.scale) - 4);
+      const preRy0 = Math.max(0, Math.floor((drect.y0 - oy) * this.scale) - 4);
+      const preRx1 = Math.min(prePx, Math.ceil((drect.x1 - ox) * this.scale) + 4);
+      const preRy1 = Math.min(prePx, Math.ceil((drect.y1 - oy) * this.scale) + 4);
+      const preArea = Math.max(0, preRx1 - preRx0) * Math.max(0, preRy1 - preRy0);
+      const needTier2Warmup = Boolean(useTightDirty && nativeCanvas && hasDeepSnow && !chunk.hfCache && !animated && preArea >= prePx * prePx * 0.35);
       let sliceRem = null;
       if (nativeCanvas && !needTier2Warmup) {
         const wx0 = Math.max(ox, drect.x0);
@@ -8260,12 +8598,11 @@ export class BloodRenderer {
             if (fastL1.length > 1) fastL1.sort((a, b) => a.i - b.i);
           }
         }
-        chunk.base = null;
-        chunk.baseMinFade = 0;
+        this._releaseBaseCanvas(chunk);
         const didDraw = this._renderMembersWithSnowCarve(ctx, px, ox, oy, subMembers, { rx0, ry0, rw, rh }, chunk, members, key, !animated, fastHfAny, fastBlood, Boolean(sliceRem), fastL1, newL1PrintsForHf, dirtyBasePatch);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         if (lastId > chunk.maxId) chunk.maxId = lastId;
-        if (didDraw !== false) this._uploadChunkTex(chunk, true);
+        if (didDraw !== false) this._uploadChunkTex(chunk, true, { x0: rx0, y0: ry0, x1: rx1, y1: ry1 });
         if (sliceRem) {
           this._dirtyRects.set(key, sliceRem);
           this._dirty.add(key);
@@ -8288,14 +8625,13 @@ export class BloodRenderer {
     // invalidate the two-layer animation base — rebuilt lazily if another animation is active.
     // Do NOT clear `ctx` before calling `_renderMembersWithSnowCarve`, otherwise `_ensureChunkSnowBase`
     // could copy a blank canvas; `_renderMembersWithSnowCarve` clears `ctx` itself!
-    chunk.base = null;
-    chunk.baseMinFade = 0;
+    this._releaseBaseCanvas(chunk);
     const { ctx, px } = chunk;
     this._renderMembersWithSnowCarve(ctx, px, ox, oy, members, null, chunk, members, key, false);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     chunk.maxId = lastId;
     chunk.baked = true;
-    this._uploadChunkTex(chunk, wasBaked);
+    this._uploadChunkTex(chunk, wasBaked, null);
     this._fullRedraw.delete(key);
   }
 
@@ -12577,7 +12913,7 @@ export class BloodRenderer {
         }
         clearTimeout(target.uploadTimer);
         target.uploadTimer = null;
-        this._updateTex(target.tex);
+        this._flushTargetUpload(target);
         target.lastUpload = now;
         target.texDirty = false;
         this._pendingUploads.delete(target);
@@ -12596,13 +12932,41 @@ export class BloodRenderer {
     }
   }
 
-  _uploadChunkTex(chunk, throttle = false) {
+  _recordUploadRect(target: any, rect: { x0: number; y0: number; x1: number; y1: number } | null | undefined) {
+    if (!target) return;
+    if (!rect) {
+      target.uploadFull = true;
+      target.uploadRect = null;
+      return;
+    }
+    if (target.uploadFull) return;
+    const cur = target.uploadRect;
+    if (cur) {
+      if (rect.x0 < cur.x0) cur.x0 = rect.x0;
+      if (rect.y0 < cur.y0) cur.y0 = rect.y0;
+      if (rect.x1 > cur.x1) cur.x1 = rect.x1;
+      if (rect.y1 > cur.y1) cur.y1 = rect.y1;
+    } else {
+      target.uploadRect = { x0: rect.x0, y0: rect.y0, x1: rect.x1, y1: rect.y1 };
+    }
+  }
+
+  _flushTargetUpload(target: any) {
+    if (!target?.tex) return;
+    const useRect = !target.uploadFull && target.uploadRect ? target.uploadRect : null;
+    target.uploadFull = false;
+    target.uploadRect = null;
+    this._updateTex(target.tex, target.canvas, useRect);
+  }
+
+  _uploadChunkTex(chunk, throttle = false, rect: { x0: number; y0: number; x1: number; y1: number } | null = null) {
     if (!chunk?.tex) return;
+    this._recordUploadRect(chunk, rect);
     if (!throttle) {
       clearTimeout(chunk.uploadTimer);
       chunk.uploadTimer = null;
       this._pendingUploads.delete(chunk);
-      this._updateTex(chunk.tex);
+      this._flushTargetUpload(chunk);
       chunk.lastUpload = performance.now();
       chunk.texDirty = false;
       this._frameUploads++;
@@ -12614,7 +12978,7 @@ export class BloodRenderer {
       clearTimeout(chunk.uploadTimer);
       chunk.uploadTimer = null;
       this._pendingUploads.delete(chunk);
-      this._updateTex(chunk.tex);
+      this._flushTargetUpload(chunk);
       chunk.lastUpload = now;
       chunk.texDirty = false;
       this._frameUploads++;
@@ -12634,13 +12998,14 @@ export class BloodRenderer {
     }
   }
 
-  _uploadOverlayTex(rec, throttle = false) {
+  _uploadOverlayTex(rec, throttle = false, rect: { x0: number; y0: number; x1: number; y1: number } | null = null) {
     if (!rec?.tex) return;
+    this._recordUploadRect(rec, rect);
     if (!throttle) {
       clearTimeout(rec.uploadTimer);
       rec.uploadTimer = null;
       this._pendingUploads.delete(rec);
-      this._updateTex(rec.tex);
+      this._flushTargetUpload(rec);
       rec.lastUpload = performance.now();
       rec.texDirty = false;
       this._frameUploads++;
@@ -12652,7 +13017,7 @@ export class BloodRenderer {
       clearTimeout(rec.uploadTimer);
       rec.uploadTimer = null;
       this._pendingUploads.delete(rec);
-      this._updateTex(rec.tex);
+      this._flushTargetUpload(rec);
       rec.lastUpload = now;
       rec.texDirty = false;
       this._frameUploads++;
@@ -12679,7 +13044,9 @@ export class BloodRenderer {
     clearTimeout(chunk.uploadTimer);
     chunk.uploadTimer = null;
     this._pendingUploads.delete(chunk);
-    chunk.base = null;
+    this._releaseBaseCanvas(chunk);
+    chunk.uploadRect = null;
+    chunk.uploadFull = false;
     chunk.snowBase = null;
     chunk.snowMask = null;
     chunk.hfCache = null;
@@ -12817,9 +13184,8 @@ export class BloodRenderer {
             this._drawStain(ctx, st);
             const px = (cos * (st.x - px0) + sin * (st.y - py0) - rec.lx0) * fk;
             const py = (-sin * (st.x - px0) + cos * (st.y - py0) - rec.ly0) * fk;
-            // margin matches the chunk span formula (s·0.8+8): the farthest satellite droplet
-            // on a footprint reaches ~0.7575·s — a smaller radius would clip its rim via `destination-in` on transparent tile textures
-            const rr = st.s * 0.8 * fk + 8;
+            // margin covers both footprint satellites (s·0.8+8) and elongated smears (`_stainSpanRadius`)
+            const rr = Math.max(st.s * 0.8, this._stainSpanRadius(st)) * fk + 8;
             if (px - rr < mnX) mnX = px - rr;
             if (py - rr < mnY) mnY = py - rr;
             if (px + rr > mxX) mxX = px + rr;
@@ -12841,9 +13207,10 @@ export class BloodRenderer {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         if (rec.sprite.parent !== mesh) mesh.addChild(rec.sprite); // mesh recreated — re-parent layer
         rec.sprite.alpha = this._computeOverlayAlpha(mesh, doc);
-        // GPU texture upload is the most expensive part of tail appending: throttle it
-        // and share the per-frame WebGL upload cap with chunks
-        this._uploadOverlayTex(rec, true);
+        // GPU texture upload is the most expensive part of tail appending: throttle it,
+        // pass the tail sub-rect for WebGL2 texSubImage2D, and share the per-frame upload cap
+        const tailRect = mxX > mnX && mxY > mnY ? { x0: mnX, y0: mnY, x1: mxX, y1: mxY } : null;
+        this._uploadOverlayTex(rec, true, tailRect);
         rec.maxId = lastId;
         return;
       }
@@ -13069,7 +13436,7 @@ export class BloodRenderer {
           octx.setTransform(1, 0, 0, 1, 0, 0);
           if (rec.sprite.parent !== mesh) mesh.addChild(rec.sprite);
           rec.sprite.alpha = this._computeOverlayAlpha(mesh, doc);
-          if (overlayDidDraw !== false) this._uploadOverlayTex(rec, true);
+          if (overlayDidDraw !== false) this._uploadOverlayTex(rec, true, { x0: rx0, y0: ry0, x1: rx1, y1: ry1 });
           rec.maxId = lastId;
           rec.missed = 0;
           return;
@@ -13282,32 +13649,10 @@ export class BloodRenderer {
 
     if (!rec.sprite) {
       rec.tex = PIXI.Texture.from(rec.canvas);
-      rec.sprite = new PIXI.Sprite(rec.tex);
-      rec.sprite.eventMode = 'none';
-      const rendererSelf = this;
-      const origUpdateTransform = (rec.sprite as any).updateTransform;
-      if (typeof origUpdateTransform === 'function') {
-        (rec.sprite as any).updateTransform = function () {
-          if (this.parent) {
-            this.alpha = rendererSelf._computeOverlayAlpha(this.parent);
-          }
-          return origUpdateTransform.call(this);
-        };
-      }
-      const origRender = (rec.sprite as any)._render;
-      if (typeof origRender === 'function') {
-        (rec.sprite as any)._ssFadeWrapped = true;
-        (rec.sprite as any)._render = function (pixiRenderer: any) {
-          const parentMesh = this.parent;
-          const nextAlpha = rendererSelf._computeOverlayAlpha(parentMesh);
-          this.alpha = nextAlpha;
-          this.worldAlpha = nextAlpha * (parentMesh?.worldAlpha ?? 1);
-          if (this.worldAlpha <= 0.001) return;
-          return origRender.call(this, pixiRenderer);
-        };
-      }
+      const OverlaySpriteCls = _getBloodOverlaySpriteClass();
+      rec.sprite = new OverlaySpriteCls(rec.tex, this);
     } else {
-      this._uploadOverlayTex(rec, _isNativeCanvas2D());
+      this._uploadOverlayTex(rec, _isNativeCanvas2D(), null);
     }
     // canvas in scene px from pivot → mesh texel space
     rec.sprite.position.set(lx0 / msx, ly0 / msy);
@@ -13421,9 +13766,84 @@ export class BloodRenderer {
     rec.hfCache = null;
     rec.hfCacheDirtyRect = null;
     rec.dirtyRect = null;
+    rec.uploadRect = null;
+    rec.uploadFull = false;
   }
 
-  _updateTex(tex) {
+  /**
+   * Upload canvas contents to the PIXI texture:
+   * uses WebGL2 `gl.texSubImage2D` with `UNPACK_ROW_LENGTH`/`UNPACK_SKIP_*` when updating
+   * a localized sub-rectangle (<65% area) of an already-allocated GPU texture (16–256× less
+   * upload bandwidth than full `texImage2D`), falling back cleanly to `baseTexture.update()`.
+   */
+  _updateTex(tex, srcCanvas: any = null, rect: { x0: number; y0: number; x1: number; y1: number } | null = null) {
+    if (rect && srcCanvas) {
+      try {
+        const pixiRenderer: any = (globalThis as any).canvas?.app?.renderer;
+        const gl: any = pixiRenderer?.gl;
+        const baseTex: any = tex?.baseTexture;
+        const uid = pixiRenderer?.CONTEXT_UID;
+        const glTex = baseTex && uid !== undefined ? baseTex._glTextures?.[uid] : null;
+        if (
+          gl &&
+          gl.UNPACK_ROW_LENGTH === 0x0CF2 &&
+          typeof gl.texSubImage2D === 'function' &&
+          (baseTex.target === undefined || baseTex.target === gl.TEXTURE_2D) &&
+          glTex &&
+          glTex.texture &&
+          glTex.dirtyId === baseTex.dirtyId &&
+          glTex.width === srcCanvas.width &&
+          glTex.height === srcCanvas.height
+        ) {
+          const cw = srcCanvas.width;
+          const ch = srcCanvas.height;
+          const rx = Math.max(0, Math.floor(rect.x0));
+          const ry = Math.max(0, Math.floor(rect.y0));
+          const rw = Math.min(cw - rx, Math.ceil(rect.x1) - rx);
+          const rh = Math.min(ch - ry, Math.ceil(rect.y1) - ry);
+          if (rw > 0 && rh > 0 && rw * rh < cw * ch * 0.65) {
+            const texSys = pixiRenderer.texture;
+            if (typeof texSys?.bind === 'function') {
+              texSys.bind(baseTex, 0);
+              // PIXI v7 TextureSystem#bind skips gl.activeTexture/gl.bindTexture when
+              // boundTextures[0] === baseTex even if currentLocation !== 0 (after multi-texture batching).
+              // Always ensure TEXTURE0 is active and glTex.texture is bound so we never overwrite another unit's texture.
+              if (texSys.currentLocation !== 0) {
+                if (typeof gl.activeTexture === 'function') gl.activeTexture(gl.TEXTURE0 ?? 0x84C0);
+                texSys.currentLocation = 0;
+              }
+              gl.bindTexture(gl.TEXTURE_2D, glTex.texture);
+            } else {
+              gl.bindTexture(gl.TEXTURE_2D, glTex.texture);
+            }
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, baseTex.alphaMode === 1);
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, cw);
+            gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, rx);
+            gl.pixelStorei(gl.UNPACK_SKIP_ROWS, ry);
+            try {
+              gl.texSubImage2D(
+                gl.TEXTURE_2D,
+                0,
+                rx,
+                ry,
+                rw,
+                rh,
+                baseTex.format || glTex.format || gl.RGBA,
+                glTex.type || baseTex.type || gl.UNSIGNED_BYTE,
+                srcCanvas
+              );
+            } finally {
+              gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+              gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+              gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+            }
+            if (glTex.mipmap && baseTex.mipmap !== 3) gl.generateMipmap(gl.TEXTURE_2D);
+            return;
+          }
+        }
+      } catch { /* fall through to full texture upload */ }
+    }
     try {
       if (tex.source?.update) tex.source.update();
       else tex.baseTexture?.update();

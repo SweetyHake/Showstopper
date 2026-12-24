@@ -19,6 +19,7 @@ import { registerTokenPrepareAnimationMiddleware } from '../core/token-prepare-a
 import { hashStr, mintSeed, Rng } from './rng.mjs';
 import { parseColor, toHex8, mixHex } from './colors.mjs';
 import { sceneWeatherInfo } from './util.mjs';
+import { hpPaths } from './vitals.mjs';
 import { WARP_FLOATS, getTextureVideoElement, sampleVideoMotionWarp } from './video-motion.mjs';
 const STAMP_POOL_COUNT = 20;
 const STAMP_DIM = 448;
@@ -406,6 +407,13 @@ function acquireWoundCoatTriplet(seedKey, focusSpan = 1) {
     }
     return triplet;
 }
+/** Pre-build the 20 procedural vector blood stamps so the first hit incurs zero Canvas2D stutter. */
+export function warmupWoundStamps() {
+    try {
+        ensureStampPool();
+    }
+    catch { /* noop */ }
+}
 /**
  * Public accessor for a procedural wound map texture by seed (used by smoke tests).
  */
@@ -568,7 +576,15 @@ class WoundCoatSprite extends PIXI.Sprite {
         this.currentSeverity = 0;
         this.goalSeverity = 0;
         this._activeRate = TRANSITION_RATE_PER_SEC;
-        this.geomSignature = '';
+        this._gOrigW = NaN;
+        this._gOrigH = NaN;
+        this._gAx = NaN;
+        this._gAy = NaN;
+        this._gRingAdj = NaN;
+        this._gPadX = NaN;
+        this._gPadY = NaN;
+        this._gFlipX = 0;
+        this._gFlipY = 0;
         this._videoEl = null;
         this._hasActiveWarp = false;
         this._lastVideoTime = -1;
@@ -725,7 +741,8 @@ class WoundCoatSprite extends PIXI.Sprite {
         }
         const span = computeTokenFocusSpan(token);
         const spanKey = Math.round(span * 20);
-        const storedSeed = opts?.seedOverride || _readStoredBloodSeed(token);
+        const checkSeed = opts?.checkSeed !== false;
+        const storedSeed = opts?.seedOverride || (checkSeed ? _readStoredBloodSeed(token) : undefined);
         const targetSeed = storedSeed || this.activeSeedId;
         if ((spanKey !== this.activeSpanKey || targetSeed !== this.activeSeedId) && this.coatFilter?.uniforms) {
             this.activeSpanKey = spanKey;
@@ -756,9 +773,20 @@ class WoundCoatSprite extends PIXI.Sprite {
             flipX = docMirX !== meshMirX ? -1 : 1;
             flipY = docMirY !== meshMirY ? -1 : 1;
         }
-        const sig = `${origW}|${origH}|${ax}|${ay}|${ringScaleAdj}|${padX}|${padY}|${flipX}|${flipY}`;
-        if (sig !== this.geomSignature) {
-            this.geomSignature = sig;
+        if (origW !== this._gOrigW || origH !== this._gOrigH ||
+            ax !== this._gAx || ay !== this._gAy ||
+            ringScaleAdj !== this._gRingAdj ||
+            padX !== this._gPadX || padY !== this._gPadY ||
+            flipX !== this._gFlipX || flipY !== this._gFlipY) {
+            this._gOrigW = origW;
+            this._gOrigH = origH;
+            this._gAx = ax;
+            this._gAy = ay;
+            this._gRingAdj = ringScaleAdj;
+            this._gPadX = padX;
+            this._gPadY = padY;
+            this._gFlipX = flipX;
+            this._gFlipY = flipY;
             const cx = (0.5 - ax) * origW;
             const cy = (0.5 - ay) * origH;
             this.position.set(cx, cy);
@@ -1223,6 +1251,135 @@ export async function reduceTokenBlood(tokenOrDoc, delta) {
 export async function clearTokenBlood(tokenOrDoc) {
     await setTokenBlood(tokenOrDoc, 0);
 }
+function _buildBloodFlagPatch(target, level, seed, resetColor = false) {
+    if (level <= 0) {
+        const hasLevel = _readFlagLevel(target) !== undefined;
+        const hasSeed = _readFlagSeed(target) !== undefined;
+        const hasColor = _readFlagColor(target) !== undefined;
+        if (!hasLevel && !hasSeed && !hasColor)
+            return null;
+        const patch = {};
+        if (hasLevel)
+            patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_FLAG}`] = null;
+        if (hasSeed)
+            patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_SEED_FLAG}`] = null;
+        if (hasColor)
+            patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_COLOR_FLAG}`] = null;
+        return patch;
+    }
+    const writeSeed = Boolean(seed && _readFlagSeed(target) !== seed);
+    const unsetColor = Boolean(resetColor && _readFlagColor(target) !== undefined);
+    const patch = { [`flags.${MODULE_ID}.${TOKEN_BLOOD_FLAG}`]: level };
+    if (writeSeed)
+        patch[`flags.${MODULE_ID}.${TOKEN_BLOOD_SEED_FLAG}`] = seed;
+    if (unsetColor)
+        patch[`flags.${MODULE_ID}.-=${TOKEN_BLOOD_COLOR_FLAG}`] = null;
+    return patch;
+}
+/**
+ * Batched blood coat reduction for rain washout (GM only): coalesces unlinked TokenDocument
+ * updates into a single `scene.updateEmbeddedDocuments('Token', ...)` and linked Actor updates
+ * into `Actor.updateDocuments(...)` instead of issuing N individual document writes per tick.
+ */
+export async function reduceTokensBloodBatch(entries) {
+    if (!game?.user?.isGM || !Array.isArray(entries) || !entries.length)
+        return 0;
+    const scene = globalThis.canvas?.scene;
+    const canBatchTokens = typeof scene?.updateEmbeddedDocuments === 'function';
+    const ActorCls = globalThis.Actor;
+    const canBatchActors = typeof ActorCls?.updateDocuments === 'function';
+    const tokenBatch = [];
+    const actorBatch = [];
+    const fallbackOps = [];
+    let washed = 0;
+    for (const entry of entries) {
+        const tokenOrDoc = entry?.token;
+        const sub = Math.max(0, Number(entry?.delta) || 0);
+        if (!tokenOrDoc || !(sub > 0))
+            continue;
+        const { doc, actor, carrier, token } = _resolveBloodCarrier(tokenOrDoc);
+        if (!carrier)
+            continue;
+        const key = _carrierKey(carrier);
+        const pending = key ? _pendingBlood.get(key) : null;
+        const freshPending = pending && Date.now() - pending.at < PENDING_BLOOD_TTL_MS ? pending : null;
+        const base = freshPending ? freshPending.value : getTokenBlood(tokenOrDoc);
+        if (base <= 0)
+            continue;
+        const rawNext = base - sub;
+        const next = rawNext <= 0.015 ? 0 : _clampBlood(rawNext);
+        if (next >= base - 0.0005)
+            continue;
+        washed++;
+        const isUnlinkedToken = Boolean(doc && carrier === doc && doc.id && canBatchTokens);
+        const isLinkedActor = Boolean(actor && carrier === actor && actor.id && canBatchActors && !(next <= 0 && doc && (_readFlagLevel(doc) !== undefined || _readFlagSeed(doc) !== undefined || _readFlagColor(doc) !== undefined)));
+        if (!key || _writeLocks.has(key) || (!isUnlinkedToken && !isLinkedActor)) {
+            fallbackOps.push(setTokenBlood(tokenOrDoc, next));
+            continue;
+        }
+        const seed = next > 0 ? (_readStoredBloodSeed(tokenOrDoc) ?? freshPending?.seed ?? String(mintSeed())) : null;
+        const resetColor = Boolean(freshPending?.clearColor);
+        const patch = _buildBloodFlagPatch(carrier, next, seed, resetColor);
+        if (!patch)
+            continue;
+        const nextColor = next > 0 ? (resetColor ? null : (freshPending?.color ?? getTokenBloodColor(tokenOrDoc) ?? null)) : null;
+        const seq = (_writeSeq.get(key) ?? 0) + 1;
+        let releaseLock = () => { };
+        const lockPromise = new Promise((res) => { releaseLock = res; });
+        _pendingBlood.set(key, { value: next, seed, color: nextColor, clearColor: resetColor && next > 0, at: Date.now() });
+        _writeSeq.set(key, seq);
+        _writeLocks.set(key, lockPromise);
+        const item = {
+            doc, actor, carrier, token, key, seq, next,
+            patch: { _id: carrier.id, ...patch },
+            release: releaseLock
+        };
+        if (isUnlinkedToken)
+            tokenBatch.push(item);
+        else
+            actorBatch.push(item);
+    }
+    const runBatch = async (items, commit) => {
+        if (!items.length)
+            return;
+        try {
+            await commit(items.map(it => it.patch));
+        }
+        catch { /* noop */ }
+        finally {
+            for (const it of items) {
+                if (_writeSeq.get(it.key) === it.seq)
+                    _writeLocks.delete(it.key);
+                it.release();
+            }
+        }
+        for (const it of items) {
+            if (_writeSeq.get(it.key) === it.seq) {
+                _refreshCarrierVisuals(it.doc, it.actor, it.token, true);
+            }
+        }
+    };
+    const ops = [...fallbackOps];
+    if (tokenBatch.length === 1) {
+        const it = tokenBatch[0];
+        const p = _pendingBlood.get(it.key);
+        ops.push(runBatch(tokenBatch, () => _writeBloodFlags(it.carrier, it.next, it.next > 0 ? (p?.seed ?? null) : null, p?.color ?? null, Boolean(p?.clearColor))));
+    }
+    else if (tokenBatch.length > 1) {
+        ops.push(runBatch(tokenBatch, (updates) => scene.updateEmbeddedDocuments('Token', updates)));
+    }
+    if (actorBatch.length === 1) {
+        const it = actorBatch[0];
+        const p = _pendingBlood.get(it.key);
+        ops.push(runBatch(actorBatch, () => _writeBloodFlags(it.carrier, it.next, it.next > 0 ? (p?.seed ?? null) : null, p?.color ?? null, Boolean(p?.clearColor))));
+    }
+    else if (actorBatch.length > 1) {
+        ops.push(runBatch(actorBatch, (updates) => ActorCls.updateDocuments(updates)));
+    }
+    if (ops.length)
+        await Promise.allSettled(ops);
+    return washed;
+}
 /* ------------------------- scene overlay coordinator ------------------------- */
 function isOverlaySettingEnabled() {
     try {
@@ -1459,7 +1616,7 @@ export function registerBloodiedOverlay() {
     Hooks.on('refreshToken', (token) => {
         if (!token || token.isPreview)
             return;
-        _activeCoats.get(token)?.alignWithHostMesh();
+        _activeCoats.get(token)?.alignWithHostMesh({ checkSeed: false });
     });
     Hooks.on('destroyToken', (token) => {
         const coat = _activeCoats.get(token);
@@ -1486,7 +1643,19 @@ export function registerBloodiedOverlay() {
             updateTokenWoundCoat(token, { animate: true });
         }
     });
-    Hooks.on('updateActorDelta', (delta) => {
+    Hooks.on('updateActorDelta', (delta, changed) => {
+        if (changed && typeof changed === 'object') {
+            const hpCur = hpPaths().cur;
+            const relevant = changed.flags !== undefined ||
+                changed.effects !== undefined ||
+                changed.system?.attributes?.hp !== undefined ||
+                (changed.system !== undefined && Boolean(hpCur && globalThis.foundry?.utils?.hasProperty?.(changed.system, hpCur))) ||
+                changed.system?.details?.type !== undefined ||
+                changed.system?.traits !== undefined ||
+                'flags.showstopper' in changed;
+            if (!relevant)
+                return;
+        }
         const tokObj = delta?.parent?.object ?? canvas?.tokens?.get?.(delta?.parent?.id);
         if (tokObj)
             updateTokenWoundCoat(tokObj, { animate: true });

@@ -1,7 +1,8 @@
 /* ====== global custom RPG cursor theme (Showstopper Plus) ====== */
 
 html.ss-cursor-theme-active,
-html.ss-cursor-theme-active body {
+html.ss-cursor-theme-active body,
+html.ss-cursor-theme-active label {
   cursor: var(--cursor-default);
 }
 
@@ -24,6 +25,7 @@ html.ss-cursor-theme-active :is(
   input[type="radio"]:not(:disabled),
   input[type="range"]:not(:disabled),
   input[type="color"]:not(:disabled),
+  range-picker,
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"],
   [role="radio"],
@@ -57,6 +59,7 @@ html.ss-cursor-theme-active :is(
   input[type="radio"]:not(:disabled),
   input[type="range"]:not(:disabled),
   input[type="color"]:not(:disabled),
+  range-picker,
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"],
   [role="radio"],
@@ -72,6 +75,23 @@ html.ss-cursor-theme-active :is(
   .gv-slot,
   .ss-cursor-card
 ):active {
+  cursor: var(--cursor-pointer-down);
+}
+
+html.ss-cursor-theme-active input[type="range"]:not(:disabled)::-webkit-slider-thumb,
+html.ss-cursor-theme-active input[type="range"]:not(:disabled)::-webkit-slider-runnable-track {
+  cursor: var(--cursor-pointer);
+}
+
+html.ss-cursor-theme-active input[type="range"]:not(:disabled):active::-webkit-slider-thumb {
+  cursor: var(--cursor-pointer-down);
+}
+
+html.ss-cursor-theme-active input[type="range"]:not(:disabled)::-moz-range-thumb {
+  cursor: var(--cursor-pointer);
+}
+
+html.ss-cursor-theme-active input[type="range"]:not(:disabled):active::-moz-range-thumb {
   cursor: var(--cursor-pointer-down);
 }
 
