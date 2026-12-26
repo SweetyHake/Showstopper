@@ -2185,7 +2185,7 @@ Hooks.on("updateWall", (doc, changed, options) => {
             return;
         }
     }
-    if ("animation" in changed || flagChanged?.[BIDI_DOOR_FLAG] !== undefined || changed?.flags?.["empyrea-api"]?.[BIDI_DOOR_FLAG] !== undefined) {
+    if ("animation" in changed || flagChanged?.[BIDI_DOOR_FLAG] !== undefined) {
         const ctrl = wall?.doorControl;
         if (ctrl) {
             const entry = _entries.get(doc.id);

@@ -36,6 +36,29 @@ let _peekBridge = null;
 export function registerPeekBridge(bridge) {
     _peekBridge = bridge;
 }
+const _verticalDoorPassFilters = new Set();
+export function registerVerticalDoorPassFilter(fn) {
+    if (typeof fn !== "function")
+        return () => { };
+    _verticalDoorPassFilters.add(fn);
+    return () => {
+        _verticalDoorPassFilters.delete(fn);
+    };
+}
+function doesElevationPassVerticalDoor(doc, elevation) {
+    if (!_verticalDoorPassFilters.size || !Number.isFinite(elevation))
+        return false;
+    for (const fn of _verticalDoorPassFilters) {
+        try {
+            if (fn(doc, elevation) === true)
+                return true;
+        }
+        catch {
+            // ignore faulty external filter
+        }
+    }
+    return false;
+}
 export function isDoorLightingEnabled() {
     return _enabled;
 }
@@ -168,11 +191,6 @@ function injectVerticalSightBarriers(polygon) {
     const BOTH = CONST.EDGE_DIRECTIONS.BOTH;
     const LEFT = CONST.EDGE_DIRECTIONS.LEFT;
     const RIGHT = CONST.EDGE_DIRECTIONS.RIGHT;
-    const empApi = globalThis.game?.modules?.get?.("empyrea-api")?.api;
-    const checkWallHeight = Boolean(empApi &&
-        typeof empApi.getWallHeight === "function" &&
-        typeof empApi.passesWall === "function" &&
-        Number.isFinite(origin.elevation));
     for (const vf of _verticalFades.values()) {
         if (!vf.hasSight)
             continue;
@@ -180,11 +198,8 @@ function injectVerticalSightBarriers(polygon) {
             continue;
         if (levelId && vf.levelIds.size && !vf.levelIds.has(levelId))
             continue;
-        if (checkWallHeight) {
-            const wh = empApi.getWallHeight(vf.doc);
-            if (wh && empApi.passesWall(wh, origin.elevation, 0))
-                continue;
-        }
+        if (doesElevationPassVerticalDoor(vf.doc, origin.elevation))
+            continue;
         const dx = vf.x1 - vf.x0;
         const dy = vf.y1 - vf.y0;
         const len = Math.hypot(dx, dy);
@@ -344,11 +359,6 @@ function applyVerticalDoorUniformsToShader(source, shader) {
     const srcLvl = getSourceLevelId(source);
     const invR = 1 / r;
     const srcElev = Number(source.elevation ?? source.data?.elevation);
-    const empApi = globalThis.game?.modules?.get?.("empyrea-api")?.api;
-    const checkWallHeight = Boolean(empApi &&
-        typeof empApi.getWallHeight === "function" &&
-        typeof empApi.passesWall === "function" &&
-        Number.isFinite(srcElev));
     let vf0 = null;
     let d0 = Infinity;
     let vf1 = null;
@@ -360,11 +370,8 @@ function applyVerticalDoorUniformsToShader(source, shader) {
             continue;
         if (!circleIntersectsBounds(lx, ly, r, vf.bounds))
             continue;
-        if (checkWallHeight) {
-            const wh = empApi.getWallHeight(vf.doc);
-            if (wh && empApi.passesWall(wh, srcElev, 0))
-                continue;
-        }
+        if (doesElevationPassVerticalDoor(vf.doc, srcElev))
+            continue;
         const mx = (vf.x0 + vf.x1) * 0.5;
         const my = (vf.y0 + vf.y1) * 0.5;
         const distSq = (mx - lx) * (mx - lx) + (my - ly) * (my - ly);
@@ -2610,7 +2617,8 @@ Hooks.once("init", () => {
         },
         syncAll: () => syncSceneDoors(canvas?.scene, { triggerPerception: true }),
         syncDoor: (doc) => syncDoorStatic(doc, doc?.object, { triggerPerception: true }),
-        clearDoorAt
+        clearDoorAt,
+        registerVerticalDoorPassFilter
     });
 });
 Hooks.on("initializeEdges", (scene) => {

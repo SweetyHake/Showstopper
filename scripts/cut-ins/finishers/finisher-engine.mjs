@@ -1915,9 +1915,7 @@ export class FinisherRunner {
             // ABOVE lighting: explosions glowed in darkness and ignored scene lighting.
             // Intra-group sorting matches the drag preview (panel.mjs):
             // elevation -> sortLayer -> sort -> zIndex, so the layer never sinks under tokens.
-            // Respect live effective render elevation (e.g. Empyrea Maps eye-level sorting
-            // where standing tokens at 0 ft render at ~3.95 ft above 1–3 ft furniture tiles)
-            // and take the max of victim & attacker so neither sinks beneath props mid-finisher.
+            // Take the max of victim & attacker so neither sinks beneath props mid-finisher.
             const litGroup = canvas.primary ?? canvas.stage;
             if (litGroup?.sortDirty) {
                 try {
@@ -1926,9 +1924,6 @@ export class FinisherRunner {
                 catch { /* noop */ }
             }
             const resolveTokenRenderElev = (t) => {
-                const empElev = Number(t?.mesh?._empRenderElev);
-                if (Number.isFinite(empElev))
-                    return empElev;
                 const meshElev = Number(t?.mesh?.elevation);
                 if (Number.isFinite(meshElev))
                     return meshElev;
