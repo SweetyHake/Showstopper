@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.9.3
+- Major performance optimizations across canvas, blood, snow, UI, cursors, portraits, smooth scroll, door lighting, token movement, and finisher audio (eliminate render-blocking Google Fonts, cut startup PSFX/JB2A preload storm, fix VRAM leaks and texture filtering in `bloodied` and `renderer`, throttle door perception refreshes, add sleep-on-idle/quadtree/LRU caches, compress media assets)
+- Remove legacy `empyrea-api` coupling from finisher engine and door modules
+
 ## 14.9.2
 - Remove soft photometric lighting overrides from Lighting & Vision settings and focus the panel on animated doors, vision profiles, and outdoor light spill
 - Optimize and refine the dynamic blood system (`bloodied`, `brush`, `corpse`, `particles`, `rain-wash`, `renderer`, `stains`, `textures`, `video-motion`, `vitals`) and token movement animations
