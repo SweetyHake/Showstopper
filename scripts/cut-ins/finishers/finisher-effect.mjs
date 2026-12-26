@@ -535,10 +535,21 @@ export class FinisherEffect extends BaseEffect {
             }
         });
         // The constructor has already attached the ticker (and armed `_enforceHidden` unless deferred),
-        // whereas the watchdog is armed only INSIDE `run()`. Any synchronous throw in between
-        // would leak an immortal ticker and permanently hidden token — guard with try/finally.
-        let ran = false;
+        // whereas `run()`'s watchdog only starts after `playLeadIn()`. Arm an outer safety watchdog
+        // immediately so even a stalled lead-in can never leak bars/UI/camera or jam `_exclusiveTail`.
         let killFinalized = false;
+        const outerWatchdog = setTimeout(() => {
+            if (!runner._disposed) {
+                console.warn(`${MODULE_ID} | Finisher ${this.id} outer watchdog: forced stop`);
+                try {
+                    runner.fx?.stop?.();
+                }
+                catch { /* noop */ }
+                if (!runner._disposed)
+                    runner._halt();
+            }
+        }, 30000);
+        outerWatchdog?.unref?.();
         const finalizeKillIfNeeded = async () => {
             if (killFinalized || !options.finalizeKill || options.preview)
                 return;
@@ -657,7 +668,6 @@ export class FinisherEffect extends BaseEffect {
                 });
             }
             await runner.run(ctx => this.play(ctx));
-            ran = true;
             await finalizeKillIfNeeded();
             if (!options.preview && game.user?.isGM) {
                 try {
@@ -670,12 +680,21 @@ export class FinisherEffect extends BaseEffect {
             }
         }
         finally {
-            if (!ran && !runner._disposed)
-                runner._halt();
+            clearTimeout(outerWatchdog);
+            if (!runner._disposed) {
+                try {
+                    runner.fx?.stop?.();
+                }
+                catch { /* noop */ }
+                if (!runner._disposed)
+                    runner._halt();
+            }
             if (!killFinalized && options.finalizeKill && !options.preview) {
                 await finalizeKillIfNeeded();
             }
         }
+        if (runner._halted)
+            return;
         // `frozen` corpses remain visible on the scene as icy statues unless explicitly hidden/removed.
         if (this.aftermath === 'frozen') {
             if (options.hideAfter === true && !options.preview && !options.removeAfter && game.user.isGM && !token.destroyed && !token.document?.hidden) {

@@ -164,8 +164,10 @@ export function playSequencerEffects(defs, token) {
       if (d.mirrorX) seq.mirrorX(true);
       if (d.playbackRate) seq.playbackRate(d.playbackRate);
       if (d.delay) seq.delay(d.delay);
-      // `duration` is for looping clips only: caps playback lifetime
+      // `duration` is for looping clips only: caps playback lifetime.
+      // Guard looping `.loop.` clips against an accidentally omitted duration so they never stick forever.
       if (d.duration) seq.duration(d.duration);
+      else if (typeof file === 'string' && file.includes('.loop.')) seq.duration(4000);
       if (d.fadeIn) seq.fadeIn(d.fadeIn);
       if (d.fadeOut) seq.fadeOut(d.fadeOut);
       // Default tail: one-shot clips without `duration`/`fadeOut` cut out abruptly

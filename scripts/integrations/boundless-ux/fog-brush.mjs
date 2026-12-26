@@ -13,18 +13,32 @@ export class BoundlessFogBrush {
     _erase = false;
     _lastWorld = null;
     _preview = null;
+    _cachedViewRect = null;
     _listeners = null;
     get fogManager() {
         const ctrl = getBoundlessController();
         const fm = ctrl?.fogManager;
         return fm?.enabled ? fm : null;
     }
+    _refreshViewRect(view) {
+        const cv = globalThis.canvas;
+        const v = view ?? cv?.app?.view ?? cv?.app?.canvas;
+        if (!v || typeof v.getBoundingClientRect !== 'function') {
+            this._cachedViewRect = null;
+            return null;
+        }
+        const r = v.getBoundingClientRect();
+        this._cachedViewRect = { left: r.left, top: r.top };
+        return this._cachedViewRect;
+    }
     _clientToWorld(ev) {
         const cv = globalThis.canvas;
         const view = cv?.app?.view || cv?.app?.canvas;
         if (!view || !cv?.stage)
             return null;
-        const rect = view.getBoundingClientRect();
+        const rect = this._cachedViewRect ?? this._refreshViewRect(view);
+        if (!rect)
+            return null;
         const sx = ev.clientX - rect.left;
         const sy = ev.clientY - rect.top;
         return cv.stage.worldTransform.applyInverse({ x: sx, y: sy });
@@ -81,6 +95,7 @@ export class BoundlessFogBrush {
                 return;
             ev.preventDefault();
             ev.stopPropagation();
+            this._refreshViewRect(view);
             const pos = this._clientToWorld(ev);
             if (!pos)
                 return;
@@ -156,6 +171,10 @@ export class BoundlessFogBrush {
                 this.setActive(false);
             }
         };
+        const onResize = () => {
+            this._cachedViewRect = null;
+        };
+        this._refreshViewRect(view);
         view.addEventListener('pointerdown', onPointerDown, true);
         window.addEventListener('pointermove', onPointerMove, true);
         window.addEventListener('pointerup', onPointerUp, true);
@@ -163,7 +182,8 @@ export class BoundlessFogBrush {
         window.addEventListener('blur', onPointerUp);
         view.addEventListener('wheel', onWheel, { capture: true, passive: false });
         window.addEventListener('keydown', onKeyDown, true);
-        this._listeners = { view, onPointerDown, onPointerMove, onPointerUp, onWheel, onKeyDown };
+        window.addEventListener('resize', onResize, { passive: true });
+        this._listeners = { view, onPointerDown, onPointerMove, onPointerUp, onWheel, onKeyDown, onResize };
         this._refreshControlsUI();
         globalThis.ui?.notifications?.info?.(loc('showstopper.Boundless.FogBrushHint'));
     }
@@ -171,8 +191,9 @@ export class BoundlessFogBrush {
         this.fogManager?.flushBrushBroadcast?.();
         this._dragging = false;
         this._lastWorld = null;
+        this._cachedViewRect = null;
         if (this._listeners) {
-            const { view, onPointerDown, onPointerMove, onPointerUp, onWheel, onKeyDown } = this._listeners;
+            const { view, onPointerDown, onPointerMove, onPointerUp, onWheel, onKeyDown, onResize } = this._listeners;
             view.removeEventListener('pointerdown', onPointerDown, true);
             window.removeEventListener('pointermove', onPointerMove, true);
             window.removeEventListener('pointerup', onPointerUp, true);
@@ -180,6 +201,7 @@ export class BoundlessFogBrush {
             window.removeEventListener('blur', onPointerUp);
             view.removeEventListener('wheel', onWheel, true);
             window.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('resize', onResize);
             this._listeners = null;
         }
         if (this._preview) {

@@ -49,8 +49,9 @@ const HF_CACHE_PAD_SE = 24; // 24 hf-texels: covers rWide(10) + blur + margin (c
 const HF_CACHE_SOFT_BUDGET_BYTES = 56 * 1024 * 1024; // Tier-1a soft LRU: drop rebuildable carvedH/finalH while keeping base H + sparse carveAcc/bermAcc warm!
 const HF_CACHE_HARD_BUDGET_BYTES = 80 * 1024 * 1024; // Tier-2 hard LRU cap for 40–60 chunk Boundless maps (prevents 400+ MB GC spikes)
 const HF_CACHE_MIN_HOT = 4; // keep the 4 most-recently-used chunks hot (eliminates thrashing at 4-chunk corner intersections)
-const CHUNK_VRAM_LRU_MIN = 40; // only dispose offscreen chunk GPU textures on huge maps (>40 chunks)
+const CHUNK_VRAM_LRU_MIN = 40; // idle-evict offscreen chunk GPU textures after CHUNK_VRAM_IDLE_MS on huge maps (>40 chunks)
 const CHUNK_VRAM_IDLE_MS = 45000; // keep recently panned chunks resident on GPU for 45s
+const CHUNK_VRAM_BUDGET_BYTES = 96 * 1024 * 1024; // 96 MB soft GPU texture budget across chunks + tile overlays
 const BASE_CANVAS_POOL_MAX = 4; // reuse 1024×1024 fade-in base canvases instead of 4 MB GC spikes per hit
 let _BloodOverlaySpriteClass = null;
 function _getBloodOverlaySpriteClass() {
@@ -5578,6 +5579,7 @@ export class BloodRenderer {
         this._uploadScheduled = false;
         this._flushPendingUploadsOnce = () => this._drainPendingUploads();
         this._panCullHook = null;
+        this._needsPostRebuildCull = false;
         // elevation layers: ONE direct child of canvas.primary per distinct elevation
         // value (created lazily). The primary-group comparator compares elevation FIRST —
         // an elevation-10 container renders above everything at 0 (tiles, floor, floor blood)
@@ -5620,47 +5622,138 @@ export class BloodRenderer {
                 this._requestFlush();
         });
     }
-    /** Fast O(chunks) frustum culling (zero allocations on canvasPan) + soft VRAM disposal on huge maps. */
+    /** Fast O(chunks + overlays) frustum culling + MB-budget soft GPU VRAM eviction (disposes furthest/oldest offscreen GL textures). */
     _cullChunks() {
-        if (this._destroyed || !this.chunks.size)
+        if (this._destroyed || (!this.chunks.size && !this._overlays.size))
             return;
         const vp = getViewportWorldRect(0.30);
-        const checkVram = Boolean(vp && this.chunks.size > CHUNK_VRAM_LRU_MIN);
-        const now = checkVram ? performance.now() : 0;
+        if (!vp) {
+            for (const ch of this.chunks.values()) {
+                if (ch?.sprite)
+                    ch.sprite.renderable = true;
+            }
+            for (const rec of this._overlays.values()) {
+                if (rec?.sprite && !rec.sprite.destroyed)
+                    rec.sprite.renderable = true;
+            }
+            return;
+        }
+        const now = performance.now();
+        const vpCx = (vp.x0 + vp.x1) * 0.5;
+        const vpCy = (vp.y0 + vp.y1) * 0.5;
+        const idleCheck = this.chunks.size > CHUNK_VRAM_LRU_MIN;
+        let residentBytes = 0;
+        let evictable = null;
+        const isResident = (tex) => {
+            const bt = tex?.baseTexture;
+            if (!bt || typeof bt.dispose !== 'function' || !bt._glTextures)
+                return null;
+            for (const _k in bt._glTextures)
+                return bt;
+            return null;
+        };
         for (const [key, ch] of this.chunks) {
             const sp = ch?.sprite;
             if (!sp)
                 continue;
-            if (!vp) {
-                sp.renderable = true;
-                continue;
-            }
             const x0 = sp.position?.x ?? 0;
             const y0 = sp.position?.y ?? 0;
             const visible = !(x0 + CHUNK < vp.x0 || x0 > vp.x1 || y0 + CHUNK < vp.y0 || y0 > vp.y1);
             sp.renderable = visible;
-            if (checkVram) {
-                if (visible) {
-                    ch._hiddenSince = null;
-                }
-                else if (ch._hiddenSince == null) {
-                    ch._hiddenSince = now;
-                }
-                else if (ch.baked &&
-                    !ch.texDirty &&
-                    !this._dirty.has(key) &&
-                    !this._pendingUploads.has(ch) &&
-                    (now - ch._hiddenSince) > CHUNK_VRAM_IDLE_MS) {
-                    const baseTex = ch.tex?.baseTexture;
-                    if (baseTex && typeof baseTex.dispose === 'function' && baseTex._glTextures && Object.keys(baseTex._glTextures).length > 0) {
-                        try {
-                            baseTex.dispose();
-                            ch.uploadRect = null;
-                            ch.uploadFull = false;
-                        }
-                        catch { /* noop */ }
+            if (visible) {
+                ch._hiddenSince = null;
+            }
+            else if (ch._hiddenSince == null) {
+                ch._hiddenSince = now;
+            }
+            const baseTex = isResident(ch.tex);
+            if (!baseTex)
+                continue;
+            const bytes = (ch.canvas?.width || ch.px || 0) * (ch.canvas?.height || ch.px || 0) * 4;
+            residentBytes += bytes;
+            if (!visible &&
+                ch.baked &&
+                !ch.texDirty &&
+                !this._dirty.has(key) &&
+                !this._pendingUploads.has(ch)) {
+                if (idleCheck && (now - ch._hiddenSince) > CHUNK_VRAM_IDLE_MS) {
+                    try {
+                        baseTex.dispose();
+                        ch.uploadRect = null;
+                        ch.uploadFull = false;
+                        residentBytes -= bytes;
+                        continue;
                     }
+                    catch { /* noop */ }
                 }
+                const dx = (x0 + CHUNK * 0.5) - vpCx;
+                const dy = (y0 + CHUNK * 0.5) - vpCy;
+                (evictable ??= []).push({ target: ch, baseTex, bytes, hiddenSince: ch._hiddenSince, dist2: dx * dx + dy * dy });
+            }
+        }
+        for (const [tid, rec] of this._overlays) {
+            if (!rec?.canvas || !rec.sprite || rec.sprite.destroyed)
+                continue;
+            const tile = rec.tile;
+            if (!tile || tile.destroyed)
+                continue;
+            const doc = tile.document;
+            const b = tile.bounds;
+            let ox0, oy0, ox1, oy1;
+            if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.width) && Number.isFinite(b.height)) {
+                ox0 = Math.min(b.x, b.x + b.width);
+                oy0 = Math.min(b.y, b.y + b.height);
+                ox1 = Math.max(b.x, b.x + b.width);
+                oy1 = Math.max(b.y, b.y + b.height);
+            }
+            else if (doc && Number.isFinite(doc.x) && Number.isFinite(doc.y)) {
+                const tw = Number(doc.width) || 128;
+                const th = Number(doc.height) || 128;
+                const dx0 = Number(doc.x);
+                const dy0 = Number(doc.y);
+                ox0 = Math.min(dx0, dx0 + tw);
+                oy0 = Math.min(dy0, dy0 + th);
+                ox1 = Math.max(dx0, dx0 + tw);
+                oy1 = Math.max(dy0, dy0 + th);
+            }
+            else {
+                rec.sprite.renderable = true;
+                continue;
+            }
+            const visible = !(ox1 < vp.x0 || ox0 > vp.x1 || oy1 < vp.y0 || oy0 > vp.y1);
+            rec.sprite.renderable = visible;
+            if (visible) {
+                rec._hiddenSince = null;
+            }
+            else if (rec._hiddenSince == null) {
+                rec._hiddenSince = now;
+            }
+            const baseTex = isResident(rec.tex);
+            if (!baseTex)
+                continue;
+            const bytes = (rec.canvas.width || 0) * (rec.canvas.height || 0) * 4;
+            residentBytes += bytes;
+            if (!visible &&
+                !rec.texDirty &&
+                !this._dirty.has(this._overlayKey(tid)) &&
+                !this._pendingUploads.has(rec)) {
+                const dx = (ox0 + ox1) * 0.5 - vpCx;
+                const dy = (oy0 + oy1) * 0.5 - vpCy;
+                (evictable ??= []).push({ target: rec, baseTex, bytes, hiddenSince: rec._hiddenSince, dist2: dx * dx + dy * dy });
+            }
+        }
+        if (residentBytes > CHUNK_VRAM_BUDGET_BYTES && evictable?.length) {
+            // Evict oldest-hidden offscreen textures first, breaking ties by furthest distance from viewport center.
+            evictable.sort((a, b) => (a.hiddenSince - b.hiddenSince) || (b.dist2 - a.dist2));
+            for (let i = 0; i < evictable.length && residentBytes > CHUNK_VRAM_BUDGET_BYTES; i++) {
+                const item = evictable[i];
+                try {
+                    item.baseTex.dispose();
+                    item.target.uploadRect = null;
+                    item.target.uploadFull = false;
+                    residentBytes -= item.bytes;
+                }
+                catch { /* noop */ }
             }
         }
     }
@@ -7093,6 +7186,8 @@ export class BloodRenderer {
     rebuildFrom(stains) {
         this.clear();
         this.addStains(stains, { defer: false });
+        this._needsPostRebuildCull = true;
+        this._cullChunks();
     }
     destroy() {
         // CLEAR BEFORE setting the flag: clear() bails early on the `_destroyed` guard,
@@ -7367,6 +7462,16 @@ export class BloodRenderer {
                 this._requestNextFrameFlush();
             else
                 this._requestFlush();
+        }
+        else if (this._needsPostRebuildCull) {
+            this._needsPostRebuildCull = false;
+            this._cullChunks();
+        }
+        else if (done > 0) {
+            const px = this.chunkPixelSize;
+            if ((this.chunks.size + this._overlays.size) * px * px * 4 > CHUNK_VRAM_BUDGET_BYTES) {
+                this._cullChunks();
+            }
         }
     }
     /* --------------------- deferred and fading stains --------------------- */
@@ -13616,6 +13721,7 @@ export class BloodRenderer {
                 const uid = pixiRenderer?.CONTEXT_UID;
                 const glTex = baseTex && uid !== undefined ? baseTex._glTextures?.[uid] : null;
                 if (gl &&
+                    !(typeof gl.isContextLost === 'function' && gl.isContextLost()) &&
                     gl.UNPACK_ROW_LENGTH === 0x0CF2 &&
                     typeof gl.texSubImage2D === 'function' &&
                     (baseTex.target === undefined || baseTex.target === gl.TEXTURE_2D) &&

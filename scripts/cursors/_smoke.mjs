@@ -408,10 +408,94 @@ layeredHost.cssRules[0].cssRules.push(lateDirectRule);
 assert.equal(themeMod.rewriteCursorStylesheets(), 1);
 assert.equal(lateDirectRule.style._cursor, 'var(--cursor-grab, grab)');
 
-// 11. cursors.css :active rules cover inline var(--cursor-*) on #board and DOM widgets
+// 11. cursors.css :active rules cover inline var(--cursor-*) on #board without cascading `body:active`
 const cursorsCss = readFileSync(path.join(rootDir, 'styles', 'cursors.css'), 'utf8');
+const cursorsCssNoComments = cursorsCss.replace(/\/\*[\s\S]*?\*\//g, '');
 for (const token of ['--cursor-pointer', '--cursor-grab', '--cursor-text', '--cursor-default']) {
-    assert.ok(cursorsCss.includes(`[style*="${token}" i]`), `cursors.css must match inline ${token} for :active depressed states`);
+    assert.ok(cursorsCssNoComments.includes(`[style*="${token}" i]`), `cursors.css must match inline ${token} for :active depressed states`);
+}
+assert.ok(!/body\s*:active\b/.test(cursorsCssNoComments), 'cursors.css must not style body:active (triggers full-DOM Recalculate Style on click/drag)');
+assert.ok(!/body:not\([^)]*\):not\([^)]*\):is\([^)]*\):active/.test(cursorsCssNoComments), 'cursors.css must not attach :active attribute matchers to body');
+
+// 12. Performance contracts: <=64px physical cap across DPRs, no image-set on 1x, blob: URL materialization
+{
+    const createdCanvasSizes = [];
+    let blobSeq = 0;
+    const origCreateElement = globalThis.document.createElement;
+    const origImage = globalThis.Image;
+    const origCSS = globalThis.CSS;
+    const origDpr = globalThis.devicePixelRatio;
+    const origCreateObjectURL = globalThis.URL?.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL?.revokeObjectURL;
+
+    globalThis.document.createElement = (tag) => {
+        if (String(tag).toLowerCase() === 'canvas') {
+            const c = {
+                width: 0,
+                height: 0,
+                getContext: () => ({
+                    clearRect() {},
+                    save() {},
+                    restore() {},
+                    scale() {},
+                    translate() {},
+                    drawImage() {},
+                    beginPath() {},
+                    arc() {},
+                    fill() {},
+                    createRadialGradient: () => ({ addColorStop() {} })
+                }),
+                toDataURL() {
+                    createdCanvasSizes.push(c.width);
+                    return `data:image/png;base64,${Buffer.from(`px${c.width}`).toString('base64')}`;
+                }
+            };
+            return c;
+        }
+        return origCreateElement(tag);
+    };
+    globalThis.Image = class FakeImage {
+        naturalWidth = 128;
+        naturalHeight = 128;
+        complete = true;
+        set src(v) {
+            this._src = v;
+            queueMicrotask(() => this.onload?.());
+        }
+        get src() { return this._src; }
+    };
+    globalThis.CSS = { supports: () => true };
+    globalThis.URL.createObjectURL = () => `blob:test-cursor-${++blobSeq}`;
+    globalThis.URL.revokeObjectURL = () => {};
+
+    try {
+        // 1x screen: pure url("blob:..."), no image-set, <=64px
+        globalThis.devicePixelRatio = 1;
+        createdCanvasSizes.length = 0;
+        await themeMod.applyGlobalCursorTheme('gauntlet', undefined, 1);
+        const def1x = docEl.style.getPropertyValue('--cursor-default');
+        assert.ok(def1x.startsWith('url("blob:test-cursor-'), `1x cursor must use compact blob: URL, got: ${def1x}`);
+        assert.ok(!def1x.includes('image-set('), '1x cursor must skip image-set() overhead');
+        assert.ok(createdCanvasSizes.every((s) => s <= themeMod.MAX_PHYSICAL_CURSOR_PX), `All 1x canvases must be <=64px, got ${createdCanvasSizes}`);
+
+        // 1.5x & 2x HiDPI screens: physical cursor stays strictly <= 64px hardware limit
+        for (const dpr of [1.5, 2]) {
+            globalThis.devicePixelRatio = dpr;
+            createdCanvasSizes.length = 0;
+            await themeMod.applyGlobalCursorTheme('gauntlet', undefined, 1.5);
+            const defHi = docEl.style.getPropertyValue('--cursor-default');
+            assert.ok(defHi.includes('blob:test-cursor-'), `dpr=${dpr} cursor must materialize blob: URL`);
+            assert.ok(createdCanvasSizes.length > 0 && createdCanvasSizes.every((s) => s <= 64), `dpr=${dpr} physical bitmap must stay <=64px, got ${createdCanvasSizes}`);
+        }
+    } finally {
+        globalThis.document.createElement = origCreateElement;
+        globalThis.Image = origImage;
+        globalThis.CSS = origCSS;
+        globalThis.devicePixelRatio = origDpr;
+        globalThis.URL.createObjectURL = origCreateObjectURL;
+        globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+        themeMod._resetCursorThemeForTests();
+    }
 }
 
 console.log('[smoke] showstopper Free + Plus cursors: ALL CHECKS PASSED');

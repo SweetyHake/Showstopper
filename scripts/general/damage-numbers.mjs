@@ -17,7 +17,7 @@
 import { MODULE_ID } from "../config.mjs";
 import { clamp01, nowWallMs } from "../core/math-utils.mjs";
 import { registerAPI } from "../core/runtime.mjs";
-import { emitAll, registerRawHandler } from "../core/socket-manager.mjs";
+import { emitAll, emitRaw, registerRawHandler } from "../core/socket-manager.mjs";
 import { getTimeScale, timeController } from "../core/time-dilation.mjs";
 import { is3DCanvasActive, getToken3D, canvas2DTo3D, project3DToScreen } from "../integrations/levels-3d.mjs";
 const NS_CALC = "ss:dmg-calc";
@@ -856,7 +856,7 @@ function suppressDamageNumbersForActor(actor) {
         _calcStore.delete(k);
     }
     markActorMuted(keys, { suppressRing: true });
-    emitAll(NS_MUTE, { keys, suppressRing: true });
+    emitRaw(NS_MUTE, { keys, suppressRing: true });
 }
 function isActorMuted(actor) {
     const now = Date.now();
@@ -1031,7 +1031,7 @@ function recordPreUpdateHp(actor, hpPatch) {
     for (const k of keys)
         _preVitals.set(k, snap);
     trimMap(_preVitals);
-    emitAll(NS_MUTE, { keys });
+    emitRaw(NS_MUTE, { keys });
 }
 function resolveSceneTokensForActor(actor) {
     if (actor?.token?.object)
@@ -1400,7 +1400,7 @@ Hooks.on("dnd5e.calculateDamage", (actor, damages) => {
     for (const k of keys)
         _calcStore.set(k, rec);
     trimMap(_calcStore);
-    emitAll(NS_CALC, { keys, list });
+    emitRaw(NS_CALC, { keys, list });
 });
 Hooks.on("preUpdateActor", (actor, changes, options) => {
     if (options?.ssSuppressDamageNumbers) {

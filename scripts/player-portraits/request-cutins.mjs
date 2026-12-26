@@ -1,5 +1,6 @@
 import { MODULE_ID, FALLBACK_IMAGE, isRealImage } from './constants.mjs';
 import { getActorDisplayName, getActorDisplayPortrait } from '../cut-ins/utils/actor-intro-data.mjs';
+import { ensureCutInFonts } from '../cut-ins/utils/overlay-utils.mjs';
 import { isAnimatedImage } from '../utils/image-utils.mjs';
 const SLICE_CACHE_MAX = 64;
 const _eyeSliceCache = new Map();
@@ -315,6 +316,7 @@ export class RequestCutinsController {
     async play(tier, userId) {
         if (this._destroyed || !userId || tier !== 'urgent')
             return;
+        ensureCutInFonts('russo');
         const urgentData = await this._resolveUrgentEyeIdentity(userId);
         if (this._destroyed)
             return;
@@ -349,6 +351,7 @@ export class RequestCutinsController {
         this._urgentOverlay = null;
     }
     _playUrgentP5Cutin(data) {
+        ensureCutInFonts('russo');
         const seq = ++this._urgentSeq;
         this._clearUrgentImmediate();
         const overlay = document.createElement('div');

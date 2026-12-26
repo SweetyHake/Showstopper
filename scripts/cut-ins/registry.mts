@@ -7,6 +7,7 @@
 import { MODULE_ID } from '../config.mjs';
 import { registerSocketHandler, unregisterSocketHandler } from '../core/socket-manager.mjs';
 import { resolveIntroTarget } from './utils/actor-intro-data.mjs';
+import { ensureCutInFonts } from './utils/overlay-utils.mjs';
 
 export interface CategoryDefinition {
   id: string;
@@ -214,6 +215,7 @@ class EffectRegistry {
       const originalExecute = EffectClass.execute;
       EffectClass.__ssIntroHookWrapped = true;
       EffectClass.execute = async function (localOnlyOrOptions: any = false) {
+        ensureCutInFonts('all');
         const resolved = resolveIntroTarget({
           ...(typeof localOnlyOrOptions === 'boolean'
             ? { localOnly: localOnlyOrOptions }
@@ -233,6 +235,13 @@ class EffectRegistry {
           });
         }
         return result;
+      };
+    } else if (EffectClass.category !== 'finishers' && !EffectClass.__ssFontHookWrapped) {
+      const originalExecute = EffectClass.execute;
+      EffectClass.__ssFontHookWrapped = true;
+      EffectClass.execute = function (...args: any[]) {
+        ensureCutInFonts('all');
+        return originalExecute.apply(this, args);
       };
     }
 
@@ -290,9 +299,16 @@ class EffectRegistry {
     // Route effect socket handlers through the unified socket manager.
     this.#releaseSocketNames(EffectClass.id);
     const socketNames = new Set<string>();
+    const needsCutInFonts = EffectClass.category !== 'finishers';
     EffectClass.registerSocketHandler({
       register: (name: string, fn: any) => {
-        registerSocketHandler(name, fn);
+        const wrapped = (needsCutInFonts && typeof fn === 'function')
+          ? function (this: any, ...args: any[]) {
+              ensureCutInFonts('all');
+              return fn.apply(this, args);
+            }
+          : fn;
+        registerSocketHandler(name, wrapped);
         socketNames.add(name);
       }
     });

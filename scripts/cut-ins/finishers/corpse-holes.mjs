@@ -628,6 +628,12 @@ function bakeTokenCorpseHoles(token, dmg) {
     const savedAlpha = mesh.alpha;
     const savedRot = mesh.rotation;
     const savedFilters = mesh.filters;
+    const savedOverlayChildren = [];
+    for (const ch of mesh.children ?? []) {
+        if (ch?.name === 'ssWoundCoat' && ch.visible !== false) {
+            savedOverlayChildren.push({ child: ch, visible: ch.visible });
+        }
+    }
     const mx = Number(mesh.x) || 0;
     const my = Number(mesh.y) || 0;
     const uniforms = mesh.shader?.uniforms;
@@ -647,6 +653,8 @@ function bakeTokenCorpseHoles(token, dmg) {
         const FilterCls = getCorpseHolesFilterClass();
         bakeFilter = new FilterCls(token, dmg);
         bakeFilter.resolution = res;
+        for (const item of savedOverlayChildren)
+            item.child.visible = false;
         mesh.visible = true;
         mesh.renderable = true;
         mesh.alpha = 1;
@@ -675,6 +683,10 @@ function bakeTokenCorpseHoles(token, dmg) {
         rt = null;
     }
     finally {
+        for (const item of savedOverlayChildren) {
+            if (!item.child.destroyed)
+                item.child.visible = item.visible;
+        }
         mesh.visible = savedVis;
         mesh.renderable = savedRend;
         mesh.alpha = savedAlpha;
@@ -1025,7 +1037,7 @@ export function registerCorpseHolesHooks() {
         const changedHp = readChangesHp(changes);
         if (changedHp === null || changedHp <= 0)
             return;
-        if (oldHp !== undefined && oldHp > 0)
+        if (oldHp !== undefined && oldHp > 0 && changedHp <= oldHp)
             return;
         const tokens = actor ? collectActorTokens(actor) : [];
         if (fallbackTokDoc) {

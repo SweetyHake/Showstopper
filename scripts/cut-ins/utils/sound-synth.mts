@@ -142,6 +142,17 @@ function createReverb(ctx, duration = 2, decay = 3) {
   return convolver;
 }
 
+let _sharedNoiseBuf: any = null;
+function getSharedNoiseBuffer(ctx: any) {
+  if (!_sharedNoiseBuf || _sharedNoiseBuf.sampleRate !== ctx.sampleRate) {
+    const len = Math.floor(ctx.sampleRate * 2);
+    _sharedNoiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = _sharedNoiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
+  }
+  return _sharedNoiseBuf;
+}
+
 export function playDramaticImpact(volume = 0.6) {
   if (volume <= 0) return;
   const ctx = getAudioContext();
@@ -163,13 +174,8 @@ export function playDramaticImpact(volume = 0.6) {
   wet.connect(reverb);
 
   const swoosh = ctx.createBufferSource();
-  const sLen = ctx.sampleRate * 1.5;
-  const sBuf = ctx.createBuffer(1, sLen, ctx.sampleRate);
-  const sData = sBuf.getChannelData(0);
-  for (let i = 0; i < sLen; i++) {
-    sData[i] = (Math.random() * 2 - 1);
-  }
-  swoosh.buffer = sBuf;
+  swoosh.buffer = getSharedNoiseBuffer(ctx);
+  swoosh.loop = true;
 
   const swooshFilter = ctx.createBiquadFilter();
   swooshFilter.type = 'bandpass';
@@ -188,6 +194,7 @@ export function playDramaticImpact(volume = 0.6) {
   swooshEnv.connect(dry);
   swooshEnv.connect(wet);
   swoosh.start(now);
+  swoosh.stop(now + 1.55);
 
   const tone = ctx.createOscillator();
   tone.type = 'sine';
@@ -229,13 +236,8 @@ export function playMelodicChime(volume = 0.5) {
   wet.connect(reverb);
 
   const noise = ctx.createBufferSource();
-  const nLen = ctx.sampleRate * 0.6;
-  const nBuf = ctx.createBuffer(1, nLen, ctx.sampleRate);
-  const nData = nBuf.getChannelData(0);
-  for (let i = 0; i < nLen; i++) {
-    nData[i] = (Math.random() * 2 - 1);
-  }
-  noise.buffer = nBuf;
+  noise.buffer = getSharedNoiseBuffer(ctx);
+  noise.loop = true;
 
   const nFilter = ctx.createBiquadFilter();
   nFilter.type = 'bandpass';
@@ -254,6 +256,7 @@ export function playMelodicChime(volume = 0.5) {
   nEnv.connect(dry);
   nEnv.connect(wet);
   noise.start(now);
+  noise.stop(now + 0.6);
 
   const tone = ctx.createOscillator();
   tone.type = 'sine';
@@ -368,16 +371,11 @@ export function playOminousDrone(volume = 0.6) {
   subOsc.stop(now + 4);
 
   const noise = ctx.createBufferSource();
-  const nLen = ctx.sampleRate * 0.5;
-  const nBuf = ctx.createBuffer(1, nLen, ctx.sampleRate);
-  const nData = nBuf.getChannelData(0);
-  for (let i = 0; i < nLen; i++) {
-    nData[i] = (Math.random() * 2 - 1) * 0.15;
-  }
-  noise.buffer = nBuf;
+  noise.buffer = getSharedNoiseBuffer(ctx);
+  noise.loop = true;
 
   const nEnv = ctx.createGain();
-  nEnv.gain.setValueAtTime(0.4, now + 0.1);
+  nEnv.gain.setValueAtTime(0.06, now + 0.1);
   nEnv.gain.exponentialRampToValueAtTime(0.001, now + 1);
 
   const nFilter = ctx.createBiquadFilter();
@@ -388,6 +386,7 @@ export function playOminousDrone(volume = 0.6) {
   nFilter.connect(nEnv);
   nEnv.connect(dry);
   noise.start(now + 0.1);
+  noise.stop(now + 0.65);
   stoppables.push(noise);
 
   _registerVoice(master, stoppables, 4);
@@ -414,13 +413,8 @@ export function playEnergeticSwipe(volume = 0.5) {
   wet.connect(reverb);
 
   const noise = ctx.createBufferSource();
-  const nLen = ctx.sampleRate * 0.4;
-  const nBuf = ctx.createBuffer(1, nLen, ctx.sampleRate);
-  const nData = nBuf.getChannelData(0);
-  for (let i = 0; i < nLen; i++) {
-    nData[i] = (Math.random() * 2 - 1);
-  }
-  noise.buffer = nBuf;
+  noise.buffer = getSharedNoiseBuffer(ctx);
+  noise.loop = true;
 
   const nFilter = ctx.createBiquadFilter();
   nFilter.type = 'bandpass';
@@ -437,6 +431,7 @@ export function playEnergeticSwipe(volume = 0.5) {
   nEnv.connect(dry);
   nEnv.connect(wet);
   noise.start(now);
+  noise.stop(now + 0.4);
 
   const slap = ctx.createOscillator();
   slap.type = 'sine';
@@ -869,14 +864,9 @@ export function playWesternStinger(volume = 0.55, options: { stamp?: boolean } =
   const stoppables: any[] = [tremLfo];
 
   // 1. Desert wind breath + parchment rustle on drop (0.15s - 0.75s)
-  const windLen = Math.floor(ctx.sampleRate * 1.4);
-  const windBuf = ctx.createBuffer(1, windLen, ctx.sampleRate);
-  const windData = windBuf.getChannelData(0);
-  for (let i = 0; i < windLen; i++) {
-    windData[i] = Math.random() * 2 - 1;
-  }
   const windNoise = ctx.createBufferSource();
-  windNoise.buffer = windBuf;
+  windNoise.buffer = getSharedNoiseBuffer(ctx);
+  windNoise.loop = true;
 
   const windFilter = ctx.createBiquadFilter();
   windFilter.type = 'bandpass';
@@ -916,25 +906,21 @@ export function playWesternStinger(volume = 0.55, options: { stamp?: boolean } =
     stoppables.push(thud);
 
     // Parchment / wood transient snap
-    const snapLen = Math.floor(ctx.sampleRate * 0.07);
-    const snapBuf = ctx.createBuffer(1, snapLen, ctx.sampleRate);
-    const snapData = snapBuf.getChannelData(0);
-    for (let i = 0; i < snapLen; i++) {
-      snapData[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / snapLen, 2.2);
-    }
     const snap = ctx.createBufferSource();
-    snap.buffer = snapBuf;
+    snap.buffer = getSharedNoiseBuffer(ctx);
+    snap.loop = true;
     const snapFilter = ctx.createBiquadFilter();
     snapFilter.type = 'bandpass';
     snapFilter.frequency.value = metallic ? 2400 : 1150;
     snapFilter.Q.value = metallic ? 2.4 : 1.1;
     const snapEnv = ctx.createGain();
     snapEnv.gain.setValueAtTime(gainAmt * 0.65, time);
-    snapEnv.gain.exponentialRampToValueAtTime(0.001, time + 0.065);
+    snapEnv.gain.exponentialRampToValueAtTime(0.001, time + 0.055);
     snap.connect(snapFilter);
     snapFilter.connect(snapEnv);
     snapEnv.connect(dry);
     snap.start(time);
+    snap.stop(time + 0.07);
     stoppables.push(snap);
 
     if (metallic) {
@@ -1150,17 +1136,6 @@ function createSynthSoundHandle(
       return new Promise<void>(resolve => setTimeout(resolve, dur + 40));
     }
   };
-}
-
-let _sharedNoiseBuf: any = null;
-function getSharedNoiseBuffer(ctx: any) {
-  if (!_sharedNoiseBuf || _sharedNoiseBuf.sampleRate !== ctx.sampleRate) {
-    const len = Math.floor(ctx.sampleRate * 2);
-    _sharedNoiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const ch = _sharedNoiseBuf.getChannelData(0);
-    for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
-  }
-  return _sharedNoiseBuf;
 }
 
 /**

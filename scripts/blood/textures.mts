@@ -72,6 +72,7 @@ let _detailAtlas = null;
 let _tintBodyCanvas = null;
 let _silReadCanvas = null;
 let _silReadCtx = null;
+const TINT_CACHE_MAX = 128;
 const _tintCache = new Map(); // packed idx|rgb|mat (int) → canvas (LRU)
 
 function cellOrigin(idx) {
@@ -2235,6 +2236,8 @@ export const BloodAtlas = {
     _maskAtlas = document.createElement('canvas');
     _maskAtlas.width = ATLAS_W;
     _maskAtlas.height = ATLAS_H;
+    // Hint CPU backing before drawing so `bloodSilhouetteData` readbacks never stall the GPU pipeline
+    _maskAtlas.getContext('2d', { willReadFrequently: true });
     _detailAtlas = document.createElement('canvas');
     _detailAtlas.width = ATLAS_W;
     _detailAtlas.height = ATLAS_H;
@@ -2276,6 +2279,13 @@ export const BloodAtlas = {
     _snowAlbedoFullData = null;
     _tintBodyCanvas = null;
     _tintCache.clear();
+  },
+
+  /** Drop scene-accumulated tinted canvases on `canvasTearDown` while keeping master atlases warm. */
+  clearTintCache() {
+    _tintCache.clear();
+    _snowSilCache.clear();
+    _tintBodyCanvas = null;
   },
 
   /** Kick off async loading of the hand-painted FA-style snow albedo WebP (invokes `onReady` once decoded). */
@@ -2688,7 +2698,7 @@ export const BloodAtlas = {
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
 
-    if (_tintCache.size >= 384) {
+    if (_tintCache.size >= TINT_CACHE_MAX) {
       const oldest = _tintCache.keys().next().value;
       if (oldest !== undefined) _tintCache.delete(oldest);
     }

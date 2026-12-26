@@ -194,11 +194,22 @@ export class BoundlessCharacterPinManager {
 
     this._tickerFn = (delta: number) => this._stepPulse(delta);
     this._ticker = cv.app?.ticker || null;
-    this._ticker?.add?.(this._tickerFn);
-    this._tickerAdded = Boolean(this._ticker);
+    this._tickerAdded = false;
 
     this.rebuild(scene);
     this.updateViewport();
+  }
+
+  _setTickerActive(active: boolean): void {
+    const shouldRun = Boolean(active && this.enabled && this._tickerFn && this._ticker);
+    if (shouldRun === this._tickerAdded) return;
+    if (shouldRun) {
+      this._ticker.add?.(this._tickerFn);
+      this._tickerAdded = true;
+    } else {
+      this._ticker.remove?.(this._tickerFn);
+      this._tickerAdded = false;
+    }
   }
 
   scheduleRebuild(): void {
@@ -337,10 +348,6 @@ export class BoundlessCharacterPinManager {
       return;
     }
     this.edgeLayerEl.style.display = '';
-    if (this._tickerFn && this._ticker && !this._tickerAdded) {
-      this._ticker.add?.(this._tickerFn);
-      this._tickerAdded = true;
-    }
 
     const targets = this._collectTrackedTargets(scene);
     if (targets.length === this.entries.length) {
@@ -575,7 +582,10 @@ export class BoundlessCharacterPinManager {
       const frame = (globalThis as any).canvas?.app?.ticker?.lastTime ?? -1;
       if (frame !== _lastCharPinViewportFrame) this.updateViewport();
     }
-    if (!this.container?.visible || !anyVisible) return;
+    if (!this.container?.visible || !anyVisible) {
+      this._setTickerActive(false);
+      return;
+    }
 
     const clampedDelta = Math.min(Math.max(0, Number(delta) || 1), 5);
     this._pulsePhase = (this._pulsePhase + clampedDelta * 0.032) % (Math.PI * 2);
@@ -594,11 +604,11 @@ export class BoundlessCharacterPinManager {
   }
 
   _getSafeScreenBounds() {
-    const nowCheck = performance.now() || 1;
     const swNow = window.innerWidth || 1280;
     const shNow = window.innerHeight || 720;
-    if (this._lastSidebarCheckMs === 0 || (nowCheck - this._lastSidebarCheckMs) > 300 || this._lastWinW !== swNow || this._lastWinH !== shNow) {
-      this._lastSidebarCheckMs = nowCheck;
+    // Recompute UI insets only on mount or when invalidated by resize/canvasResize/collapseSidebar.
+    if (this._lastSidebarCheckMs === 0 || this._lastWinW !== swNow || this._lastWinH !== shNow) {
+      this._lastSidebarCheckMs = 1;
       this._lastWinW = swNow;
       this._lastWinH = shNow;
       const leftCol = document.getElementById('ui-left-column-1') || document.getElementById('scene-controls');
@@ -792,6 +802,7 @@ export class BoundlessCharacterPinManager {
     }
 
     if (this.container) this.container.visible = anyWorldVisible;
+    this._setTickerActive(anyWorldVisible);
   }
 
   onTokenUpdated(doc: any, changes: Record<string, any>): void {

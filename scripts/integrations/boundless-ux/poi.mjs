@@ -635,12 +635,19 @@ export class BoundlessPoiManager {
         const origY = entry.poi.y;
         const getRestoredZIndex = () => (entry.hovered ? 500 : (entry.isMajor ? 30 : (entry.isDetail ? 10 : 20)));
         let moved = false;
+        let cachedViewRect = null;
+        const onDragResize = () => {
+            cachedViewRect = null;
+        };
         const toWorld = (clientX, clientY) => {
             const view = cv.app?.view || cv.app?.canvas;
             if (!view || !cv?.stage)
                 return null;
-            const rect = view.getBoundingClientRect();
-            const pt = cv.stage.toLocal(new PIXI.Point(clientX - rect.left, clientY - rect.top));
+            if (!cachedViewRect) {
+                const r = view.getBoundingClientRect();
+                cachedViewRect = { left: r.left, top: r.top };
+            }
+            const pt = cv.stage.toLocal(new PIXI.Point(clientX - cachedViewRect.left, clientY - cachedViewRect.top));
             return (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) ? pt : null;
         };
         const onMove = (moveEv) => {
@@ -727,6 +734,7 @@ export class BoundlessPoiManager {
             window.removeEventListener('pointerup', onUp, true);
             window.removeEventListener('pointercancel', onCancel, true);
             window.removeEventListener('blur', onCancel);
+            window.removeEventListener('resize', onDragResize);
             if (this._dragState?.cleanup === cleanup)
                 this._dragState = null;
             this._layoutDirty = true;
@@ -738,6 +746,7 @@ export class BoundlessPoiManager {
         window.addEventListener('pointerup', onUp, true);
         window.addEventListener('pointercancel', onCancel, true);
         window.addEventListener('blur', onCancel);
+        window.addEventListener('resize', onDragResize, { passive: true });
     }
     _cancelDrag(skipUpdate = false) {
         if (this._dragState) {

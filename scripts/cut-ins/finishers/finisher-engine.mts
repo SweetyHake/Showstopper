@@ -1773,7 +1773,7 @@ const _tweenWarned = new Set();
 const _enforceScratch = [];
 
 export class FinisherRunner {
-  declare id; declare effectId; declare token; declare options; declare seed; declare _rng; declare _gmRng; declare baseGrid; declare visualRect; declare subjectRect; declare radius; declare scaleK; declare grid; declare fpSize; declare bounds; declare center; declare attacker; declare attackerCenter; declare _liveAttackerPos; declare _liveVictimPos; declare dirFromAttacker; declare clock; declare _stopped; declare _halted; declare _disposed; declare _isSandbox; declare _ownsComposite; declare _sandboxAttackerMounted; declare _tweens; declare _timers; declare _systems; declare _transients; declare _tickerFns; declare _rawTickerFns; declare _cleanups; declare _domNodes; declare _shake; declare _hitstop; declare _timeRamp; declare _impactFrame; declare _cameraSaved; declare _cameraReturnMs; declare _cameraPunchClaim; declare _cameraSeq; declare _cinemaAtmoClaimed; declare _cinemaAtmoFlags; declare _keepHidden; declare _hiddenTokensById; declare _composite; declare layer; declare uiLayer; declare fx; declare _tickFn; declare _cameraClaims; declare _captures;
+  declare id; declare effectId; declare token; declare options; declare seed; declare _rng; declare _gmRng; declare baseGrid; declare visualRect; declare subjectRect; declare radius; declare scaleK; declare grid; declare fpSize; declare bounds; declare center; declare attacker; declare attackerCenter; declare _liveAttackerPos; declare _liveVictimPos; declare dirFromAttacker; declare clock; declare _stopped; declare _halted; declare _disposed; declare _disposing; declare _stopPromise; declare _resolveStop; declare _isSandbox; declare _ownsComposite; declare _sandboxAttackerMounted; declare _tweens; declare _timers; declare _systems; declare _transients; declare _tickerFns; declare _rawTickerFns; declare _cleanups; declare _domNodes; declare _domTimers; declare _shake; declare _hitstop; declare _timeRamp; declare _impactFrame; declare _cameraSaved; declare _cameraReturnMs; declare _cameraPunchClaim; declare _cameraSeq; declare _cinemaAtmoClaimed; declare _cinemaAtmoFlags; declare _keepHidden; declare _hiddenTokensById; declare _composite; declare layer; declare uiLayer; declare fx; declare _tickFn; declare _cameraClaims; declare _captures;
   /** @param {{ effectId: string, token: object, options: object, seed?: number }} init */
   constructor({ effectId, token, options = {}, seed = null }: any) {
     this.id = `finisher-${effectId}-${++_runnerSeq}`;
@@ -1850,6 +1850,9 @@ export class FinisherRunner {
     this._stopped = false;
     this._halted = false;
     this._disposed = false;
+    this._disposing = false;
+    this._resolveStop = null;
+    this._stopPromise = new Promise<void>(resolve => { this._resolveStop = resolve; });
     this._tweens = new Set();
     this._timers = new Set();
     this._systems = new Set();
@@ -1858,6 +1861,7 @@ export class FinisherRunner {
     this._rawTickerFns = new Set();
     this._cleanups = [];
     this._domNodes = [];
+    this._domTimers = new Map();
     this._shake = null;
     this._hitstop = null;
     this._timeRamp = null;
@@ -1908,6 +1912,7 @@ export class FinisherRunner {
       this.fx = {
         complete: () => this._dispose(),
         stop: () => this._halt(),
+        done: () => this._stopPromise,
         addDisposer: () => {}
       };
       this._tickFn = null;
@@ -1917,16 +1922,12 @@ export class FinisherRunner {
       // ABOVE lighting: explosions glowed in darkness and ignored scene lighting.
       // Intra-group sorting matches the drag preview (panel.mjs):
       // elevation -> sortLayer -> sort -> zIndex, so the layer never sinks under tokens.
-      // Respect live effective render elevation (e.g. Empyrea Maps eye-level sorting
-      // where standing tokens at 0 ft render at ~3.95 ft above 1–3 ft furniture tiles)
-      // and take the max of victim & attacker so neither sinks beneath props mid-finisher.
+      // Take the max of victim & attacker so neither sinks beneath props mid-finisher.
       const litGroup = canvas.primary ?? canvas.stage;
       if (litGroup?.sortDirty) {
         try { litGroup.sortChildren?.(); } catch { /* noop */ }
       }
       const resolveTokenRenderElev = (t: any): number => {
-        const empElev = Number(t?.mesh?._empRenderElev);
-        if (Number.isFinite(empElev)) return empElev;
         const meshElev = Number(t?.mesh?.elevation);
         if (Number.isFinite(meshElev)) return meshElev;
         const docElev = Number(t?.document?.elevation);
@@ -2482,6 +2483,12 @@ export class FinisherRunner {
         this._removeDom(div);
       }
     });
+    const failsafe = setTimeout(() => {
+      this._removeRawTickerFn(wrapped);
+      this._removeDom(div);
+    }, removeAt + 1000);
+    failsafe?.unref?.();
+    this._domTimers.set(div, failsafe);
     return div;
   }
 
@@ -3273,29 +3280,45 @@ export class FinisherRunner {
     }
     if (leadMs <= 0) return;
 
-    if (useCam && this._claimPersistentCamera(480)) {
-      const entryScale = pairFrame ? pairFrame.scale : this._fitCameraScale(1.06);
-      if (is3DCanvasActive()) {
-        const toks = this.attacker ? [this.attacker, this.token] : [this.token];
-        await Promise.all([
-          focus3DCameraOnTokens(toks, { durationMs: leadMs, zoomScale: entryScale }).catch(() => {}),
-          this.wait(leadMs)
-        ]);
+    const leadCapMs = Math.max(4000, leadMs + 3000);
+    let leadTimer: any = null;
+    const leadTimeout = new Promise<void>(resolve => {
+      leadTimer = setTimeout(resolve, leadCapMs);
+      leadTimer?.unref?.();
+    });
+    try {
+      if (useCam && this._claimPersistentCamera(480)) {
+        const entryScale = pairFrame ? pairFrame.scale : this._fitCameraScale(1.06);
+        if (is3DCanvasActive()) {
+          const toks = this.attacker ? [this.attacker, this.token] : [this.token];
+          await this._raceStop(Promise.race([
+            Promise.all([
+              focus3DCameraOnTokens(toks, { durationMs: leadMs, zoomScale: entryScale }).catch(() => {}),
+              this.wait(leadMs)
+            ]),
+            leadTimeout
+          ]));
+        } else {
+          if (pairFrame) _cinemaCam.setLiveTracker(this, 1.12);
+          await this._raceStop(Promise.race([
+            Promise.all([
+              _cinemaCam.panTo({
+                x: focusX,
+                y: focusY,
+                scale: entryScale,
+                duration: leadMs,
+                ease: Ease.inOutCubic
+              }).catch(() => {}),
+              this.wait(leadMs)
+            ]),
+            leadTimeout
+          ]));
+        }
       } else {
-        if (pairFrame) _cinemaCam.setLiveTracker(this, 1.12);
-        await Promise.all([
-          _cinemaCam.panTo({
-            x: focusX,
-            y: focusY,
-            scale: entryScale,
-            duration: leadMs,
-            ease: Ease.inOutCubic
-          }).catch(() => {}),
-          this.wait(leadMs)
-        ]);
+        await this._raceStop(Promise.race([this.wait(leadMs), leadTimeout]));
       }
-    } else {
-      await this.wait(leadMs);
+    } finally {
+      if (leadTimer) clearTimeout(leadTimer);
     }
   }
 
@@ -4005,6 +4028,11 @@ export class FinisherRunner {
 
   /* --------------------------------- loop --------------------------------- */
 
+  _raceStop(promise: Promise<any>): Promise<any> {
+    if (this._stopped) return Promise.resolve();
+    return Promise.race([promise, this._stopPromise]);
+  }
+
   /**
    * Run choreography: `await fn(this)`; fade out any remaining static token rings;
    * wait for lingering particles to burn out (up to 2.5s); and complete the CanvasEffect.
@@ -4015,11 +4043,13 @@ export class FinisherRunner {
       this.fx.stop();
     }, 25000);
     try {
-    try {
-      await fn(this);
-    } catch (e) {
-      console.error(`showstopper | Finisher ${this.effectId} choreography failed`, e);
-    }
+      const playTask = Promise.resolve()
+        .then(() => fn(this))
+        .catch(e => {
+          console.error(`showstopper | Finisher ${this.effectId} choreography failed`, e);
+        });
+      await this._raceStop(playTask);
+      if (this._stopped) return;
     // If the ring stood as a static "arena" throughout the finisher, fade it out
     // gently at the end (on forced stop / canvas teardown, disposers destroy it anyway).
     // `ringTile.hold` — do NOT fade the ring: after the finisher the token remains
@@ -4124,8 +4154,9 @@ export class FinisherRunner {
       const isNowRingOnly = this.token?.document?.ring?.subject?.texture === RING_ONLY_ART_PATH;
       if (!this.options?.preview && !this.options?.removeAfter && this.options?.hideAfter === false && !this.token?.document?.hidden && isNowRingOnly && isRingToken(this.token?.document)) {
         try {
-          let marker = await upgradeCloneBody(this.token.document, this.baseGrid).catch(() => null);
-          if (!marker) marker = buildCloneBody(this.token.document, this.baseGrid);
+          let marker = await this._raceStop(upgradeCloneBody(this.token.document, this.baseGrid).catch(() => null));
+          if (this._stopped) marker = null;
+          if (!marker && !this._stopped) marker = buildCloneBody(this.token.document, this.baseGrid);
           if (marker && !this._stopped && !this.layer.destroyed) {
             marker.position.set(this.center.x, this.center.y);
             if (marker._subjectSprite) {
@@ -4305,7 +4336,9 @@ export class FinisherRunner {
         if ('visible' in p.obj) p.obj.visible = p.visible;
       } catch { /* empty */ }
     }
-    if (is3DCanvasActive()) setToken3DVisible(id, true);
+    if (is3DCanvasActive()) {
+      try { setToken3DVisible(id, true); } catch { /* noop */ }
+    }
     console.info(`showstopper | finisher ${this.effectId}: restore token ${id}`);
   }
 
@@ -4396,9 +4429,15 @@ export class FinisherRunner {
   }
 
   _removeDom(div) {
+    if (!div) return;
+    const timer = this._domTimers?.get?.(div);
+    if (timer) {
+      clearTimeout(timer);
+      this._domTimers.delete(div);
+    }
     const i = this._domNodes.indexOf(div);
     if (i >= 0) this._domNodes.splice(i, 1);
-    div.remove();
+    try { div.remove?.(); } catch { /* noop */ }
   }
 
   _tick(ticker) {
@@ -4555,88 +4594,120 @@ export class FinisherRunner {
 
   /** Soft stop: resolve pending timers/tweens, silence active audio, restore camera/tokens, and detach ticker. */
   _halt() {
-    if (this._stopped) return;
+    if (this._stopped && this._disposed) return;
     this._stopped = true;
     this._halted = true;
+    this._resolveStop?.();
     if (!this._isSandbox) {
       try { stopAllFinisherSounds(); } catch { /* noop */ }
     }
     this._timeRamp = null;
-    if (this._hitstop) this._finishHitstop();
-    if (this._impactFrame) this._finishImpactFrame();
-    for (const t of this._timers) { t.done = true; t.resolve(); }
+    if (this._hitstop) {
+      try { this._finishHitstop(); } catch { this._hitstop = null; }
+    }
+    if (this._impactFrame) {
+      try { this._finishImpactFrame(); } catch { this._impactFrame = null; }
+    }
+    for (const t of this._timers) { t.done = true; try { t.resolve(); } catch { /* noop */ } }
     this._timers.clear();
-    for (const tw of this._tweens) { tw.fired = true; tw.resolve(); }
+    for (const tw of this._tweens) { tw.fired = true; try { tw.resolve(); } catch { /* noop */ } }
     this._tweens.clear();
     this._dispose();
   }
 
   _dispose() {
+    if (this._disposed || this._disposing) return;
+    this._disposing = true;
     this._stopped = true;
-    this._disposed = true;
+    this._resolveStop?.();
     this._timeRamp = null;
-    if (this._hitstop) this._finishHitstop();
-    if (this._impactFrame) this._finishImpactFrame();
-    // Resolve any pending waits/tweens (e.g. fire-and-forget focusShift/zoomCamera whose holdMs outlived play())
-    for (const t of this._timers) { t.done = true; t.resolve(); }
-    this._timers.clear();
-    for (const tw of this._tweens) { tw.fired = true; tw.resolve(); }
-    this._tweens.clear();
-    this._rawTickerFns.clear();
-    if (this._tickFn) {
-      try { canvas?.app?.ticker?.remove(this._tickFn); } catch { /* empty */ }
-    }
-    // restore all tokens hidden by this runner: victim respects keepHidden,
-    // while any other token (attacker after lunge) is force-restored
-    for (const [id, tk] of [...this._hiddenTokensById]) {
-      this._restoreTokenVisuals(tk, { force: id !== this.token?.id });
-    }
-    for (const fn of this._cleanups) {
-      try { fn(); } catch (e) { console.error('showstopper | finisher cleanup failed', e); }
-    }
-    this._cleanups = [];
-    for (const div of [...this._domNodes]) div.remove();
-    this._domNodes = [];
-    for (const sys of [...this._systems]) {
-      try { sys._destroy(); } catch { /* empty */ }
-    }
-    this._systems.clear();
-    for (const node of [...this._transients]) {
-      try { node.destroy({ children: true }); } catch { try { node.removeFromParent(); } catch { /* empty */ } }
-    }
-    this._transients.clear();
     try {
-      this.uiLayer?.removeFromParent();
-      this.uiLayer?.destroy({ children: true });
-    } catch { /* empty */ }
-    try {
-      this.layer.removeFromParent();
-      this.layer.destroy({ children: true });
-    } catch { /* scene may already be torn down */ }
-    // pre-mirrored capture sources (texture.scaleX/Y < 0): destroy base textures
-    // after child tile sprites have been destroyed
-    for (const cap of this._captures ?? []) {
-      try { cap.destroy?.(); } catch { /* empty */ }
-    }
-    if (this._composite) {
-      if (this._ownsComposite !== false) {
-        try { this._composite.tex?.destroy?.(true); } catch { /* empty */ }
+      if (this._hitstop) {
+        try { this._finishHitstop(); } catch { this._hitstop = null; }
       }
-      this._composite = null;
-    }
-    // clear any residual shake offset BEFORE releasing camera claims
-    if (this._shake) {
-      this._applyShakeOffset(0, 0);
-      this._shake = null;
-    }
-    this._liveAttackerPos = null;
-    this._liveVictimPos = null;
-    if (!this._isSandbox) {
-      _cinemaCam.clearRunner(this, { dropImpulses: this._halted });
-      _liveRunners.delete(this);
-      // release cinema atmosphere (vignette + letterbox bars) & camera via independent refcounts
-      this._releaseAtmosphere();
-      this._releaseCamera();
+      if (this._impactFrame) {
+        try { this._finishImpactFrame(); } catch { this._impactFrame = null; }
+      }
+      // Resolve any pending waits/tweens (e.g. fire-and-forget focusShift/zoomCamera whose holdMs outlived play())
+      for (const t of this._timers) { t.done = true; try { t.resolve(); } catch { /* noop */ } }
+      this._timers.clear();
+      for (const tw of this._tweens) { tw.fired = true; try { tw.resolve(); } catch { /* noop */ } }
+      this._tweens.clear();
+      this._rawTickerFns.clear();
+      if (this._tickFn) {
+        try { canvas?.app?.ticker?.remove(this._tickFn); } catch { /* empty */ }
+      }
+      // restore all tokens hidden by this runner: victim respects keepHidden,
+      // while any other token (attacker after lunge) is force-restored
+      for (const [id, tk] of [...this._hiddenTokensById]) {
+        try { this._restoreTokenVisuals(tk, { force: id !== this.token?.id }); } catch { /* noop */ }
+      }
+      for (const fn of this._cleanups) {
+        try { fn(); } catch (e) { console.error('showstopper | finisher cleanup failed', e); }
+      }
+      this._cleanups = [];
+      for (const timer of this._domTimers.values()) {
+        try { clearTimeout(timer); } catch { /* noop */ }
+      }
+      this._domTimers.clear();
+      for (const div of [...this._domNodes]) {
+        try { div.remove?.(); } catch { /* noop */ }
+      }
+      this._domNodes = [];
+      for (const sys of [...this._systems]) {
+        try { sys._destroy(); } catch { /* empty */ }
+      }
+      this._systems.clear();
+      for (const node of [...this._transients]) {
+        try { node.destroy({ children: true }); } catch { try { node.removeFromParent(); } catch { /* empty */ } }
+      }
+      this._transients.clear();
+      try {
+        if (this.uiLayer && !this.uiLayer.destroyed) {
+          this.uiLayer.visible = false;
+          this.uiLayer.renderable = false;
+          try { this.uiLayer.parent?.removeChild?.(this.uiLayer); } catch { /* noop */ }
+          try { this.uiLayer.removeFromParent?.(); } catch { /* noop */ }
+          this.uiLayer.destroy({ children: true });
+        }
+      } catch { /* empty */ }
+      try {
+        if (this.layer && !this.layer.destroyed) {
+          this.layer.visible = false;
+          this.layer.renderable = false;
+          try { this.layer.parent?.removeChild?.(this.layer); } catch { /* noop */ }
+          try { this.layer.removeFromParent?.(); } catch { /* noop */ }
+          this.layer.destroy({ children: true });
+        }
+      } catch { /* scene may already be torn down */ }
+      // pre-mirrored capture sources (texture.scaleX/Y < 0): destroy base textures
+      // after child tile sprites have been destroyed
+      for (const cap of this._captures ?? []) {
+        try { cap.destroy?.(); } catch { /* empty */ }
+      }
+      if (this._composite) {
+        if (this._ownsComposite !== false) {
+          try { this._composite.tex?.destroy?.(true); } catch { /* empty */ }
+        }
+        this._composite = null;
+      }
+      // clear any residual shake offset BEFORE releasing camera claims
+      if (this._shake) {
+        try { this._applyShakeOffset(0, 0); } catch { /* noop */ }
+        this._shake = null;
+      }
+      this._liveAttackerPos = null;
+      this._liveVictimPos = null;
+      if (!this._isSandbox) {
+        try { _cinemaCam.clearRunner(this, { dropImpulses: this._halted }); } catch { /* noop */ }
+        _liveRunners.delete(this);
+        // release cinema atmosphere (vignette + letterbox bars) & camera via independent refcounts
+        try { this._releaseAtmosphere(); } catch { /* noop */ }
+        try { this._releaseCamera(); } catch { /* noop */ }
+      }
+    } finally {
+      this._disposed = true;
+      this._disposing = false;
     }
   }
 }

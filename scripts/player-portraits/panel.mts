@@ -17,7 +17,7 @@ const QUALITY_LABEL_KEYS = {
 };
 
 export class DiscordVoicePortraits {
-  declare container; declare portraits; declare userData; declare mutedUsers; declare deafenedUsers; declare speakingUsers; declare nativeSpeaking; declare nativeMuted; declare nativeDeafened; declare nativeQuality; declare voiceMode; declare drag; declare stats; declare menu; declare requests; declare discordToFoundryMap; declare displayModeOverrides; declare discordUserData; declare _hookRegistrations; declare _portraitAbortControllers; declare _discordRelayAvailable; declare _discordVoiceEnabled; declare _boundOnSpeakingStart; declare _boundOnSpeakingStop; declare _boundOnUserUpdated; declare _boundOnUpdateUser; declare _boundOnUpdateActor; declare _boundOnUserConnected; declare _boundOnCanvasReady; declare _boundOnCombatChange; declare _boundOnRenderPlayers; declare _boundOnResize; declare _hotbarResizeObserver; declare _discordProfiles; declare _portraitPx;
+  declare container; declare portraits; declare userData; declare mutedUsers; declare deafenedUsers; declare speakingUsers; declare nativeSpeaking; declare nativeMuted; declare nativeDeafened; declare nativeQuality; declare voiceMode; declare drag; declare stats; declare menu; declare requests; declare discordToFoundryMap; declare displayModeOverrides; declare discordUserData; declare _hookRegistrations; declare _portraitAbortControllers; declare _discordRelayAvailable; declare _discordVoiceEnabled; declare _boundOnSpeakingStart; declare _boundOnSpeakingStop; declare _boundOnUserUpdated; declare _boundOnUpdateUser; declare _boundOnUpdateActor; declare _boundOnUserConnected; declare _boundOnCanvasReady; declare _boundOnCombatChange; declare _boundOnRenderPlayers; declare _boundOnResize; declare _hotbarResizeObserver; declare _discordProfiles; declare _portraitPx; declare _layoutRafId; declare _lastLayoutKey; declare _lastHotbarWidth; declare _prewarmedImages;
   constructor() {
     this.container = null;
     this.portraits = new Map();
@@ -45,6 +45,10 @@ export class DiscordVoicePortraits {
     this._portraitAbortControllers = new Map();
     this._discordRelayAvailable = false;
     this._discordVoiceEnabled = true;
+    this._layoutRafId = null;
+    this._lastLayoutKey = "";
+    this._lastHotbarWidth = -1;
+    this._prewarmedImages = new Set();
 
     this._boundOnSpeakingStart = this._onSpeakingStart.bind(this);
     this._boundOnSpeakingStop = this._onSpeakingStop.bind(this);
@@ -85,8 +89,13 @@ export class DiscordVoicePortraits {
     this._boundOnResize = foundry.utils.debounce(() => this.applyPortraitSize(), 200);
     window.addEventListener("resize", this._boundOnResize);
 
-    // Hotbar width changes (pages/controls) — recompute available zone width.
-    this._hotbarResizeObserver = new ResizeObserver(() => this.applyPanelLayout());
+    // Hotbar width changes (pages/controls) — recompute available zone width in rAF.
+    this._hotbarResizeObserver = new ResizeObserver((entries) => {
+      const w = Math.round(entries?.[0]?.contentRect?.width ?? -1);
+      if (w === this._lastHotbarWidth) return;
+      this._lastHotbarWidth = w;
+      this._schedulePanelLayout(true);
+    });
     const hotbar = document.getElementById("hotbar");
     if (hotbar) this._hotbarResizeObserver.observe(hotbar);
   }
@@ -354,12 +363,17 @@ _loadInitialDiscordState() {
     this.renderPortraits();
   }
 
-  _onUpdateActor(actor) {
+  _onUpdateActor(actor, changes) {
     const user = game.users.find(u => u.character?.id === actor.id);
-    if (user) {
-      this._updateHealthBar(user.id);
-      this.renderPortraits();
-    }
+    if (!user) return;
+    this._updateHealthBar(user.id);
+    const displayChanged = !changes
+      || "name" in changes
+      || "img" in changes
+      || "prototypeToken" in changes
+      || changes?.flags?.[MODULE_ID]?.portrait !== undefined
+      || changes?.flags?.[MODULE_ID]?.["-=portrait"] !== undefined;
+    if (displayChanged) this.renderPortraits();
   }
 
   _onUserConnected(user, connected) {
@@ -373,6 +387,7 @@ _loadInitialDiscordState() {
     // Drop-preview PIXI objects were destroyed with the previous canvas — reset.
     this.drag?.onCanvasReady();
     this.renderPortraits();
+    this._schedulePanelLayout(true);
   }
 
   _onCombatChange() {
@@ -385,8 +400,7 @@ _loadInitialDiscordState() {
   }
 
   applyPortraitSize() {
-    // A delayed debounced resize may fire after destroy() and re-apply
-    // --dvp-portrait-size on <html> right after destroy removed it.
+    // A delayed debounced resize may fire after destroy().
     if (!this.container) return;
     // Configured size is the BASE: window autoscaling (1920x1080 = 1x,
     // clamped to 0.65–1.35) scales portraits on resize, and native #ui-left
@@ -395,8 +409,25 @@ _loadInitialDiscordState() {
     const k = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
     const px = Math.round(base * (Math as any).clamp(k, 0.65, 1.35));
     this._portraitPx = px;
-    document.documentElement.style.setProperty("--dvp-portrait-size", `${px}px`);
-    this.applyPanelLayout();
+    const sizeVal = `${px}px`;
+    if (this.container.style.getPropertyValue("--dvp-portrait-size") !== sizeVal) {
+      this.container.style.setProperty("--dvp-portrait-size", sizeVal);
+    }
+    this._schedulePanelLayout(true);
+  }
+
+  _schedulePanelLayout(force = false) {
+    if (force) this._lastLayoutKey = "";
+    if (this._layoutRafId !== null) return;
+    this._layoutRafId = requestAnimationFrame(() => {
+      this._layoutRafId = null;
+      if (!this.container) return;
+      const basePx = this._portraitPx ?? (parseInt(this.getPortraitSize()) || 108);
+      const key = `${this.portraits.size}|${basePx}|${window.innerWidth}x${window.innerHeight}|${this._lastHotbarWidth}`;
+      if (key === this._lastLayoutKey) return;
+      this._lastLayoutKey = key;
+      this.applyPanelLayout();
+    });
   }
 
   /**
@@ -414,7 +445,10 @@ _loadInitialDiscordState() {
     const sizePx = overrideSize ?? this._portraitPx ?? (parseInt(this.getPortraitSize()) || 108);
     // Every pass starts from the BASE size: a vertically shrunk size must not
     // persist across calls from renderPortraits or the hotbar observer.
-    document.documentElement.style.setProperty("--dvp-portrait-size", `${sizePx}px`);
+    const sizeVal = `${sizePx}px`;
+    if (container.style.getPropertyValue("--dvp-portrait-size") !== sizeVal) {
+      container.style.setProperty("--dvp-portrait-size", sizeVal);
+    }
     const gap = Math.max(6, Math.min(12, window.innerWidth * 0.0075));
     const users = Math.max(1, this.portraits.size);
     const contentW = users * sizePx + (users - 1) * gap;
@@ -435,7 +469,10 @@ _loadInitialDiscordState() {
     if (hRect && hRect.width > 0) {
       width = Math.max(sizePx, (hRect.left - cRect.left - 8) / scale);
     }
-    container.style.width = `${Math.floor(width)}px`;
+    const widthVal = `${Math.floor(width)}px`;
+    if (container.style.width !== widthVal) {
+      container.style.width = widthVal;
+    }
 
     // Vertical fit: panel must stay below the scene controls toolbar.
     this._fitBelowSceneControls(uiLeft, scale, sizePx, gap, width, overrideSize !== undefined);
@@ -489,7 +526,7 @@ _loadInitialDiscordState() {
     const nameH = Math.max(0, inner - rows * sizePx - (rows - 1) * gap);
     const fit = Math.floor((availH / scale - (rows - 1) * gap) / rows - nameH);
     const next = Math.min(sizePx - 1, Math.max(MIN_PORTRAIT_PX, fit));
-    document.documentElement.style.setProperty("--dvp-portrait-size", `${next}px`);
+    container.style.setProperty("--dvp-portrait-size", `${next}px`);
     this.applyPanelLayout(next);
   }
 
@@ -649,10 +686,15 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
       img.dataset.fallbackApplied = "";
       const isSpeaking = this._isSpeakingEffective(userId);
       const newSrc = isSpeaking ? resolved.speakingImage : resolved.idleImage;
-      // Pre-warm the cache for the alternate image (idle/speaking) so switching
+      // Pre-warm the cache for the alternate image (idle/speaking) once per URL so switching
       // speaking state doesn't wait on the network — external URLs can take seconds.
       if (resolved.speakingImage && resolved.speakingImage !== resolved.idleImage) {
-        new Image().src = isSpeaking ? resolved.idleImage : resolved.speakingImage;
+        const altSrc = isSpeaking ? resolved.idleImage : resolved.speakingImage;
+        if (altSrc && !this._prewarmedImages.has(altSrc)) {
+          if (this._prewarmedImages.size >= 64) this._prewarmedImages.clear();
+          this._prewarmedImages.add(altSrc);
+          new Image().src = altSrc;
+        }
       }
       // img.src returns an absolute URL and always !== a relative dataset path —
       // compare against getAttribute("src") to avoid redundant reassignments.
@@ -747,8 +789,10 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
 
     this._reorderPortraits(users);
     this._ensureContextMenu();
-    // Player count changed — adapt panel width to content.
-    this.applyPanelLayout();
+    // Recompute panel layout in rAF only when portrait count changed or layout hasn't run yet.
+    if (this.portraits.size !== existingIds.size || !this._lastLayoutKey) {
+      this._schedulePanelLayout(this.portraits.size !== existingIds.size);
+    }
   }
 
   _addPortrait(data) {
@@ -1175,6 +1219,14 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
     this._destroyContextMenu();
     this.menu = null;
 
+    if (this._layoutRafId !== null) {
+      cancelAnimationFrame(this._layoutRafId);
+      this._layoutRafId = null;
+    }
+    this._lastLayoutKey = "";
+    this._lastHotbarWidth = -1;
+    this._prewarmedImages.clear();
+
     this.container?.remove();
     this.container = null;
     this._hotbarResizeObserver?.disconnect();
@@ -1193,7 +1245,6 @@ console.warn(`${MODULE_ID} | Failed to load Discord profiles:`, e);
     this.displayModeOverrides.clear();
     this.discordUserData?.clear();
     // Root-level style artifacts outside the panel element lifecycle
-    document.documentElement.style.removeProperty("--dvp-portrait-size");
     document.documentElement.classList.remove("dvp-no-shake");
     window.removeEventListener("resize", this._boundOnResize);
   }

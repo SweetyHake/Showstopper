@@ -10,6 +10,7 @@
 export const DOF_BLUR_THRESHOLD = 0.22;
 
 const _dofFilteredObjects = new Set<any>();
+const _cachedIndividualDofObjects = new Set<any>();
 const _dofBlurFilterPool: any[] = [];
 const _dofFilterTuple: [any] = [null];
 let _clampedBoundsRect: any = null;
@@ -79,6 +80,7 @@ function _clearIndividualDofFilter(obj: any, destroyFilter = false): void {
     if (destroyFilter) {
       try { existing.destroy?.(); } catch { /* ignore */ }
       obj._ssDofBlurFilter = null;
+      _cachedIndividualDofObjects.delete(obj);
     }
   }
   obj._ssDofFilterAttached = false;
@@ -249,6 +251,11 @@ export function setObjectDofBlur(obj: any, blurPx: number, useScreenFilterArea: 
   if (!obj) return;
   if (obj.destroyed) {
     _dofFilteredObjects.delete(obj);
+    _cachedIndividualDofObjects.delete(obj);
+    if (obj._ssDofBlurFilter) {
+      try { obj._ssDofBlurFilter.destroy?.(); } catch { /* ignore */ }
+      obj._ssDofBlurFilter = null;
+    }
     return;
   }
   const BlurCls = (globalThis as any).PIXI?.BlurFilter ?? (globalThis as any).PIXI?.filters?.BlurFilter;
@@ -282,10 +289,12 @@ export function setObjectDofBlur(obj: any, blurPx: number, useScreenFilterArea: 
       filter.resolution = targetRes;
       filter.repeatEdgePixels = true;
       obj._ssDofBlurFilter = filter;
+      _cachedIndividualDofObjects.add(obj);
     } catch {
       return;
     }
   } else {
+    _cachedIndividualDofObjects.add(obj);
     if (filter.resolution !== targetRes) filter.resolution = targetRes;
     if (filter.quality !== targetQuality) filter.quality = targetQuality;
     if (filter.repeatEdgePixels !== true) filter.repeatEdgePixels = true;
@@ -308,12 +317,48 @@ export function setObjectDofBlur(obj: any, blurPx: number, useScreenFilterArea: 
   }
 }
 
+/** Detach and permanently destroy any cached individual DoF BlurFilter on `obj` (e.g. token delete). */
+export function destroyObjectDofFilter(obj: any): void {
+  if (!obj) return;
+  _dofFilteredObjects.delete(obj);
+  _cachedIndividualDofObjects.delete(obj);
+  if (obj.destroyed) {
+    if (obj._ssDofBlurFilter) {
+      try { obj._ssDofBlurFilter.destroy?.(); } catch { /* ignore */ }
+      obj._ssDofBlurFilter = null;
+    }
+    obj._ssDofBlurPx = 0;
+    obj._ssDofFilterAttached = false;
+    obj._ssSetFilterArea = false;
+    return;
+  }
+  obj._ssDofBlurPx = 0;
+  _clearIndividualDofFilter(obj, true);
+}
+
 export function pruneDestroyedDofObjects(): void {
-  if (_dofFilteredObjects.size === 0) return;
-  for (const obj of _dofFilteredObjects) {
-    if (!obj || obj.destroyed || obj.parent === null) {
-      if (obj && !obj.destroyed) _clearIndividualDofFilter(obj, true);
-      _dofFilteredObjects.delete(obj);
+  if (_dofFilteredObjects.size > 0) {
+    for (const obj of _dofFilteredObjects) {
+      if (!obj || obj.destroyed || obj.parent === null) {
+        if (obj && !obj.destroyed) _clearIndividualDofFilter(obj, true);
+        else if (obj?._ssDofBlurFilter) {
+          try { obj._ssDofBlurFilter.destroy?.(); } catch { /* ignore */ }
+          obj._ssDofBlurFilter = null;
+        }
+        _dofFilteredObjects.delete(obj);
+        _cachedIndividualDofObjects.delete(obj);
+      }
+    }
+  }
+  if (_cachedIndividualDofObjects.size > 0) {
+    for (const obj of _cachedIndividualDofObjects) {
+      if (!obj || obj.destroyed) {
+        if (obj?._ssDofBlurFilter) {
+          try { obj._ssDofBlurFilter.destroy?.(); } catch { /* ignore */ }
+          obj._ssDofBlurFilter = null;
+        }
+        _cachedIndividualDofObjects.delete(obj);
+      }
     }
   }
 }
@@ -342,6 +387,17 @@ export function clearAllDofFilters(): void {
     }
   }
   _dofFilteredObjects.clear();
+  for (const obj of _cachedIndividualDofObjects) {
+    if (!obj) continue;
+    if (!obj.destroyed) {
+      obj._ssDofBlurPx = 0;
+      _clearIndividualDofFilter(obj, true);
+    } else if (obj._ssDofBlurFilter) {
+      try { obj._ssDofBlurFilter.destroy?.(); } catch { /* ignore */ }
+      obj._ssDofBlurFilter = null;
+    }
+  }
+  _cachedIndividualDofObjects.clear();
   for (let i = 0; i < _dofBlurFilterPool.length; i++) {
     try { _dofBlurFilterPool[i]?.destroy?.(); } catch { /* ignore */ }
   }

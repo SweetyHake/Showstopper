@@ -59,6 +59,12 @@ const LIMITS = Object.freeze({
 });
 
 const EXCLUDED_SELECTOR = "canvas, #board, [data-smooth-scroll='false'], .no-smooth-scroll";
+const FAST_NON_SCROLL_TAGS = new Set([
+  "CANVAS", "IMG", "SVG", "PATH", "I", "A", "BUTTON", "INPUT", "LABEL",
+  "SELECT", "OPTION", "VIDEO", "AUDIO", "BR", "HR", "SPAN", "STRONG",
+  "EM", "B", "SMALL", "CODE", "TR", "TH", "TD", "THEAD", "TBODY"
+]);
+const WHEEL_CACHE_TTL_MS = 150;
 const SCROLL_EPSILON = 0.4;
 const VELOCITY_EPSILON = 10.0;
 const EXTERNAL_DRIFT_EPSILON = 4.0;
@@ -179,9 +185,21 @@ interface ScrollbarDragSession {
   scrollableTrack: number;
   grabOffset: number;
   min: number;
+  max: number;
   span: number;
+  isColumnReverse: boolean;
+  useInstantScrollTo: boolean;
   onMove: (ev: any) => void;
   onUp: () => void;
+}
+
+interface WheelTargetCache {
+  target: any;
+  dir: number;
+  el: any;
+  style: any;
+  bounds: ScrollBounds;
+  at: number;
 }
 
 class SmoothScrollController {
@@ -190,6 +208,7 @@ class SmoothScrollController {
   declare _lastTime: number;
   declare _states: Map<any, ScrollState>;
   declare _sbDrag: ScrollbarDragSession | null;
+  declare _wheelCache: WheelTargetCache | null;
   declare _boundWheel: (event: any) => void;
   declare _boundPointerDown: (event: any) => void;
   declare _boundKeyDown: (event: any) => void;
@@ -203,6 +222,7 @@ class SmoothScrollController {
     this._lastTime = 0;
     this._states = new Map();
     this._sbDrag = null;
+    this._wheelCache = null;
     this._boundWheel = (event: any) => this._handleWheel(event);
     this._boundPointerDown = (event: any) => this._handlePointerDown(event);
     this._boundKeyDown = (event: any) => this._handleKeyDown(event);
@@ -253,28 +273,30 @@ class SmoothScrollController {
 
   cancelElement(el: any): void {
     if (this._sbDrag?.el === el) this._endScrollbarDrag();
+    if (this._wheelCache?.el === el) this._wheelCache = null;
     this._states.delete(el);
     if (this._states.size === 0) this._stopLoop();
   }
 
   cancelAll(): void {
     this._endScrollbarDrag();
+    this._wheelCache = null;
     this._states.clear();
     this._stopLoop();
   }
 
-  /** Programmatically scroll any UI container smoothly to a target scrollTop. */
-  scrollTo(el: any, targetTop: number, { force = false, responsiveness = 1.0 }: { force?: boolean; responsiveness?: number } = {}): void {
-    const node = resolveElement(el);
-    if (!node || isDocumentRoot(node) || !Number.isFinite(targetTop)) return;
-    const style = getComputedStyle(node);
-    const bounds = getScrollBounds(node, style);
+  _scrollToKnown(
+    node: any,
+    targetTop: number,
+    bounds: ScrollBounds,
+    useInstantScrollTo: boolean,
+    { force = false, responsiveness = 1.0 }: { force?: boolean; responsiveness?: number } = {}
+  ): void {
     if (bounds.span <= 1) return;
-
     const clamped = clamp(targetTop, bounds.min, bounds.max);
     if (!force && !readSetting("enabled")) {
       this.cancelElement(node);
-      applyScrollTop(node, clamped, style?.scrollBehavior === "smooth");
+      applyScrollTop(node, clamped, useInstantScrollTo);
       return;
     }
 
@@ -283,13 +305,12 @@ class SmoothScrollController {
     const delta = clamped - cur;
     if (Math.abs(delta) <= SCROLL_EPSILON) {
       this.cancelElement(node);
-      applyScrollTop(node, clamped, style?.scrollBehavior === "smooth");
+      applyScrollTop(node, clamped, useInstantScrollTo);
       return;
     }
 
     const resp = Math.max(1.0, Number(responsiveness) || 1.0);
     const omega = this._getOmega() * resp;
-    const useInstantScrollTo = style?.scrollBehavior === "smooth";
     if (existing) {
       existing.target = clamped;
       existing.responsiveness = Math.max(existing.responsiveness, resp);
@@ -306,12 +327,21 @@ class SmoothScrollController {
         responsiveness: resp,
         lastWheelTime: nowMs(),
         lastApplied: Number(node.scrollTop) || 0,
-        lastScrollHeight: Number(node.scrollHeight) || 0,
+        lastScrollHeight: bounds.span + (Number(node.clientHeight) || 0),
         isColumnReverse: bounds.isColumnReverse,
         useInstantScrollTo
       });
     }
     this._ensureLoop();
+  }
+
+  /** Programmatically scroll any UI container smoothly to a target scrollTop. */
+  scrollTo(el: any, targetTop: number, { force = false, responsiveness = 1.0 }: { force?: boolean; responsiveness?: number } = {}): void {
+    const node = resolveElement(el);
+    if (!node || isDocumentRoot(node) || !Number.isFinite(targetTop)) return;
+    const style = getComputedStyle(node);
+    const bounds = getScrollBounds(node, style);
+    this._scrollToKnown(node, targetTop, bounds, style?.scrollBehavior === "smooth", { force, responsiveness });
   }
 
   /* ─── Internal Helpers ─── */
@@ -340,6 +370,24 @@ class SmoothScrollController {
   }
 
   _findScrollableTarget(startEl: any, deltaY: number): { el: any; style: any; bounds: ScrollBounds } | null {
+    const now = nowMs();
+    const dir = deltaY < 0 ? -1 : 1;
+    const cached = this._wheelCache;
+    if (
+      cached
+      && cached.target === startEl
+      && cached.dir === dir
+      && (now - cached.at) <= WHEEL_CACHE_TTL_MS
+      && cached.el?.isConnected
+    ) {
+      const active = this._states.get(cached.el);
+      const base = active ? active.target : (Number(cached.el.scrollTop) || 0);
+      const canMove = dir < 0 ? base > cached.bounds.min + 0.5 : base < cached.bounds.max - 0.5;
+      if (canMove) {
+        return { el: cached.el, style: cached.style, bounds: cached.bounds };
+      }
+    }
+
     let cur = startEl;
     while (cur && cur.nodeType === 1 && !isDocumentRoot(cur)) {
       if (cur.matches?.(EXCLUDED_SELECTOR)) return null;
@@ -356,6 +404,7 @@ class SmoothScrollController {
             const canMoveUp = deltaY < 0 && base > bounds.min + 0.5;
             const canMoveDown = deltaY > 0 && base < bounds.max - 0.5;
             if (canMoveUp || canMoveDown) {
+              this._wheelCache = { target: startEl, dir, el: cur, style, bounds, at: now };
               return { el: cur, style, bounds };
             }
           }
@@ -363,6 +412,7 @@ class SmoothScrollController {
       }
       cur = getParentAcrossShadow(cur);
     }
+    this._wheelCache = null;
     return null;
   }
 
@@ -500,6 +550,9 @@ class SmoothScrollController {
     if (!readSetting("enabled")) return false;
     if (event.type !== "pointerdown" || event.button !== 0 || event.defaultPrevented) return false;
     if (!target || target.nodeType !== 1 || isDocumentRoot(target)) return false;
+    // Fast-path rejection: native scrollbars only appear on container elements, never on leaf controls/icons/canvas
+    if (FAST_NON_SCROLL_TAGS.has(String(target.tagName || "").toUpperCase())) return false;
+    if (target.childElementCount === 0 && target.tagName !== "TEXTAREA" && !target.textContent) return false;
     if (target.closest?.(EXCLUDED_SELECTOR)) return false;
 
     const style = getComputedStyle(target);
@@ -546,9 +599,19 @@ class SmoothScrollController {
       scrollableTrack,
       grabOffset,
       min: bounds.min,
+      max: bounds.max,
       span: bounds.span,
+      isColumnReverse: bounds.isColumnReverse,
+      useInstantScrollTo: style?.scrollBehavior === "smooth",
       onMove: () => {},
       onUp: () => {}
+    };
+
+    const cachedBounds: ScrollBounds = {
+      min: session.min,
+      max: session.max,
+      span: session.span,
+      isColumnReverse: session.isColumnReverse
     };
 
     const scrollToPointer = (clientY: number) => {
@@ -556,10 +619,11 @@ class SmoothScrollController {
         this._endScrollbarDrag();
         return;
       }
-      const nextSpan = Math.max(1, (Number(target.scrollHeight) || 0) - (Number(target.clientHeight) || 0));
-      const nextMin = bounds.isColumnReverse ? -nextSpan : 0;
       const t = clamp((clientY - session.trackTop - session.grabOffset) / session.scrollableTrack, 0, 1);
-      this.scrollTo(target, nextMin + t * nextSpan, { force: true, responsiveness: 2.0 });
+      this._scrollToKnown(target, session.min + t * session.span, cachedBounds, session.useInstantScrollTo, {
+        force: true,
+        responsiveness: 2.0
+      });
     };
 
     session.onMove = (ev: any) => {
@@ -585,6 +649,7 @@ class SmoothScrollController {
   }
 
   _handlePointerDown(event: any): void {
+    this._wheelCache = null;
     const target = resolveElement(event?.target);
     if (!target) return;
 
@@ -600,6 +665,7 @@ class SmoothScrollController {
   }
 
   _handleKeyDown(event: any): void {
+    this._wheelCache = null;
     if (this._states.size === 0) return;
     if (!NAV_KEYS.has(event?.key)) return;
     const target = resolveElement(event?.target);
@@ -1063,23 +1129,59 @@ const _windowDragController = new SmoothWindowDragController();
 
 interface WindowDragState {
   active: boolean;
+  el: any;
+  startLeft: number;
+  startTop: number;
+  minLeft: number;
+  maxLeft: number;
+  minTop: number;
+  maxTop: number;
   curLeft: number;
   curTop: number;
   targetLeft: number;
   targetTop: number;
+  lastIntX: number;
+  lastIntY: number;
+  origTransform: string;
+  baseTransformSuffix: string;
+  moved: boolean;
   rafId: number | null;
   lastTime: number;
 }
 
-function stopWindowDrag(draggable: any): void {
-  const d: WindowDragState | undefined = draggable?._ssDrag;
-  if (!d) return;
+function resolveDraggableEl(app: any): any {
+  const el = app?.element;
+  if (!el) return null;
+  return el.style ? el : (el[0]?.style ? el[0] : null);
+}
+
+function commitWindowDrag(draggable: any, d: WindowDragState, commit: boolean): void {
   if (d.rafId !== null) {
     cancelAnimationFrame(d.rafId);
     d.rafId = null;
   }
   d.active = false;
-  draggable._ssDrag = null;
+  if (draggable._ssDrag === d) draggable._ssDrag = null;
+  const el = d.el;
+  if (el) {
+    el.classList?.remove?.("ss-window-dragging");
+    if (el.style) el.style.transform = d.origTransform;
+  }
+  if (commit && d.moved && draggable.app?.rendered && typeof draggable.app.setPosition === "function") {
+    const finalLeft = Math.round(d.curLeft);
+    const finalTop = Math.round(d.curTop);
+    if (el?.style) {
+      el.style.left = `${finalLeft}px`;
+      el.style.top = `${finalTop}px`;
+    }
+    draggable.app.setPosition({ left: finalLeft, top: finalTop });
+  }
+}
+
+function stopWindowDrag(draggable: any, commit = false): void {
+  const d: WindowDragState | undefined = draggable?._ssDrag;
+  if (!d) return;
+  commitWindowDrag(draggable, d, commit);
 }
 
 function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggable"): void {
@@ -1088,7 +1190,7 @@ function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggabl
     targetPath,
     "_onDragMouseDown",
     function (this: any, wrapped: Function, event: any) {
-      stopWindowDrag(this);
+      stopWindowDrag(this, true);
       const res = wrapped.call(this, event);
       if (!readSetting("smoothWindowDrag")) return res;
 
@@ -1096,12 +1198,50 @@ function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggabl
       const top = Number(this.position?.top);
       if (!Number.isFinite(left) || !Number.isFinite(top)) return res;
 
+      const rawEl = this.element ?? this.app?.element;
+      const el = rawEl ? (rawEl.style ? rawEl : (rawEl[0]?.style ? rawEl[0] : null)) : resolveDraggableEl(this.app);
+      let minLeft = -Infinity;
+      let maxLeft = Infinity;
+      let minTop = -Infinity;
+      let maxTop = Infinity;
+      let origTransform = "";
+      let baseTransformSuffix = "";
+      if (el) {
+        const rect = el.getBoundingClientRect?.();
+        const docEl = el.ownerDocument?.documentElement ?? document?.documentElement;
+        const vw = Number(docEl?.clientWidth) || window.innerWidth || 1920;
+        const vh = Number(docEl?.clientHeight) || window.innerHeight || 1080;
+        if (rect) {
+          minLeft = Math.min(0, left);
+          maxLeft = Math.max(vw - rect.width, 0, left);
+          minTop = Math.min(0, top);
+          maxTop = Math.max(vh - rect.height, 0, top);
+        }
+        origTransform = el.style?.transform ?? "";
+        const computedTransform = origTransform
+          ? origTransform
+          : (typeof getComputedStyle === "function" ? (getComputedStyle(el)?.transform ?? "") : "");
+        baseTransformSuffix = computedTransform && computedTransform !== "none" ? ` ${computedTransform}` : "";
+      }
+
       this._ssDrag = {
         active: true,
+        el,
+        startLeft: left,
+        startTop: top,
+        minLeft,
+        maxLeft,
+        minTop,
+        maxTop,
         curLeft: left,
         curTop: top,
         targetLeft: left,
         targetTop: top,
+        lastIntX: 0,
+        lastIntY: 0,
+        origTransform,
+        baseTransformSuffix,
+        moved: false,
         rafId: null,
         lastTime: nowMs()
       } as WindowDragState;
@@ -1121,14 +1261,20 @@ function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggabl
       }
       event.preventDefault();
 
-      d.targetLeft = this.position.left + (event.clientX - this._initial.x);
-      d.targetTop = this.position.top + (event.clientY - this._initial.y);
+      const rawLeft = this.position.left + (event.clientX - this._initial.x);
+      const rawTop = this.position.top + (event.clientY - this._initial.y);
+      d.targetLeft = Number.isFinite(d.maxLeft) ? clamp(rawLeft, d.minLeft, d.maxLeft) : rawLeft;
+      d.targetTop = Number.isFinite(d.maxTop) ? clamp(rawTop, d.minTop, d.maxTop) : rawTop;
+      if (!d.moved) {
+        d.moved = true;
+        d.el?.classList?.add?.("ss-window-dragging");
+      }
 
       if (d.rafId === null) {
         d.lastTime = nowMs();
         const tick = (now: number) => {
           if (this._ssDrag !== d || !this.app?.rendered) {
-            d.rafId = null;
+            commitWindowDrag(this, d, false);
             return;
           }
           const rawDt = (now - d.lastTime) / 1000;
@@ -1142,15 +1288,23 @@ function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggabl
           if (!d.active && Math.abs(dx) <= WINDOW_DRAG_EPSILON && Math.abs(dy) <= WINDOW_DRAG_EPSILON) {
             d.curLeft = d.targetLeft;
             d.curTop = d.targetTop;
-            d.rafId = null;
-            this._ssDrag = null;
-            this.app.setPosition({ left: Math.round(d.targetLeft), top: Math.round(d.targetTop) });
+            commitWindowDrag(this, d, true);
             return;
           }
 
           d.curLeft += dx * blend;
           d.curTop += dy * blend;
-          this.app.setPosition({ left: d.curLeft, top: d.curTop });
+          if (d.el?.style) {
+            const intX = Math.round(d.curLeft - d.startLeft);
+            const intY = Math.round(d.curTop - d.startTop);
+            if (intX !== d.lastIntX || intY !== d.lastIntY) {
+              d.el.style.transform = `translate3d(${intX}px, ${intY}px, 0)${d.baseTransformSuffix}`;
+              d.lastIntX = intX;
+              d.lastIntY = intY;
+            }
+          } else {
+            this.app.setPosition({ left: d.curLeft, top: d.curTop });
+          }
           d.rafId = requestAnimationFrame(tick);
         };
         d.rafId = requestAnimationFrame(tick);
@@ -1169,7 +1323,7 @@ function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggabl
       if (d) {
         d.active = false;
         if (d.rafId === null) {
-          this._ssDrag = null;
+          commitWindowDrag(this, d, d.moved);
         }
       }
       return res;
@@ -1179,6 +1333,8 @@ function patchDraggable(Cls: any, targetPath = "foundry.applications.ux.Draggabl
 }
 
 /* ─── Part 2B: Smooth Directory & Compendium Folder Expand / Collapse ─── */
+
+const FOLDER_ANIM_MAX_CHILDREN = 40;
 
 function patchFolderToggle(
   Cls: any,
@@ -1190,22 +1346,20 @@ function patchFolderToggle(
     targetPath,
     "_onToggleFolder",
     function (this: any, wrapped: Function, event: any, target: any) {
-      if (!readSetting("smoothFolders") || typeof target?.closest !== "function") {
-        return wrapped.call(this, event, target);
-      }
-      if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      if (!readSetting("smoothFolders") || _reducedMotionCached || typeof target?.closest !== "function") {
         return wrapped.call(this, event, target);
       }
 
       const folder = target.closest(".directory-item");
       const sub = folder?.querySelector?.(":scope > .subdirectory");
-      if (!folder || !sub || typeof sub.animate !== "function" || !sub.children?.length) {
+      const childCount = sub?.children?.length ?? 0;
+      if (!folder || !sub || typeof sub.animate !== "function" || !childCount || childCount > FOLDER_ANIM_MAX_CHILDREN) {
         return wrapped.call(this, event, target);
       }
 
       const wasExpanded = folder.classList.contains("expanded");
       const prevAnim = _folderAnims.get(sub);
-      const currentH = prevAnim ? sub.getBoundingClientRect().height : (wasExpanded ? sub.getBoundingClientRect().height : 0);
+      const currentH = (prevAnim || wasExpanded) ? sub.getBoundingClientRect().height : 0;
       if (prevAnim) {
         prevAnim.cancel();
         _folderAnims.delete(sub);
@@ -1425,7 +1579,11 @@ class SmoothScrollConfig extends HandlebarsApplicationMixin(ApplicationV2) {
         smoothWindows: readChk("smoothWindows", DEFAULTS.smoothWindows),
         smoothFolders: readChk("smoothFolders", DEFAULTS.smoothFolders)
       };
-      subRows.forEach((row: any) => row.classList.toggle("is-sub-disabled", !enabled));
+      subRows.forEach((row: any) => {
+        row.classList.toggle("is-sub-disabled", !enabled);
+        const numInput = row.querySelector('input[type="number"]:not([name])');
+        if (numInput) numInput.disabled = !enabled;
+      });
       syncAttachedState();
     };
 

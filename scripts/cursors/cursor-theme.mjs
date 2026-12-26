@@ -45,6 +45,8 @@ const GLOBAL_SLOT_TO_CSS_VAR = {
 export const DEFAULT_LOGICAL_CURSOR_SIZE = 44;
 export const DEFAULT_SYSTEM_CURSOR_SIZE = 32;
 export const MAX_LOGICAL_CURSOR_SIZE = 64;
+/** Windows WDDM hardware cursor plane limit (exceeding 64px forces software cursor compositing). */
+export const MAX_PHYSICAL_CURSOR_PX = 64;
 export const DEFAULT_CURSOR_SCALE = 1;
 export const MIN_CURSOR_SCALE = 0.5;
 export const MAX_CURSOR_SCALE = 1.5;
@@ -169,7 +171,8 @@ let onCustomSetRegisteredHook = null;
 const imageCache = new Map();
 const imagePending = new Map();
 const renderedSlotCache = new Map();
-const SESSION_SLOT_CACHE_KEY = 'showstopper.cursorSlots.v1';
+const dataUrlToBlobUrl = new Map();
+const SESSION_SLOT_CACHE_KEY = 'showstopper.cursorSlots.v2';
 const SESSION_SLOT_CACHE_LIMIT = 16;
 let sessionCacheHydrated = false;
 let cachedImageSetSyntax = null;
@@ -177,6 +180,66 @@ let activeThemeId = 'system';
 let activeOverrides = {};
 let activeCursorScale = DEFAULT_CURSOR_SCALE;
 let applySeq = 0;
+function getDevicePixelRatio() {
+    const raw = Number(globalThis.devicePixelRatio);
+    if (!Number.isFinite(raw) || raw <= 0)
+        return 1;
+    return Math.min(2, Math.max(1, raw));
+}
+function canUseBlobUrls() {
+    const urlApi = globalThis.URL;
+    return (typeof globalThis.Blob === 'function' &&
+        typeof globalThis.atob === 'function' &&
+        typeof urlApi?.createObjectURL === 'function');
+}
+/**
+ * Convert a base64 PNG data URL into a short, cached `blob:` URL (~55 bytes vs ~25 KB)
+ * so CSS custom property resolution and Chromium cursor cache lookups avoid reparsing
+ * massive inline base64 strings on hover/drag style recalculations.
+ */
+function toCursorResourceUrl(dataUrl) {
+    const prefix = 'data:image/png;base64,';
+    if (!dataUrl.startsWith(prefix) || !canUseBlobUrls())
+        return dataUrl;
+    const cached = dataUrlToBlobUrl.get(dataUrl);
+    if (cached)
+        return cached;
+    try {
+        const bin = globalThis.atob(dataUrl.slice(prefix.length));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++)
+            bytes[i] = bin.charCodeAt(i);
+        const blob = new globalThis.Blob([bytes], { type: 'image/png' });
+        const blobUrl = globalThis.URL.createObjectURL(blob);
+        if (typeof blobUrl === 'string' && blobUrl.startsWith('blob:')) {
+            dataUrlToBlobUrl.set(dataUrl, blobUrl);
+            return blobUrl;
+        }
+    }
+    catch {
+        // Fall back to data URL if Blob creation is unavailable
+    }
+    return dataUrl;
+}
+function materializeCursorCss(css) {
+    if (!css.includes('data:image/png;base64,') || !canUseBlobUrls())
+        return css;
+    return css.replace(/data:image\/png;base64,[A-Za-z0-9+/=]+/g, (match) => toCursorResourceUrl(match));
+}
+function revokeAllCursorBlobUrls() {
+    const revoke = globalThis.URL?.revokeObjectURL;
+    if (typeof revoke === 'function') {
+        for (const blobUrl of dataUrlToBlobUrl.values()) {
+            try {
+                revoke(blobUrl);
+            }
+            catch {
+                // Non-fatal
+            }
+        }
+    }
+    dataUrlToBlobUrl.clear();
+}
 function canCompositeCursorsInDom() {
     if (typeof Image === 'undefined' || typeof document === 'undefined')
         return false;
@@ -536,13 +599,18 @@ export function resolveSceneSlotSpec(slot, themeId = activeThemeId, overrides = 
     return setSpec ?? null;
 }
 function resolveScaledMetrics(slot, spec, scale) {
+    const dpr = getDevicePixelRatio();
+    const maxLogicalForDpr = Math.max(16, Math.floor(MAX_PHYSICAL_CURSOR_PX / dpr));
+    const maxLogical = Math.min(MAX_LOGICAL_CURSOR_SIZE, maxLogicalForDpr);
     const baseSize = Math.max(1, spec.size ?? DEFAULT_LOGICAL_CURSOR_SIZE);
-    const logicalSize = Math.min(MAX_LOGICAL_CURSOR_SIZE, Math.max(16, Math.round(baseSize * scale)));
+    const logicalSize = Math.min(maxLogical, Math.max(16, Math.round(baseSize * scale)));
+    const hiTarget = dpr > 1.05 ? Math.min(MAX_PHYSICAL_CURSOR_PX, Math.round(logicalSize * dpr)) : logicalSize;
+    const hiPx = hiTarget > logicalSize + 2 ? hiTarget : logicalSize;
     const ratio = logicalSize / baseSize;
     const baseHs = spec.hotspot ?? GLOBAL_SLOT_DEFAULT_HOTSPOTS[slot];
     const hx = Math.min(logicalSize - 1, Math.max(0, Math.round(baseHs[0] * ratio)));
     const hy = Math.min(logicalSize - 1, Math.max(0, Math.round(baseHs[1] * ratio)));
-    return { logicalSize, ratio, hotspot: [hx, hy] };
+    return { logicalSize, hiPx, ratio, hotspot: [hx, hy] };
 }
 function detectImageSetSyntax() {
     if (cachedImageSetSyntax !== null)
@@ -550,11 +618,11 @@ function detectImageSetSyntax() {
     const cssGlobal = globalThis.CSS;
     if (typeof cssGlobal?.supports === 'function') {
         try {
-            if (cssGlobal.supports('cursor', 'image-set(url("data:image/png;base64,AA==") 1x, url("data:image/png;base64,AA==") 2x) 1 1, default')) {
+            if (cssGlobal.supports('cursor', 'image-set(url("data:image/png;base64,AA==") 1x, url("data:image/png;base64,AA==") 1.5x) 1 1, default')) {
                 cachedImageSetSyntax = 'standard';
                 return cachedImageSetSyntax;
             }
-            if (cssGlobal.supports('cursor', '-webkit-image-set(url("data:image/png;base64,AA==") 1x, url("data:image/png;base64,AA==") 2x) 1 1, default')) {
+            if (cssGlobal.supports('cursor', '-webkit-image-set(url("data:image/png;base64,AA==") 1x, url("data:image/png;base64,AA==") 1.5x) 1 1, default')) {
                 cachedImageSetSyntax = 'webkit';
                 return cachedImageSetSyntax;
             }
@@ -566,28 +634,29 @@ function detectImageSetSyntax() {
     cachedImageSetSyntax = 'none';
     return cachedImageSetSyntax;
 }
-function buildCursorCssValue(url1x, url2x, hotspot, fallback) {
+function buildCursorCssValue(url1x, urlHi, hiScale, hotspot, fallback) {
     const [hx, hy] = hotspot;
-    if (url2x) {
+    if (urlHi && hiScale && hiScale > 1.05) {
         const syntax = detectImageSetSyntax();
         if (syntax === 'standard') {
-            return `image-set(url("${url1x}") 1x, url("${url2x}") 2x) ${hx} ${hy}, ${fallback}`;
+            return `image-set(url("${url1x}") 1x, url("${urlHi}") ${hiScale}x) ${hx} ${hy}, ${fallback}`;
         }
         if (syntax === 'webkit') {
-            return `-webkit-image-set(url("${url1x}") 1x, url("${url2x}") 2x) ${hx} ${hy}, ${fallback}`;
+            return `-webkit-image-set(url("${url1x}") 1x, url("${urlHi}") ${hiScale}x) ${hx} ${hy}, ${fallback}`;
         }
     }
     return `url("${url1x}") ${hx} ${hy}, ${fallback}`;
 }
-function renderAssetToDataUrl(img, scale, spec, basePad, logicalSize, hotspot) {
+function renderAssetToDataUrl(img, pxSize, spec, basePad, logicalSize, hotspot) {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function')
         return null;
     const canvasEl = document.createElement('canvas');
     if (!canvasEl || typeof canvasEl.getContext !== 'function' || typeof canvasEl.toDataURL !== 'function')
         return null;
-    const pxSize = logicalSize * scale;
-    canvasEl.width = pxSize;
-    canvasEl.height = pxSize;
+    const clampedPx = Math.min(MAX_PHYSICAL_CURSOR_PX, Math.max(16, Math.round(pxSize)));
+    const drawScale = clampedPx / logicalSize;
+    canvasEl.width = clampedPx;
+    canvasEl.height = clampedPx;
     const ctx = canvasEl.getContext('2d');
     if (!ctx)
         return null;
@@ -595,9 +664,9 @@ function renderAssetToDataUrl(img, scale, spec, basePad, logicalSize, hotspot) {
     const pad = Math.max(2, Math.round(basePad * sizeRatio));
     const [hx, hy] = hotspot;
     try {
-        ctx.clearRect?.(0, 0, pxSize, pxSize);
+        ctx.clearRect?.(0, 0, clampedPx, clampedPx);
         ctx.save();
-        ctx.scale(scale, scale);
+        ctx.scale(drawScale, drawScale);
         const maxBox = logicalSize - pad * 2;
         const natW = Math.max(1, Number(img.naturalWidth) || maxBox);
         const natH = Math.max(1, Number(img.naturalHeight) || maxBox);
@@ -709,35 +778,41 @@ function buildRawSlotCss(slot, spec, cursorScale) {
     return `url("${spec.src}") ${hx} ${hy}, ${GLOBAL_SLOT_NATIVE_FALLBACK[slot]}`;
 }
 function buildSlotCacheKey(slot, spec, cursorScale) {
-    const { logicalSize, hotspot } = resolveScaledMetrics(slot, spec, cursorScale);
-    return `${slot}|${spec.src}|${hotspot[0]},${hotspot[1]}|${logicalSize}|${spec.glow ? 1 : 0}|${spec.pressed ? 1 : 0}|${spec.shadow === false ? 0 : 1}`;
+    const { logicalSize, hiPx, hotspot } = resolveScaledMetrics(slot, spec, cursorScale);
+    return `${slot}|${spec.src}|${hotspot[0]},${hotspot[1]}|${logicalSize}|${hiPx}|${spec.glow ? 1 : 0}|${spec.pressed ? 1 : 0}|${spec.shadow === false ? 0 : 1}`;
 }
 async function resolveCompositedSlotCss(slot, spec, cursorScale) {
     const key = buildSlotCacheKey(slot, spec, cursorScale);
     const cached = renderedSlotCache.get(key);
     if (cached)
-        return cached;
+        return { css: cached, newlyCached: false };
     const img = await loadImage(spec.src);
     if (!img) {
-        return canCompositeCursorsInDom()
-            ? GLOBAL_SLOT_NATIVE_FALLBACK[slot]
-            : buildRawSlotCss(slot, spec, cursorScale);
+        return {
+            css: canCompositeCursorsInDom()
+                ? GLOBAL_SLOT_NATIVE_FALLBACK[slot]
+                : buildRawSlotCss(slot, spec, cursorScale),
+            newlyCached: false
+        };
     }
     const basePad = 4;
-    const { logicalSize, hotspot } = resolveScaledMetrics(slot, spec, cursorScale);
+    const { logicalSize, hiPx, hotspot } = resolveScaledMetrics(slot, spec, cursorScale);
     const fallback = GLOBAL_SLOT_NATIVE_FALLBACK[slot];
-    const url1x = renderAssetToDataUrl(img, 1, spec, basePad, logicalSize, hotspot);
+    const url1x = renderAssetToDataUrl(img, logicalSize, spec, basePad, logicalSize, hotspot);
     if (!url1x) {
-        return canCompositeCursorsInDom()
-            ? fallback
-            : buildRawSlotCss(slot, spec, cursorScale);
+        return {
+            css: canCompositeCursorsInDom()
+                ? fallback
+                : buildRawSlotCss(slot, spec, cursorScale),
+            newlyCached: false
+        };
     }
-    const syntax = detectImageSetSyntax();
-    const url2x = syntax !== 'none' ? renderAssetToDataUrl(img, 2, spec, basePad, logicalSize, hotspot) : null;
-    const css = buildCursorCssValue(url1x, url2x, hotspot, fallback);
+    const syntax = hiPx > logicalSize ? detectImageSetSyntax() : 'none';
+    const urlHi = syntax !== 'none' ? renderAssetToDataUrl(img, hiPx, spec, basePad, logicalSize, hotspot) : null;
+    const hiScale = urlHi ? Number((hiPx / logicalSize).toFixed(3)) : null;
+    const css = buildCursorCssValue(url1x, urlHi, hiScale, hotspot, fallback);
     renderedSlotCache.set(key, css);
-    persistSessionSlotCache();
-    return css;
+    return { css, newlyCached: true };
 }
 function buildScaledSystemSlotCss(slot, cursorScale) {
     const px = Math.min(MAX_LOGICAL_CURSOR_SIZE, Math.max(16, Math.round(DEFAULT_SYSTEM_CURSOR_SIZE * cursorScale)));
@@ -796,6 +871,7 @@ let stylesheetObserver = null;
 let headObserverAttached = false;
 let bodyObserverAttached = false;
 let windowLoadListenerAttached = false;
+let stylesheetsRewrittenOnce = false;
 let stylesheetRewriteTimer = null;
 function shouldSkipCursorSelector(selector) {
     if (!selector)
@@ -1082,6 +1158,8 @@ function clearRootCursorTheme(root) {
  * Updates all 8 native Foundry `--cursor-*` CSS variables (also driving PIXI canvas cursorStyles).
  */
 export async function applyGlobalCursorTheme(rawThemeId, overridesOverride, scaleOverride) {
+    const prevThemeId = activeThemeId;
+    const prevOverrides = activeOverrides;
     const themeId = normalizeCursorThemeId(rawThemeId);
     const overrides = overridesOverride ? normalizeCursorOverridesMap(overridesOverride) : activeOverrides;
     if (overridesOverride)
@@ -1091,6 +1169,9 @@ export async function applyGlobalCursorTheme(rawThemeId, overridesOverride, scal
         activeCursorScale = cursorScale;
     activeThemeId = themeId;
     const seq = ++applySeq;
+    const sameOverrides = overrides === prevOverrides
+        || JSON.stringify(overrides) === JSON.stringify(prevOverrides);
+    const isScaleOnlyUpdate = stylesheetsRewrittenOnce && themeId === prevThemeId && sameOverrides;
     notifyStateChanged();
     const root = getTargetRoot();
     if (!root)
@@ -1111,7 +1192,10 @@ export async function applyGlobalCursorTheme(rawThemeId, overridesOverride, scal
         return;
     }
     ensureStylesheetObserver();
-    rewriteCursorStylesheets();
+    if (!isScaleOnlyUpdate) {
+        rewriteCursorStylesheets();
+        stylesheetsRewrittenOnce = true;
+    }
     hydrateSessionSlotCache();
     const canComposite = canCompositeCursorsInDom();
     const immediateMap = new Map();
@@ -1129,11 +1213,13 @@ export async function applyGlobalCursorTheme(rawThemeId, overridesOverride, scal
             // canvas downscaling completes, or Chromium displays a giant cursor on F5 reload.
             cssVal = cached ?? (canComposite ? GLOBAL_SLOT_NATIVE_FALLBACK[slot] : buildRawSlotCss(slot, spec, cursorScale));
         }
-        immediateMap.set(slot, cssVal);
-        root.style?.setProperty?.(varName, cssVal);
+        const appliedVal = materializeCursorCss(cssVal);
+        immediateMap.set(slot, appliedVal);
+        root.style?.setProperty?.(varName, appliedVal);
     }
     lastAppliedSlotCss = immediateMap;
     syncPixiCursorStyles();
+    let anyNewlyCached = false;
     const entries = await Promise.all(GLOBAL_CURSOR_SLOTS.map(async (slot) => {
         const spec = specs.get(slot);
         if (!spec) {
@@ -1142,8 +1228,13 @@ export async function applyGlobalCursorTheme(rawThemeId, overridesOverride, scal
                 isScaledSystem ? buildScaledSystemSlotCss(slot, cursorScale) : GLOBAL_SLOT_NATIVE_FALLBACK[slot]
             ];
         }
-        return [slot, await resolveCompositedSlotCss(slot, spec, cursorScale)];
+        const res = await resolveCompositedSlotCss(slot, spec, cursorScale);
+        if (res.newlyCached)
+            anyNewlyCached = true;
+        return [slot, res.css];
     }));
+    if (anyNewlyCached)
+        persistSessionSlotCache();
     if (seq !== applySeq || activeThemeId !== themeId)
         return;
     const currentRoot = getTargetRoot();
@@ -1152,8 +1243,9 @@ export async function applyGlobalCursorTheme(rawThemeId, overridesOverride, scal
     const finalMap = new Map();
     currentRoot.classList?.add?.(GLOBAL_CURSOR_THEME_CLASS);
     for (const [slot, val] of entries) {
-        finalMap.set(slot, val);
-        currentRoot.style?.setProperty?.(GLOBAL_SLOT_TO_CSS_VAR[slot], val);
+        const appliedVal = materializeCursorCss(val);
+        finalMap.set(slot, appliedVal);
+        currentRoot.style?.setProperty?.(GLOBAL_SLOT_TO_CSS_VAR[slot], appliedVal);
     }
     lastAppliedSlotCss = finalMap;
     syncPixiCursorStyles();
@@ -1186,8 +1278,10 @@ export function _resetCursorThemeForTests() {
     imageCache.clear();
     imagePending.clear();
     renderedSlotCache.clear();
+    revokeAllCursorBlobUrls();
     cachedImageSetSyntax = null;
     lastAppliedSlotCss = null;
+    stylesheetsRewrittenOnce = false;
     syncPixiCursorStyles();
     notifyStateChanged();
     const root = getTargetRoot();

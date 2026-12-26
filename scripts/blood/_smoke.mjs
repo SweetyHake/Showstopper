@@ -2322,13 +2322,16 @@ if (hasPlus) {
         tStore.clear({ broadcast: false, persist: false });
         tSnow._state = { t: 5000, frac: 0, q: 0, thawFrac: 0, thawQ: 0 };
         tSnow._onWorldTime(5000 + 3 * 86400, 3 * 86400); // +3 days
-        tSnow._drain(); // A SINGLE _drain pass immediately covers the map in snow
+        tSnow._drain(); // First tick is capped at MAX_DRAIN_PER_TICK (<= 800) to avoid multi-second freezes
+        const firstTick3d = tStore.stains.filter(s => s.m === 2).length;
+        let drainGuard = 0;
+        while (tSnow._state.q > 0 && drainGuard++ < 50) tSnow._drain();
         const snow3d = tStore.stains.filter(s => s.m === 2);
         const count3d = snow3d.length;
         const hasHighDrifts = snow3d.some(s => (s.lv || 1) >= SL2.DRIFT_HIGH);
         const coveredCells3d = new Set(snow3d.map(s => `${Math.min(9, Math.floor(s.x / 100))},${Math.min(9, Math.floor(s.y / 100))}`));
-        check(count3d >= 180 && tSnow._state.q === 0 && hasHighDrifts && coveredCells3d.size === 100,
-          `snow-time-scale: перемотка на 3 дня покрывает 100% клеток карты (${coveredCells3d.size}/100) и формирует высокие сугробы (пятен=${count3d}, q=${tSnow._state.q}, highDrifts=${hasHighDrifts})`);
+        check(firstTick3d <= 800 && count3d >= 180 && tSnow._state.q === 0 && hasHighDrifts && coveredCells3d.size === 100,
+          `snow-time-scale: перемотка на 3 дня покрывает 100% клеток карты (${coveredCells3d.size}/100) с лимитом тика <=800 (${firstTick3d}) и формирует высокие сугробы (пятен=${count3d}, q=${tSnow._state.q}, highDrifts=${hasHighDrifts})`);
 
         // Power-of-Two-Choices: when cleared/melted cells exist, new snow preferentially fills them
         tStore.clear({ broadcast: false, persist: false });
@@ -8759,21 +8762,21 @@ if (hasPlus) {
         const cold = BloodAtlas.tinted('splat', 1, '#aa1111ff', 0);
         // Touch `hot` again so it moves to the MRU end ahead of `cold`
         const hotAgain = BloodAtlas.tinted('splat', 0, '#aa1111ff', 0);
-        // Fill past 384 cap with distinct colors
-        for (let i = 0; i < 390; i++) {
+        // Fill past TINT_CACHE_MAX (128) cap with distinct colors
+        for (let i = 0; i < 140; i++) {
           const hex = `#${(0x100000 + i).toString(16).padStart(6, '0')}ff`;
           BloodAtlas.tinted('splat', 2, hex, 0);
         }
         // `cold` was evicted (new canvas), whereas if we re-touch `hot` right before cap overflow:
         BloodAtlas.reset();
         const hot2 = BloodAtlas.tinted('splat', 0, '#bb2222ff', 0);
-        for (let i = 0; i < 380; i++) {
+        for (let i = 0; i < 120; i++) {
           const hex = `#${(0x200000 + i).toString(16).padStart(6, '0')}ff`;
           BloodAtlas.tinted('splat', 2, hex, 0);
         }
-        // Promote `hot2` right before pushing 20 more entries
+        // Promote `hot2` right before pushing 20 more entries (past 128 cap)
         const promoted = BloodAtlas.tinted('splat', 0, '#bb2222ff', 0);
-        for (let i = 380; i < 400; i++) {
+        for (let i = 120; i < 140; i++) {
           const hex = `#${(0x200000 + i).toString(16).padStart(6, '0')}ff`;
           BloodAtlas.tinted('splat', 2, hex, 0);
         }

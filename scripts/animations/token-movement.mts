@@ -61,6 +61,7 @@ import {
   isFullScreenDofLayer as _isFullScreenDofLayer,
   renderPrimaryChildrenWithGroupedDof as _renderPrimaryChildrenWithGroupedDof,
   setObjectDofBlur as _setObjectDofBlur,
+  destroyObjectDofFilter as _destroyObjectDofFilter,
   pruneDestroyedDofObjects,
   hasNonTokenSceneDof as _hasNonTokenSceneDof,
   clearAllDofFilters as _clearAllDofFilters
@@ -6899,6 +6900,7 @@ function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspec
   }
 
   const { x: baseScaleX, y: baseScaleY } = _resolveBaseScale(token);
+  const hasParallax = Boolean(stVis || grVis || p.groundCells > 0 || (minElev - tokElev) > 0.05);
   const ps = token._ssPerspState;
   if (ps) {
     ps.baseScaleX = baseScaleX;
@@ -6908,6 +6910,7 @@ function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspec
     ps.offsetY = totalOffY;
     ps.occlusionAlpha = effectiveOccAlpha;
     ps.tiltAngle = standingTilt;
+    ps.hasParallax = hasParallax;
   } else {
     token._ssPerspState = {
       baseScaleX,
@@ -6916,7 +6919,8 @@ function _applyStationaryPerspectiveToToken(token: any, persp?: ElevationPerspec
       offsetX: totalOffX,
       offsetY: totalOffY,
       occlusionAlpha: effectiveOccAlpha,
-      tiltAngle: standingTilt
+      tiltAngle: standingTilt,
+      hasParallax
     };
   }
   token._ssPerspScale = effectiveMeshScale;
@@ -7104,6 +7108,23 @@ let _lastPanDofScale = NaN;
 let _lastPanDofObsElev = NaN;
 let _lastPanDofBaseElev = NaN;
 
+function _isTokenNearViewport(
+  token: any,
+  pivotX: number,
+  pivotY: number,
+  halfW: number,
+  halfH: number,
+  grid: number
+): boolean {
+  const wGrids = Math.abs(token.document?.width ?? 1);
+  const hGrids = Math.abs(token.document?.height ?? 1);
+  const tokenSize = Math.max(wGrids, hGrids) * grid;
+  const tx = Number(token.x ?? token.document?.x ?? 0) + tokenSize * 0.5;
+  const ty = Number(token.y ?? token.document?.y ?? 0) + tokenSize * 0.5;
+  const margin = tokenSize * 3 + 300;
+  return Math.abs(tx - pivotX) <= halfW + margin && Math.abs(ty - pivotY) <= halfH + margin;
+}
+
 /** On camera pan/zoom (`canvasPan`), refresh 3D looming (`worldScale`), bokeh, altitude fade (`cameraOcclusionAlpha`), and 3D parallax. */
 function _onCanvasPanPerspective() {
   if (_inInternalAltitudePan) return;
@@ -7147,6 +7168,7 @@ function _onCanvasPanPerspective() {
     }
   }
   const baseElevNow = getViewedLevelBaseElevation();
+  let isPanOnlyElevated = false;
   if (Math.abs(_currentObserverElevation - baseElevNow) > 0.05 || _hasNonTokenSceneDof()) {
     const panOnly =
       Number.isFinite(curScaleNow) &&
@@ -7158,23 +7180,54 @@ function _onCanvasPanPerspective() {
       _lastPanDofScale = curScaleNow;
       _lastPanDofObsElev = _currentObserverElevation;
       _lastPanDofBaseElev = baseElevNow;
+      _updateSceneTokensPerspective(false, false, false);
+      return;
     }
-    _updateSceneTokensPerspective(false, false, panOnly);
+    isPanOnlyElevated = true;
+  }
+
+  if (_hoveringTokens.size === 0 && _activeJumpTokens.size === 0 && _perspectiveTokens.size === 0) {
     return;
   }
-  const panBatchCtx = (_hoveringTokens.size > 0 || _activeJumpTokens.size > 0 || _perspectiveTokens.size > 0)
-    ? _buildPerspectiveBatchCtx((globalThis as any).canvas)
-    : undefined;
+
+  const panBatchCtx = _buildPerspectiveBatchCtx(cv);
+  const viewPivot = cv?.stage?.pivot;
+  const viewScale = Math.max(0.05, Number(curScaleNow) || 1);
+  const viewScreenW = Number(cv?.app?.screen?.width);
+  const viewScreenH = Number(cv?.app?.screen?.height);
+  const hasViewBounds =
+    Number.isFinite(viewPivot?.x) &&
+    Number.isFinite(viewPivot?.y) &&
+    Number.isFinite(viewScreenW) &&
+    viewScreenW > 0 &&
+    Number.isFinite(viewScreenH) &&
+    viewScreenH > 0;
+  const halfW = hasViewBounds ? (viewScreenW * 0.5) / viewScale : 0;
+  const halfH = hasViewBounds ? (viewScreenH * 0.5) / viewScale : 0;
+  const panGrid = panBatchCtx.grid;
+
   for (const tok of _hoveringTokens) {
-    if (tok && !tok.destroyed && tok._ssJumpState) applyJumpStateToToken(tok, panBatchCtx);
+    if (!tok || tok.destroyed || !tok._ssJumpState) continue;
+    if (hasViewBounds && !tok.controlled && tok !== _primaryObserverToken && !_isTokenNearViewport(tok, viewPivot.x, viewPivot.y, halfW, halfH, panGrid)) {
+      continue;
+    }
+    applyJumpStateToToken(tok, panBatchCtx);
   }
   for (const tok of _activeJumpTokens) {
-    if (tok && !tok.destroyed && tok._ssJumpState && !_hoveringTokens.has(tok)) {
-      applyJumpStateToToken(tok, panBatchCtx);
+    if (!tok || tok.destroyed || !tok._ssJumpState || _hoveringTokens.has(tok)) continue;
+    if (hasViewBounds && !tok.controlled && tok !== _primaryObserverToken && !_isTokenNearViewport(tok, viewPivot.x, viewPivot.y, halfW, halfH, panGrid)) {
+      continue;
     }
+    applyJumpStateToToken(tok, panBatchCtx);
   }
   for (const tok of _perspectiveTokens) {
-    if (tok && !tok.destroyed && !tok._ssJumpState) _applyStationaryPerspectiveToToken(tok, undefined, panBatchCtx);
+    if (!tok || tok.destroyed || tok._ssJumpState) continue;
+    // On pure pan without zoom/elevation change, skip ground tokens that carry only static DoF blur (0 parallax).
+    if (isPanOnlyElevated && tok._ssPerspState && !tok._ssPerspState.hasParallax) continue;
+    if (hasViewBounds && !tok.controlled && tok !== _primaryObserverToken && !_isTokenNearViewport(tok, viewPivot.x, viewPivot.y, halfW, halfH, panGrid)) {
+      continue;
+    }
+    _applyStationaryPerspectiveToToken(tok, undefined, panBatchCtx);
   }
 }
 
@@ -7217,12 +7270,87 @@ export function applyJumpStateToToken(token: any, batchCtx?: PerspectiveBatchCtx
   }
 
   const cv = (globalThis as any).canvas;
+  const tokElev = _getTokenVisualElevation(token);
+  const linearCenter = token.center ?? {
+    x: (token.document?.x ?? 0) + ((token.w ?? 100) * 0.5),
+    y: (token.document?.y ?? 0) + ((token.h ?? 100) * 0.5)
+  };
+  const hasLiveStage = batchCtx ? batchCtx.hasLiveStage : canZoomZoomStage(cv);
+  const liveCamCenter = batchCtx ? batchCtx.liveCamCenter : (hasLiveStage ? _getCameraCenter() : null);
+  const camScaleNow = hasLiveStage ? (Number(cv?.stage?.scale?.x) || 1) : 1;
+  const camXNow = liveCamCenter ? liveCamCenter.x : NaN;
+  const camYNow = liveCamCenter ? liveCamCenter.y : NaN;
+  const vertEnabled = batchCtx ? batchCtx.vertEnabled : getTokenMovementSetting('vertical');
+  const blurEnabled = batchCtx ? batchCtx.blurEnabled : (vertEnabled && getTokenMovementSetting('verticalBlur'));
+  const meshAnimOffX = Number(token._ssMeshAnimOffset?.x) || 0;
+  const meshAnimOffY = Number(token._ssMeshAnimOffset?.y) || 0;
+  const meshScaleX = Math.max(0.15, 1 + (Number(token._ssMeshAnimOffset?.scaleX) || 0));
+  const meshScaleY = Math.max(0.15, 1 + (Number(token._ssMeshAnimOffset?.scaleY) || 0));
+  const meshAngle = Number(token._ssMeshAnimOffset?.angle) || 0;
+  const baseAngle = token.document?.lockRotation ? 0 : (token.document?.rotation ?? 0);
+  const isObserverSelf = Boolean(token.controlled || token === _primaryObserverToken);
+
+  // Deduplicate repeated calls in the same frame (e.g. `onAnimate` followed by core `_refreshPosition` / `_refreshState` / `_refreshNameplate`):
+  // when neither the jump state nor camera/elevation/position/meshAnim/surface changed, restore any mesh transform overwritten by core and skip full recomputation.
+  const prevApplied = token._ssLastAppliedJump;
+  if (
+    prevApplied &&
+    prevApplied.stateRef === state &&
+    prevApplied.meshRef === mesh &&
+    prevApplied.surfVer === _surfaceWorldVersion &&
+    prevApplied.vertEnabled === vertEnabled &&
+    prevApplied.blurEnabled === blurEnabled &&
+    prevApplied.hoverBlend === (token._ssHoverBlend ?? -1) &&
+    prevApplied.tokElev === tokElev &&
+    prevApplied.obsElev === _currentObserverElevation &&
+    prevApplied.isObserverSelf === isObserverSelf &&
+    prevApplied.linX === linearCenter.x &&
+    prevApplied.linY === linearCenter.y &&
+    prevApplied.camScale === camScaleNow &&
+    (prevApplied.camX === camXNow || (Number.isNaN(prevApplied.camX) && Number.isNaN(camXNow))) &&
+    (prevApplied.camY === camYNow || (Number.isNaN(prevApplied.camY) && Number.isNaN(camYNow))) &&
+    prevApplied.baseScaleX === state.baseScaleX &&
+    prevApplied.baseScaleY === state.baseScaleY &&
+    prevApplied.meshAnimOffX === meshAnimOffX &&
+    prevApplied.meshAnimOffY === meshAnimOffY &&
+    prevApplied.meshScaleX === meshScaleX &&
+    prevApplied.meshScaleY === meshScaleY &&
+    prevApplied.meshAngle === meshAngle &&
+    prevApplied.baseAngle === baseAngle &&
+    prevApplied.tokenVisible === (token.visible ?? true) &&
+    prevApplied.docHidden === Boolean(token.document?.hidden) &&
+    prevApplied.docW === (token.document?.width ?? 1) &&
+    prevApplied.docH === (token.document?.height ?? 1) &&
+    !token._preview &&
+    !prevApplied.hasMountedDep &&
+    !prevApplied.isMountedOnSupport &&
+    !isRideableRider(token.document) &&
+    !isRideableGrappled(token)
+  ) {
+    if (mesh.position.x !== prevApplied.meshX || mesh.position.y !== prevApplied.meshY) {
+      mesh.position.set(prevApplied.meshX, prevApplied.meshY);
+    }
+    if (prevApplied.hasScale && (mesh.scale.x !== prevApplied.meshSX || mesh.scale.y !== prevApplied.meshSY)) {
+      mesh.scale.set(prevApplied.meshSX, prevApplied.meshSY);
+    }
+    if (mesh.angle !== prevApplied.finalAngle) {
+      mesh.angle = prevApplied.finalAngle;
+    }
+    _applyTokenOcclusionAlpha(
+      token,
+      prevApplied.occAlpha,
+      prevApplied.steadyOffX,
+      prevApplied.steadyOffY,
+      prevApplied.steadyBoxScale
+    );
+    return;
+  }
+
   const grid = batchCtx ? batchCtx.grid : (cv?.grid?.size ?? 100);
   const sceneDist = batchCtx ? batchCtx.sceneDist : (Number(cv?.scene?.grid?.distance ?? cv?.grid?.distance) || 5);
   const wGrids = Math.abs(token.document?.width ?? 1);
   const hGrids = Math.abs(token.document?.height ?? 1);
   const tokenSize = Math.max(wGrids, hGrids) * grid;
-  const tokElev = _getTokenVisualElevation(token);
   const baseElev = batchCtx ? batchCtx.baseElev : getViewedLevelBaseElevation();
   const minElev = batchCtx ? batchCtx.minElev : Math.min(baseElev, getSceneMinLevelElevation());
   const canAssumeBase = batchCtx ? batchCtx.canAssumeBaseFloor : _canAssumeBaseFloor(cv);
@@ -7232,20 +7360,12 @@ export function applyJumpStateToToken(token: any, batchCtx?: PerspectiveBatchCtx
   const clearance = tokElev - surfElev;
   const hoverBlend = token._ssHoverBlend !== undefined ? Number(token._ssHoverBlend) : (clearance > 0.05 ? 1 : 0);
   const isGrounded = clearance <= 0.05 && hoverBlend <= 0.01 && !token._ssAirJump && !token._ssFallPlunge;
-  const linearCenter = token.center ?? {
-    x: (token.document?.x ?? 0) + ((token.w ?? 100) * 0.5),
-    y: (token.document?.y ?? 0) + ((token.h ?? 100) * 0.5)
-  };
-  const hasLiveStage = batchCtx ? batchCtx.hasLiveStage : canZoomZoomStage(cv);
-  const liveCamCenter = batchCtx ? batchCtx.liveCamCenter : (hasLiveStage ? _getCameraCenter() : null);
   let pacedTokenCenter: { x: number; y: number } | null = null;
   if (liveCamCenter) {
     _pacedTokenCenterScratch.x = linearCenter.x + (state.paceOffsetX || 0);
     _pacedTokenCenterScratch.y = linearCenter.y + (state.paceOffsetY || 0);
     pacedTokenCenter = _pacedTokenCenterScratch;
   }
-  const vertEnabled = batchCtx ? batchCtx.vertEnabled : getTokenMovementSetting('vertical');
-  const blurEnabled = batchCtx ? batchCtx.blurEnabled : (vertEnabled && getTokenMovementSetting('verticalBlur'));
   const persp = vertEnabled
     ? computeElevationPerspective(tokElev, _currentObserverElevation, {
         gridSize: grid,
@@ -7298,7 +7418,6 @@ export function applyJumpStateToToken(token: any, batchCtx?: PerspectiveBatchCtx
   const effectiveOccAlpha = stVis
     ? Math.min(persp.cameraOcclusionAlpha, stVis.occAlpha)
     : (grVis ? Math.min(persp.cameraOcclusionAlpha, grVis.occAlpha) : persp.cameraOcclusionAlpha);
-  const isObserverSelf = Boolean(token.controlled || token === _primaryObserverToken);
   const obsOccAlpha = batchCtx
     ? batchCtx.obsOccAlpha
     : (vertEnabled && _currentObserverElevation > baseElev + 0.05
@@ -7336,30 +7455,24 @@ export function applyJumpStateToToken(token: any, batchCtx?: PerspectiveBatchCtx
     };
   }
   token._ssPerspLiftY = stVis ? stVis.finalOffY : persp.perspectiveOffsetY;
-  const meshAnimOffX = Number(token._ssMeshAnimOffset?.x) || 0;
-  const meshAnimOffY = Number(token._ssMeshAnimOffset?.y) || 0;
-  const meshScaleX = Math.max(0.15, 1 + (Number(token._ssMeshAnimOffset?.scaleX) || 0));
-  const meshScaleY = Math.max(0.15, 1 + (Number(token._ssMeshAnimOffset?.scaleY) || 0));
-  const meshAngle = Number(token._ssMeshAnimOffset?.angle) || 0;
   const totalOffX = (state.offsetX || 0) + basePerspOffX;
   const totalOffY = (state.offsetY || 0) + basePerspOffY;
-  mesh.position.set(
-    linearCenter.x + totalOffX + meshAnimOffX,
-    linearCenter.y + totalOffY + meshAnimOffY
-  );
+  const finalMeshX = linearCenter.x + totalOffX + meshAnimOffX;
+  const finalMeshY = linearCenter.y + totalOffY + meshAnimOffY;
+  mesh.position.set(finalMeshX, finalMeshY);
 
   // 2) Scale: multiply base mesh scale by `scaleX/scaleY`, elevation scale, and combat deformation
-  if (state.baseScaleX != null && state.baseScaleY != null) {
-    mesh.scale.set(
-      state.baseScaleX * (state.scaleX ?? 1) * effectivePerspScale * meshScaleX,
-      state.baseScaleY * (state.scaleY ?? 1) * effectivePerspScale * meshScaleY
-    );
+  const hasScale = state.baseScaleX != null && state.baseScaleY != null;
+  const finalMeshSX = hasScale ? (state.baseScaleX * (state.scaleX ?? 1) * effectivePerspScale * meshScaleX) : 1;
+  const finalMeshSY = hasScale ? (state.baseScaleY * (state.scaleY ?? 1) * effectivePerspScale * meshScaleY) : 1;
+  if (hasScale) {
+    mesh.scale.set(finalMeshSX, finalMeshSY);
   }
 
   // 3) Rotation: add `tiltAngle`, saddle/mount tilt, and combat tilt to the token's base rotation
-  const baseAngle = token.document?.lockRotation ? 0 : (token.document?.rotation ?? 0);
   const extraTilt = stVis ? stVis.tiltAngle : rideOnlyTilt;
-  mesh.angle = baseAngle + (state.tiltAngle || 0) + extraTilt + meshAngle;
+  const finalAngle = baseAngle + (state.tiltAngle || 0) + extraTilt + meshAngle;
+  mesh.angle = finalAngle;
 
   // 4) Interactive `token.hitArea`, `border`, resource `bars`, status `effects` (`falling.svg`),
   //    elevation `tooltip`, and `nameplate` track the steady center and scale without high-frequency step jitter
@@ -7373,6 +7486,94 @@ export function applyJumpStateToToken(token: any, batchCtx?: PerspectiveBatchCtx
     : (((state.scaleX ?? 1) + (state.scaleY ?? 1)) * 0.5);
   const steadyBoxScale = steadyStateScale * effectivePerspScale;
   _applyTokenOcclusionAlpha(token, effectiveOccAlpha, steadyCenterOffX, steadyCenterOffY, steadyBoxScale);
+
+  const supportId = token?.document?.id ?? token?.id ?? null;
+  const hasMountedDep = Boolean(
+    (supportId && (_mountedDependentsBySupportId.get(supportId)?.size ?? 0) > 0) ||
+    isRideableRidden(token)
+  );
+  const isMountedOnSupport = Boolean(standingInfo || grappledCarrier);
+  if (prevApplied) {
+    prevApplied.stateRef = state;
+    prevApplied.meshRef = mesh;
+    prevApplied.surfVer = _surfaceWorldVersion;
+    prevApplied.vertEnabled = vertEnabled;
+    prevApplied.blurEnabled = blurEnabled;
+    prevApplied.hoverBlend = token._ssHoverBlend ?? -1;
+    prevApplied.tokElev = tokElev;
+    prevApplied.obsElev = _currentObserverElevation;
+    prevApplied.isObserverSelf = isObserverSelf;
+    prevApplied.linX = linearCenter.x;
+    prevApplied.linY = linearCenter.y;
+    prevApplied.camScale = camScaleNow;
+    prevApplied.camX = camXNow;
+    prevApplied.camY = camYNow;
+    prevApplied.baseScaleX = state.baseScaleX;
+    prevApplied.baseScaleY = state.baseScaleY;
+    prevApplied.meshAnimOffX = meshAnimOffX;
+    prevApplied.meshAnimOffY = meshAnimOffY;
+    prevApplied.meshScaleX = meshScaleX;
+    prevApplied.meshScaleY = meshScaleY;
+    prevApplied.meshAngle = meshAngle;
+    prevApplied.baseAngle = baseAngle;
+    prevApplied.tokenVisible = token.visible ?? true;
+    prevApplied.docHidden = Boolean(token.document?.hidden);
+    prevApplied.docW = token.document?.width ?? 1;
+    prevApplied.docH = token.document?.height ?? 1;
+    prevApplied.meshX = finalMeshX;
+    prevApplied.meshY = finalMeshY;
+    prevApplied.hasScale = hasScale;
+    prevApplied.meshSX = finalMeshSX;
+    prevApplied.meshSY = finalMeshSY;
+    prevApplied.finalAngle = finalAngle;
+    prevApplied.occAlpha = effectiveOccAlpha;
+    prevApplied.steadyOffX = steadyCenterOffX;
+    prevApplied.steadyOffY = steadyCenterOffY;
+    prevApplied.steadyBoxScale = steadyBoxScale;
+    prevApplied.hasMountedDep = hasMountedDep;
+    prevApplied.isMountedOnSupport = isMountedOnSupport;
+  } else {
+    token._ssLastAppliedJump = {
+      stateRef: state,
+      meshRef: mesh,
+      surfVer: _surfaceWorldVersion,
+      vertEnabled,
+      blurEnabled,
+      hoverBlend: token._ssHoverBlend ?? -1,
+      tokElev,
+      obsElev: _currentObserverElevation,
+      isObserverSelf,
+      linX: linearCenter.x,
+      linY: linearCenter.y,
+      camScale: camScaleNow,
+      camX: camXNow,
+      camY: camYNow,
+      baseScaleX: state.baseScaleX,
+      baseScaleY: state.baseScaleY,
+      meshAnimOffX,
+      meshAnimOffY,
+      meshScaleX,
+      meshScaleY,
+      meshAngle,
+      baseAngle,
+      tokenVisible: token.visible ?? true,
+      docHidden: Boolean(token.document?.hidden),
+      docW: token.document?.width ?? 1,
+      docH: token.document?.height ?? 1,
+      meshX: finalMeshX,
+      meshY: finalMeshY,
+      hasScale,
+      meshSX: finalMeshSX,
+      meshSY: finalMeshSY,
+      finalAngle,
+      occAlpha: effectiveOccAlpha,
+      steadyOffX: steadyCenterOffX,
+      steadyOffY: steadyCenterOffY,
+      steadyBoxScale,
+      hasMountedDep,
+      isMountedOnSupport
+    };
+  }
 
   // 5) Ground shadow tracks the supporting floor line (`surfElev`) or the supporting token's upper surface
   const shadow = _ensureJumpShadow(token);
@@ -7517,6 +7718,7 @@ export function clearJumpStateForToken(token: any, { destroyShadow = false }: { 
   const prevState = token._ssJumpState;
   const hadState = Boolean(prevState || token._ssJumpShadow || token._ssPerspState);
   token._ssJumpState = null;
+  token._ssLastAppliedJump = null;
   token._ssActiveMoveAnim = false;
   token._ssRideMoveActive = false;
   token._ssMoveTrackU = undefined;
@@ -7557,7 +7759,7 @@ export function clearJumpStateForToken(token: any, { destroyShadow = false }: { 
     token._ssPerspState = null;
     token._ssLandedPlungeElev = undefined;
     _perspectiveTokens.delete(token);
-    if (token.mesh) _setObjectDofBlur(token.mesh, 0, false);
+    if (token.mesh) _destroyObjectDofFilter(token.mesh);
     _destroyJumpShadow(token);
   } else {
     _hideJumpShadow(token);
@@ -8057,6 +8259,19 @@ function _tickHoverTokens() {
       token._ssHoverBlend = blend;
       token._ssFlyDecel = null;
 
+      // Skip per-frame idle falling visual math for steady-state off-screen tokens
+      if (
+        hasHoverViewBounds &&
+        blend >= 0.999 &&
+        mix >= 0.999 &&
+        !token.controlled &&
+        token !== obsTok &&
+        token._ssJumpState &&
+        !_isTokenNearViewport(token, viewPivot.x, viewPivot.y, hoverHalfW, hoverHalfH, grid)
+      ) {
+        continue;
+      }
+
       const fallFrame = _computeAirLoopFrame(token, blend, token._ssHoverPhase, grid, tokenSize);
       _assignJumpState(token, fallFrame, baseScaleX, baseScaleY);
       _activeJumpTokens.add(token);
@@ -8144,6 +8359,20 @@ function _tickHoverTokens() {
         const savedElev = token._ssLastElevation;
         clearJumpStateForToken(token);
         token._ssLastElevation = savedElev;
+        continue;
+      }
+
+      // Skip per-frame idle swim visual math for steady-state off-screen tokens (preserving completion when sTarget === 0)
+      if (
+        hasHoverViewBounds &&
+        sBlend >= 0.999 &&
+        sTarget === 1 &&
+        !token._ssSwimDecel &&
+        !token.controlled &&
+        token !== obsTok &&
+        token._ssJumpState &&
+        !_isTokenNearViewport(token, viewPivot.x, viewPivot.y, hoverHalfW, hoverHalfH, grid)
+      ) {
         continue;
       }
 

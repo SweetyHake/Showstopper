@@ -98,6 +98,7 @@ export class ShowstopperCursorPickerWindow extends BaseApplicationV2 {
         this.draftScale = this.initialScale;
         this.customizeOpen = false;
         this.committed = false;
+        this.scaleApplyTimer = null;
         this.lastSetSignature = this.computeStructureSignature();
         activePickerInstance = this;
         this.unsubscribeState = onCursorStateChanged(() => {
@@ -269,24 +270,36 @@ export class ShowstopperCursorPickerWindow extends BaseApplicationV2 {
             else
                 resetBtn.removeAttribute?.('disabled');
         };
-        const updateScale = (nextScale) => {
+        const updateScale = (nextScale, immediate) => {
             const normalized = normalizeCursorScale(nextScale);
             this.draftScale = normalized;
             syncUi(normalized);
-            void applyGlobalCursorTheme(this.selectedTheme, this.draftOverrides, normalized);
+            if (this.scaleApplyTimer !== null) {
+                clearTimeout(this.scaleApplyTimer);
+                this.scaleApplyTimer = null;
+            }
+            if (immediate) {
+                void applyGlobalCursorTheme(this.selectedTheme, this.draftOverrides, normalized);
+            }
+            else {
+                this.scaleApplyTimer = setTimeout(() => {
+                    this.scaleApplyTimer = null;
+                    void applyGlobalCursorTheme(this.selectedTheme, this.draftOverrides, this.draftScale);
+                }, 120);
+            }
         };
         slider.addEventListener('input', () => {
             const rawPct = Number(slider.value);
             if (Number.isFinite(rawPct))
-                updateScale(rawPct / 100);
+                updateScale(rawPct / 100, false);
         });
         slider.addEventListener('change', () => {
             const rawPct = Number(slider.value);
             if (Number.isFinite(rawPct))
-                updateScale(rawPct / 100);
+                updateScale(rawPct / 100, true);
         });
         resetBtn.addEventListener('click', () => {
-            updateScale(1);
+            updateScale(1, true);
         });
         syncUi(this.draftScale);
         wrap.appendChild(header);
@@ -439,6 +452,10 @@ export class ShowstopperCursorPickerWindow extends BaseApplicationV2 {
         void applyGlobalCursorTheme(this.selectedTheme, this.draftOverrides, this.draftScale);
     }
     async commitState(themeId, overrides) {
+        if (this.scaleApplyTimer !== null) {
+            clearTimeout(this.scaleApplyTimer);
+            this.scaleApplyTimer = null;
+        }
         this.committed = true;
         this.selectedTheme = normalizeCursorThemeId(themeId);
         this.draftOverrides = { ...overrides };
@@ -453,6 +470,10 @@ export class ShowstopperCursorPickerWindow extends BaseApplicationV2 {
         await this.close();
     }
     async close(options) {
+        if (this.scaleApplyTimer !== null) {
+            clearTimeout(this.scaleApplyTimer);
+            this.scaleApplyTimer = null;
+        }
         this.unsubscribeState?.();
         this.unsubscribeState = null;
         if (!this.committed) {

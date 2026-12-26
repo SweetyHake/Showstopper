@@ -3,10 +3,11 @@
  * ping · FPS · breaktime · settings gear · native AV controls host
  * (span.dvp-voice-controls — see voice-mode.mjs).
  *
- * Intervals: live FPS readout — 500ms rAF frame counter (only while widget is
- * mounted), AFK/native states/breaktime — 2s, ping — 5s. Background intervals
- * ALWAYS run (AFK indicators and voice-state sync don't depend on the widget),
- * while the widget DOM and rAF counter exist only when showStats is enabled.
+ * Intervals: live FPS readout — 500ms timer polling Foundry's PIXI ticker /
+ * canvas.fps (only while widget is mounted and tab is visible), AFK/native
+ * states/breaktime — 2s, ping — 5s. Background intervals ALWAYS run (AFK
+ * indicators and voice-state sync don't depend on the widget), while the
+ * widget DOM and FPS timer exist only when showStats is enabled.
  */
 import { MODULE_ID, PING_UPDATE_INTERVAL, FPS_UPDATE_INTERVAL, FPS_DISPLAY_INTERVAL, localize } from './constants.mjs';
 import { PortraitModuleSettings } from './apps.mjs';
@@ -16,12 +17,8 @@ export class StatsWidget {
         this.panel = panel;
         this._statsInterval = null;
         this._pingInterval = null;
+        this._fpsInterval = null;
         this._pinging = false;
-        this._fpsRafId = null;
-        this._fpsFrames = 0;
-        this._fpsWindowStart = 0;
-        this._lastFps = null;
-        this._visHandler = null;
         this._els = null;
         this._lastRendered = null;
     }
@@ -151,7 +148,7 @@ export class StatsWidget {
                 last.pingColor = pingColor;
             }
         }
-        this._renderFpsValue(this._lastFps ?? this._getFPS());
+        this._renderFpsValue(this._getFPS());
         if (els.btItem && els.btVal) {
             try {
                 const paused = game.settings.get("breaktime", "paused");
@@ -189,43 +186,20 @@ export class StatsWidget {
     }
     _startFpsLoop() {
         this._stopFpsLoop();
-        if (typeof requestAnimationFrame !== "function")
-            return;
-        this._fpsFrames = 0;
-        this._fpsWindowStart = performance.now();
-        this._visHandler = () => {
-            this._fpsFrames = 0;
-            this._fpsWindowStart = performance.now();
-        };
-        document.addEventListener("visibilitychange", this._visHandler);
-        const tick = (now) => {
+        this._fpsInterval = setInterval(() => {
             if (!this._els?.widget?.isConnected) {
                 this._stopFpsLoop();
                 return;
             }
-            this._fpsFrames++;
-            const elapsed = now - this._fpsWindowStart;
-            if (elapsed >= FPS_DISPLAY_INTERVAL) {
-                if (!document.hidden && elapsed < 3000) {
-                    const measured = Math.round((this._fpsFrames * 1000) / elapsed);
-                    this._lastFps = measured;
-                    this._renderFpsValue(measured);
-                }
-                this._fpsFrames = 0;
-                this._fpsWindowStart = now;
-            }
-            this._fpsRafId = requestAnimationFrame(tick);
-        };
-        this._fpsRafId = requestAnimationFrame(tick);
+            if (document.hidden)
+                return;
+            this._renderFpsValue(this._getFPS());
+        }, FPS_DISPLAY_INTERVAL);
     }
     _stopFpsLoop() {
-        if (this._fpsRafId !== null) {
-            cancelAnimationFrame(this._fpsRafId);
-            this._fpsRafId = null;
-        }
-        if (this._visHandler) {
-            document.removeEventListener("visibilitychange", this._visHandler);
-            this._visHandler = null;
+        if (this._fpsInterval !== null) {
+            clearInterval(this._fpsInterval);
+            this._fpsInterval = null;
         }
     }
     /* ── Ping & FPS ──────────────────────────────────────────────────────── */
@@ -238,6 +212,9 @@ export class StatsWidget {
     }
     _getFPS() {
         try {
+            const tickerFps = Number(canvas?.app?.ticker?.FPS);
+            if (Number.isFinite(tickerFps) && tickerFps > 0)
+                return Math.round(tickerFps);
             const values = canvas.fps?.values;
             if (values?.length) {
                 // Harmonic mean of per-frame rates equals exact frames / elapsedTime

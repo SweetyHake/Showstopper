@@ -3,6 +3,7 @@ import {
   getActorDisplayName,
   getActorDisplayPortrait
 } from '../cut-ins/utils/actor-intro-data.mjs';
+import { ensureCutInFonts } from '../cut-ins/utils/overlay-utils.mjs';
 import { isAnimatedImage } from '../utils/image-utils.mjs';
 
 const SLICE_CACHE_MAX = 64;
@@ -358,6 +359,7 @@ export class RequestCutinsController {
 
   async play(tier: 'normal' | 'urgent', userId: string): Promise<void> {
     if (this._destroyed || !userId || tier !== 'urgent') return;
+    ensureCutInFonts('russo');
     const urgentData = await this._resolveUrgentEyeIdentity(userId);
     if (this._destroyed) return;
     this._playUrgentP5Cutin(urgentData);
@@ -400,6 +402,7 @@ export class RequestCutinsController {
   }
 
   _playUrgentP5Cutin(data: { displayName: string; slice: EyeSliceResult }): void {
+    ensureCutInFonts('russo');
     const seq = ++this._urgentSeq;
     this._clearUrgentImmediate();
 

@@ -408,8 +408,8 @@ function _onUpdateScene(scene, changes) {
   // assembled scene flag state rather than the partial diff
   if (!diff || !Object.prototype.hasOwnProperty.call(diff, 'blood')) return;
   const data = readBloodFlag(canvas.scene);
-  _store.reconcile(data ?? { stains: [], nextId: 1 });
-  syncBlood3DFromStore({ immediate: true });
+  const changed = _store.reconcile(data ?? { stains: [], nextId: 1 });
+  if (changed) syncBlood3DFromStore({ immediate: true });
 }
 
 /* ------------------------------- scene controls ------------------------------- */
@@ -858,6 +858,7 @@ Hooks.on('canvasTearDown', () => {
   // and flushing orphaned textures
   try { _renderer?.destroy(); } catch { /* noop */ }
   _renderer = null;
+  try { BloodAtlas.clearTintCache(); } catch { /* noop */ }
 });
 Hooks.on('updateScene', _onUpdateScene);
 

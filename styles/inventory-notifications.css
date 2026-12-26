@@ -12,6 +12,7 @@
 }
 
 .inventory-notification {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -23,9 +24,19 @@
   animation: notificationEntrance 0.4s ease-out forwards;
   pointer-events: auto;
   min-width: 250px;
-  backdrop-filter: blur(5px);
-  background: linear-gradient(135deg, rgba(30, 30, 30, 0.95) 0%, rgba(20, 20, 20, 0.95) 100%);
+  background: linear-gradient(135deg, rgba(30, 30, 30, 0.96) 0%, rgba(20, 20, 20, 0.96) 100%);
   border: 2px solid;
+}
+
+.inventory-notification::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 24px 3px var(--rarity-color, transparent);
+  opacity: 0;
+  animation: notificationFlash 0.4s ease-out forwards;
 }
 
 .inventory-notification.rarity-none {
@@ -104,23 +115,26 @@
 @keyframes notificationEntrance {
   0% {
     opacity: 0;
-    transform: translateX(-150px) scale(0.5);
-    box-shadow: 0 0 0 0 var(--rarity-color, transparent);
+    transform: translate3d(-150px, 0, 0) scale(0.5);
   }
   40% {
     opacity: 1;
-    transform: translateX(12px) scale(1.08);
-    box-shadow: 0 0 30px 4px var(--rarity-color, transparent);
+    transform: translate3d(12px, 0, 0) scale(1.08);
   }
   70% {
-    transform: translateX(-6px) scale(0.97);
-    box-shadow: 0 0 15px 2px var(--rarity-color, transparent);
+    transform: translate3d(-6px, 0, 0) scale(0.97);
   }
   100% {
     opacity: 1;
-    transform: translateX(0) scale(1);
-    box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5);
+    transform: translate3d(0, 0, 0) scale(1);
   }
+}
+
+@keyframes notificationFlash {
+  0% { opacity: 0; }
+  40% { opacity: 1; }
+  70% { opacity: 0.5; }
+  100% { opacity: 0; }
 }
 
 @keyframes notificationExit {

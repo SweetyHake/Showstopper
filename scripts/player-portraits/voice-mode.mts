@@ -521,26 +521,47 @@ export class VoiceModeController {
    * always re-render the dock, so the speaking tap alone doesn't cover it.
    */
   syncNativeStates() {
-    const { nativeSpeaking, nativeMuted, nativeDeafened } = this.panel;
-    nativeSpeaking.clear();
-    nativeMuted.clear();
-    nativeDeafened.clear();
-
     const webrtc = game.webrtc;
-    if (this._isActive() && webrtc?.settings && webrtc?.client) {
-      for (const userId of webrtc.client.getConnectedUsers()) {
-        if (!game.users.get(userId)?.active) continue;
-        // getUser merges: own mute/hidden, remote broadcast (activity),
-        // and local blocks (we muted them).
-        const merged = webrtc.settings.getUser(userId);
-        if (merged.speaking) nativeSpeaking.add(userId);
-        if (this._resolveNativeMuted(userId, merged, merged.speaking)) nativeMuted.add(userId);
-        // Deafen isn't transmitted in the protocol — we only know our own state.
-        if (userId === game.user.id && webrtc.settings.client.muteAll) nativeDeafened.add(userId);
+    if (!this._isActive() || !webrtc?.settings || !webrtc?.client) {
+      this._clearNativeStates();
+      return;
+    }
+
+    const { nativeSpeaking, nativeMuted, nativeDeafened } = this.panel;
+    const nextSpeaking = new Set();
+    const nextMuted = new Set();
+    const nextDeafened = new Set();
+
+    for (const userId of webrtc.client.getConnectedUsers()) {
+      if (!game.users.get(userId)?.active) continue;
+      // getUser merges: own mute/hidden, remote broadcast (activity),
+      // and local blocks (we muted them).
+      const merged = webrtc.settings.getUser(userId);
+      if (merged.speaking) nextSpeaking.add(userId);
+      if (this._resolveNativeMuted(userId, merged, merged.speaking)) nextMuted.add(userId);
+      // Deafen isn't transmitted in the protocol — we only know our own state.
+      if (userId === game.user.id && webrtc.settings.client.muteAll) nextDeafened.add(userId);
+    }
+
+    const changedUsers = new Set();
+    for (const userId of this.panel.portraits.keys()) {
+      if (
+        nativeSpeaking.has(userId) !== nextSpeaking.has(userId)
+        || nativeMuted.has(userId) !== nextMuted.has(userId)
+        || nativeDeafened.has(userId) !== nextDeafened.has(userId)
+      ) {
+        changedUsers.add(userId);
       }
     }
 
-    for (const userId of this.panel.portraits.keys()) {
+    nativeSpeaking.clear();
+    for (const id of nextSpeaking) nativeSpeaking.add(id);
+    nativeMuted.clear();
+    for (const id of nextMuted) nativeMuted.add(id);
+    nativeDeafened.clear();
+    for (const id of nextDeafened) nativeDeafened.add(id);
+
+    for (const userId of changedUsers) {
       this.panel._refreshVoiceDisplay(userId);
     }
     // Also invoked from the panel's 2-second interval: a camera stream can
@@ -551,13 +572,14 @@ export class VoiceModeController {
 
   _clearNativeStates() {
     const { nativeSpeaking, nativeMuted, nativeDeafened, nativeQuality } = this.panel;
-    if (!nativeSpeaking.size && !nativeMuted.size && !nativeDeafened.size && !nativeQuality.size) return;
-    nativeSpeaking.clear();
-    nativeMuted.clear();
-    nativeDeafened.clear();
-    nativeQuality.clear();
-    for (const userId of this.panel.portraits.keys()) {
-      this.panel._refreshVoiceDisplay(userId);
+    if (nativeSpeaking.size || nativeMuted.size || nativeDeafened.size || nativeQuality.size) {
+      nativeSpeaking.clear();
+      nativeMuted.clear();
+      nativeDeafened.clear();
+      nativeQuality.clear();
+      for (const userId of this.panel.portraits.keys()) {
+        this.panel._refreshVoiceDisplay(userId);
+      }
     }
     this._syncCameraFeeds();
   }
@@ -674,12 +696,14 @@ export class VoiceModeController {
           ?? null;
         if (stream) {
           if (video.srcObject !== stream) video.srcObject = stream;
-          video.play?.().catch(() => { /* muted video autoplay */ });
+          if (video.paused) video.play?.().catch(() => { /* muted video autoplay */ });
           live = true;
         }
       }
       if (!live && video.srcObject) video.srcObject = null;
-      portrait.classList.toggle("dvp-camera-live", live);
+      if (portrait.classList.contains("dvp-camera-live") !== live) {
+        portrait.classList.toggle("dvp-camera-live", live);
+      }
     }
   }
 

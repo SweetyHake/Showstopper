@@ -3,6 +3,8 @@
   inset: 0;
   pointer-events: none;
   z-index: 10;
+  overflow: hidden;
+  contain: strict;
 }
 
 .ss-vignette-layer {
@@ -10,6 +12,20 @@
   inset: 0;
   opacity: 0;
   background: transparent;
+}
+
+.ss-vignette-layer.ss-health-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: inherit;
+  pointer-events: none;
+  animation: ss-health-pulse 4s ease-in-out infinite;
+}
+
+@keyframes ss-health-pulse {
+  0%, 100% { opacity: 0; }
+  50% { opacity: 0.35; }
 }
 
 .ss-status-petrified::before {
@@ -30,6 +46,12 @@
     transparent 1px,
     transparent 10px
   );
+  animation: ss-petrified-pulse 6s ease-in-out infinite;
+}
+
+@keyframes ss-petrified-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
 }
 
 .ss-status-frightened::before {
@@ -43,19 +65,30 @@
     radial-gradient(ellipse 2px 7px at 25% 80%, rgba(90,0,140,0.12) 0%, transparent 100%),
     radial-gradient(ellipse 3px 9px at 90% 50%, rgba(110,0,170,0.13) 0%, transparent 100%),
     radial-gradient(ellipse 2px 5px at 5% 55%, rgba(100,0,150,0.10) 0%, transparent 100%);
+  animation: ss-frightened-tremble 0.25s ease-in-out infinite;
+}
+
+@keyframes ss-frightened-tremble {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  25% { transform: translate3d(2px, -2px, 0); }
+  50% { transform: translate3d(-2px, 1px, 0); }
+  75% { transform: translate3d(1px, 2px, 0); }
 }
 
 .ss-status-charmed::before {
-  content: "\2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665  \2665";
+  content: "";
   position: absolute;
   inset: 0;
-  font-size: 22px;
-  line-height: 2.4;
-  letter-spacing: 18px;
-  color: rgba(255, 105, 180, 0.18);
-  word-break: break-all;
-  overflow: hidden;
-  padding: 16px;
+  background:
+    radial-gradient(ellipse at 30% 35%, rgba(255,105,180,0.07) 0%, transparent 55%),
+    radial-gradient(ellipse at 70% 65%, rgba(220,80,170,0.05) 0%, transparent 45%);
+  animation: ss-charmed-shimmer 3s ease-in-out infinite alternate;
+}
+
+@keyframes ss-charmed-shimmer {
+  0% { opacity: 0.3; }
+  50% { opacity: 0.75; }
+  100% { opacity: 0.4; }
 }
 
 .ss-status-poisoned::before {
@@ -69,6 +102,12 @@
     radial-gradient(ellipse 3px 3px at 35% 75%, rgba(0,90,0,0.09) 0%, transparent 100%),
     radial-gradient(ellipse 6px 6px at 10% 65%, rgba(0,70,0,0.11) 0%, transparent 100%),
     radial-gradient(ellipse 4px 4px at 90% 35%, rgba(0,85,0,0.10) 0%, transparent 100%);
+  animation: ss-poisoned-bubble 3s ease-in-out infinite;
+}
+
+@keyframes ss-poisoned-bubble {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
 }
 
 .ss-status-bleeding::before {
@@ -93,22 +132,27 @@
 .ss-status-heat::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: -4px;
   background-image:
     repeating-linear-gradient(
       90deg,
       transparent 0px,
-      transparent 40px,
+      transparent 38px,
       rgba(200,80,0,0.04) 40px,
-      rgba(200,80,0,0.04) 41px
+      transparent 42px
     );
-  filter: blur(1px);
+  animation: ss-heat-shimmer 2s ease-in-out infinite;
+}
+
+@keyframes ss-heat-shimmer {
+  0%, 100% { opacity: 0.65; transform: translate3d(0, 0, 0); }
+  50% { opacity: 1; transform: translate3d(2px, -2px, 0); }
 }
 
 .ss-status-cold::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: -12px;
   background-image:
     radial-gradient(ellipse 1px 20px at 10% 10%, rgba(123,175,196,0.12) 0%, transparent 100%),
     radial-gradient(ellipse 1px 15px at 30% 5%, rgba(123,175,196,0.10) 0%, transparent 100%),
@@ -117,6 +161,12 @@
     radial-gradient(ellipse 1px 16px at 50% 95%, rgba(123,175,196,0.11) 0%, transparent 100%),
     radial-gradient(ellipse 1px 19px at 15% 92%, rgba(123,175,196,0.10) 0%, transparent 100%),
     radial-gradient(ellipse 1px 14px at 75% 90%, rgba(123,175,196,0.12) 0%, transparent 100%);
+  animation: ss-cold-drift 4s ease-in-out infinite alternate;
+}
+
+@keyframes ss-cold-drift {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(6px, 12px, 0); }
 }
 
 .ss-status-paralyzed::before {
@@ -182,14 +232,13 @@
     radial-gradient(ellipse 40% 30% at 20% 30%, rgba(120,230,220,0.18) 0%, transparent 100%),
     radial-gradient(ellipse 35% 25% at 80% 70%, rgba(120,230,220,0.16) 0%, transparent 100%),
     radial-gradient(ellipse 30% 40% at 50% 50%, rgba(180,255,245,0.10) 0%, transparent 100%);
-  filter: blur(2px);
   animation: ss-ethereal-drift 5s ease-in-out infinite alternate;
 }
 
 @keyframes ss-ethereal-drift {
-  0%   { opacity: 0.55; transform: translate(-4px, -2px) scale(1.00); }
-  50%  { opacity: 0.95; transform: translate( 4px,  3px) scale(1.04); }
-  100% { opacity: 0.60; transform: translate(-3px,  2px) scale(1.00); }
+  0%   { opacity: 0.55; transform: translate3d(-4px, -2px, 0) scale(1.00); }
+  50%  { opacity: 0.95; transform: translate3d( 4px,  3px, 0) scale(1.04); }
+  100% { opacity: 0.60; transform: translate3d(-3px,  2px, 0) scale(1.00); }
 }
 
 .ss-status-burning::before {
@@ -197,12 +246,11 @@
   position: absolute;
   inset: 0;
   background-image:
-    radial-gradient(ellipse 220px 160px at 10% 95%, rgba(255,150,40,0.55) 0%, transparent 70%),
-    radial-gradient(ellipse 200px 140px at 90% 93%, rgba(255,110,30,0.50) 0%, transparent 70%),
-    radial-gradient(ellipse 180px 120px at 50% 100%, rgba(255,80,10,0.45) 0%, transparent 70%),
-    radial-gradient(ellipse 120px 90px at 28% 97%, rgba(255,210,90,0.35) 0%, transparent 70%),
-    radial-gradient(ellipse 120px 90px at 72% 98%, rgba(255,210,90,0.35) 0%, transparent 70%);
-  filter: blur(1.5px);
+    radial-gradient(ellipse 220px 160px at 10% 95%, rgba(255,150,40,0.55) 0%, transparent 72%),
+    radial-gradient(ellipse 200px 140px at 90% 93%, rgba(255,110,30,0.50) 0%, transparent 72%),
+    radial-gradient(ellipse 180px 120px at 50% 100%, rgba(255,80,10,0.45) 0%, transparent 72%),
+    radial-gradient(ellipse 120px 90px at 28% 97%, rgba(255,210,90,0.35) 0%, transparent 72%),
+    radial-gradient(ellipse 120px 90px at 72% 98%, rgba(255,210,90,0.35) 0%, transparent 72%);
   animation: ss-burning-flames 0.55s ease-in-out infinite alternate;
 }
 
@@ -211,30 +259,47 @@
   position: absolute;
   inset: 0;
   background-image:
-    radial-gradient(circle 4px at 15% 80%, rgba(255,220,120,0.9) 0%, transparent 70%),
-    radial-gradient(circle 3px at 35% 70%, rgba(255,180,60,0.8) 0%, transparent 70%),
-    radial-gradient(circle 3px at 55% 85%, rgba(255,200,80,0.85) 0%, transparent 70%),
-    radial-gradient(circle 4px at 78% 72%, rgba(255,160,50,0.85) 0%, transparent 70%),
-    radial-gradient(circle 3px at 92% 82%, rgba(255,220,120,0.8) 0%, transparent 70%),
-    radial-gradient(circle 2px at 25% 60%, rgba(255,180,60,0.7) 0%, transparent 70%),
-    radial-gradient(circle 2px at 65% 55%, rgba(255,200,80,0.7) 0%, transparent 70%),
-    radial-gradient(circle 2px at 48% 65%, rgba(255,220,120,0.75) 0%, transparent 70%);
+    radial-gradient(circle 4.5px at 15% 80%, rgba(255,220,120,0.9) 0%, transparent 72%),
+    radial-gradient(circle 3.5px at 35% 70%, rgba(255,180,60,0.8) 0%, transparent 72%),
+    radial-gradient(circle 3.5px at 55% 85%, rgba(255,200,80,0.85) 0%, transparent 72%),
+    radial-gradient(circle 4.5px at 78% 72%, rgba(255,160,50,0.85) 0%, transparent 72%),
+    radial-gradient(circle 3.5px at 92% 82%, rgba(255,220,120,0.8) 0%, transparent 72%),
+    radial-gradient(circle 2.5px at 25% 60%, rgba(255,180,60,0.7) 0%, transparent 72%),
+    radial-gradient(circle 2.5px at 65% 55%, rgba(255,200,80,0.7) 0%, transparent 72%),
+    radial-gradient(circle 2.5px at 48% 65%, rgba(255,220,120,0.75) 0%, transparent 72%);
   animation: ss-burning-embers 1.8s linear infinite;
-  filter: blur(0.5px);
 }
 
 @keyframes ss-burning-flames {
-  0%   { opacity: 0.70; transform: translateY(0)    scaleY(1.00) scaleX(1.00); }
-  25%  { opacity: 0.95; transform: translateY(-6px) scaleY(1.10) scaleX(0.96); }
-  50%  { opacity: 1.00; transform: translateY(-3px) scaleY(1.05) scaleX(1.04); }
-  75%  { opacity: 0.85; transform: translateY(-8px) scaleY(1.14) scaleX(0.98); }
-  100% { opacity: 0.90; transform: translateY(-2px) scaleY(1.02) scaleX(1.02); }
+  0%   { opacity: 0.70; transform: translate3d(0, 0, 0)    scaleY(1.00) scaleX(1.00); }
+  25%  { opacity: 0.95; transform: translate3d(0, -6px, 0) scaleY(1.10) scaleX(0.96); }
+  50%  { opacity: 1.00; transform: translate3d(0, -3px, 0) scaleY(1.05) scaleX(1.04); }
+  75%  { opacity: 0.85; transform: translate3d(0, -8px, 0) scaleY(1.14) scaleX(0.98); }
+  100% { opacity: 0.90; transform: translate3d(0, -2px, 0) scaleY(1.02) scaleX(1.02); }
 }
 
 @keyframes ss-burning-embers {
-  0%   { opacity: 0;    transform: translateY(0)     scale(1.0); }
-  15%  { opacity: 0.95; transform: translateY(-20px) scale(1.0); }
-  50%  { opacity: 0.75; transform: translateY(-80px) scale(0.85); }
-  85%  { opacity: 0.25; transform: translateY(-160px) scale(0.55); }
-  100% { opacity: 0;    transform: translateY(-200px) scale(0.3); }
+  0%   { opacity: 0;    transform: translate3d(0, 0, 0)      scale(1.0); }
+  15%  { opacity: 0.95; transform: translate3d(0, -20px, 0)  scale(1.0); }
+  50%  { opacity: 0.75; transform: translate3d(0, -80px, 0)  scale(0.85); }
+  85%  { opacity: 0.25; transform: translate3d(0, -160px, 0) scale(0.55); }
+  100% { opacity: 0;    transform: translate3d(0, -200px, 0) scale(0.3); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ss-vignette-layer.ss-health-pulse::after,
+  .ss-status-petrified::before,
+  .ss-status-frightened::before,
+  .ss-status-charmed::before,
+  .ss-status-poisoned::before,
+  .ss-status-bleeding::before,
+  .ss-status-heat::before,
+  .ss-status-cold::before,
+  .ss-status-paralyzed::before,
+  .ss-status-stunned::before,
+  .ss-status-ethereal::before,
+  .ss-status-burning::before,
+  .ss-status-burning::after {
+    animation: none !important;
+  }
 }

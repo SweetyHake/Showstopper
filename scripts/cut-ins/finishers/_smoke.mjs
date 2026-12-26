@@ -4522,7 +4522,31 @@ if (syntheticFinisherRegistered) {
         }
       }
 
-    console.log('OK   audit-regressions      photosensitiveMode, empty-fade/nested, circular-ghost, bloodDisabled/color, weapon-priority, icons, piercing-queue/lockRotation, Canvas2D baking, hideToken, hitstop/impactFrame/smoothness, cinema-camera/atmosphere, concurrency-guard, audio-sync, ranged-body/world-physics, corpse-aftermath/holes, aoe-simultaneous-secondary, warmup/lazy-composite');
+      // 8q. Regression: stalled external Promise inside run() must unblock immediately on fx.stop(),
+      // and a throwing cleanup/DOM removal in _dispose() must still detach and destroy layer & uiLayer.
+      {
+        const stallTok = makeToken('stall-tok-1', 260, 260);
+        const stallRunner = new FinisherRunner({ effectId: 'stall-test', token: stallTok, options: { camera: false } });
+        stallRunner._domNodes.push({ remove() { throw new Error('boom-dom'); } });
+        let runResolved = false;
+        const runP = stallRunner.run(async () => {
+          await new Promise(() => {}); // intentionally never resolves
+        }).then(() => { runResolved = true; });
+        await new Promise((r) => setTimeout(r, 15));
+        stallRunner.fx.stop();
+        await Promise.race([runP, new Promise((r) => setTimeout(r, 120))]);
+        if (!runResolved) {
+          throw new Error('FinisherRunner.run did not unblock on fx.stop() when choreography stalled');
+        }
+        if (!stallRunner._disposed || !stallRunner.layer.destroyed || stallRunner.layer.parent) {
+          throw new Error('FinisherRunner._dispose leaked layer after throwing DOM cleanup');
+        }
+        if (stallRunner.uiLayer && (!stallRunner.uiLayer.destroyed || stallRunner.uiLayer.parent)) {
+          throw new Error('FinisherRunner._dispose leaked uiLayer after throwing DOM cleanup');
+        }
+      }
+
+    console.log('OK   audit-regressions      photosensitiveMode, empty-fade/nested, circular-ghost, bloodDisabled/color, weapon-priority, icons, piercing-queue/lockRotation, Canvas2D baking, hideToken, hitstop/impactFrame/smoothness, cinema-camera/atmosphere, concurrency-guard, audio-sync, ranged-body/world-physics, corpse-aftermath/holes, aoe-simultaneous-secondary, warmup/lazy-composite, stall-dispose-isolation');
   } catch (e) {
     failures++;
     console.error('FAIL audit-regressions:', e.message);

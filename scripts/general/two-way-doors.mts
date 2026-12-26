@@ -1,7 +1,6 @@
 import { emitGM, getCurrentSocketSenderId, registerRawHandler } from "../core/socket-manager.mjs";
 
 const MODULE_ID = "showstopper";
-const LEGACY_EMPYREA_ID = "empyrea-api";
 export const BIDI_DOOR_FLAG = "bidirectionalDoor";
 const DOOR_PEEK_FLAG = "doorPeek";
 const TWO_WAY_NET_NS = "two-way-door";
@@ -24,9 +23,7 @@ export function isBidirectionalDoor(wallOrDoc: any): boolean {
   if (!doc || Number(doc.door) <= 0) return false;
   const hasFlag = Boolean(
     doc.getFlag?.(MODULE_ID, BIDI_DOOR_FLAG) === true
-    || doc.getFlag?.(LEGACY_EMPYREA_ID, BIDI_DOOR_FLAG) === true
     || doc.flags?.[MODULE_ID]?.[BIDI_DOOR_FLAG] === true
-    || doc.flags?.[LEGACY_EMPYREA_ID]?.[BIDI_DOOR_FLAG] === true
   );
   if (!hasFlag) return false;
   const animType = String(doc.animation?.type || "swing").toLowerCase();
@@ -350,11 +347,6 @@ function installWallConfigWrapper() {
         }
       };
 
-      const hadLegacyFlag = Boolean(
-        this.document?.getFlag?.(LEGACY_EMPYREA_ID, BIDI_DOOR_FLAG) !== undefined
-        || this.document?.flags?.[LEGACY_EMPYREA_ID]?.[BIDI_DOOR_FLAG] !== undefined
-      );
-
       if (isBoth) {
         submitData.animation = submitData.animation && typeof submitData.animation === "object"
           ? submitData.animation
@@ -363,9 +355,6 @@ function installWallConfigWrapper() {
           submitData.animation.direction = fallbackDir;
         }
         foundry.utils.setProperty(submitData, `flags.${MODULE_ID}.${BIDI_DOOR_FLAG}`, true);
-        if (hadLegacyFlag) {
-          setPropDeletion(submitData, LEGACY_EMPYREA_ID, BIDI_DOOR_FLAG);
-        }
       } else if (dirVal === "1" || dirVal === "-1") {
         const hadOwnFlag = Boolean(
           this.document?.getFlag?.(MODULE_ID, BIDI_DOOR_FLAG) !== undefined
@@ -373,9 +362,6 @@ function installWallConfigWrapper() {
         );
         if (hadOwnFlag) {
           setPropDeletion(submitData, MODULE_ID, BIDI_DOOR_FLAG);
-        }
-        if (hadLegacyFlag) {
-          setPropDeletion(submitData, LEGACY_EMPYREA_ID, BIDI_DOOR_FLAG);
         }
       }
       return submitData;

@@ -476,7 +476,7 @@ export class BloodStore {
      *  - `add`: appends new footprints/trenches;
      *  - emits a SINGLE combined `blood:apply` socket packet instead of 2–3 separate packets per token move.
      */
-    applyBatch({ replace = null, remove = null, add = null } = {}, { broadcast = true, persist = true } = {}) {
+    applyBatch({ replace = null, remove = null, add = null } = {}, { broadcast = true, persist = true, persistDelayMs = PERSIST_DEBOUNCE_MS, persistCoalesce = false } = {}) {
         this._warnReadOnly();
         const replacedPrev = [];
         const replacedNext = [];
@@ -583,7 +583,7 @@ export class BloodStore {
             emitAll('blood:apply', payload);
         }
         if (persist && game.user.isGM)
-            this._schedulePersist();
+            this._schedulePersist(persistDelayMs, { coalesce: persistCoalesce });
         if (removedIds.length)
             this._changed('remove', removedIds);
         if (replacedIds.length || fresh.length) {
@@ -804,7 +804,8 @@ export class BloodStore {
     /** Reconcile against the scene flag (`updateScene`): diff by id and rebuild only affected chunks. */
     reconcile(data) {
         if (!data || !Array.isArray(data.stains))
-            return;
+            return false;
+        let didChange = false;
         const remote = data.stains;
         const remoteIds = new Set();
         const added = [];
@@ -845,6 +846,7 @@ export class BloodStore {
                 ? removedIds.filter(id => id < watermark)
                 : removedIds;
             if (added.length || aliveRemoved.length || changed.length) {
+                didChange = true;
                 const changedIds = changed.map(s => s.i);
                 const removeIds = [...aliveRemoved, ...changedIds];
                 // mark BEFORE replacing: outgoing IDs may belong to buckets absent from
@@ -938,6 +940,7 @@ export class BloodStore {
                 this.nextId = s.i + 1;
         if (nextId > this.nextId)
             this.nextId = nextId;
+        return didChange;
     }
     /* ------------------------------ persistence ------------------------------ */
     load() {
@@ -989,10 +992,13 @@ export class BloodStore {
             this._markAllBucketsDirty();
         }
     }
-    _schedulePersist() {
+    _schedulePersist(delayMs = PERSIST_DEBOUNCE_MS, { coalesce = false } = {}) {
+        if (coalesce && this._persistTimer)
+            return;
         if (this._persistTimer)
             clearTimeout(this._persistTimer);
-        this._persistTimer = setTimeout(() => { this._persistTimer = null; this.flush(); }, PERSIST_DEBOUNCE_MS);
+        const ms = Number.isFinite(Number(delayMs)) && Number(delayMs) > 0 ? Number(delayMs) : PERSIST_DEBOUNCE_MS;
+        this._persistTimer = setTimeout(() => { this._persistTimer = null; this.flush(); }, ms);
     }
     /**
      * Immediately persist dirty state to scene flags (chained so writes never race).

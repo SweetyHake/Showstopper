@@ -67,6 +67,7 @@
      portrait sizes to its raw image dimensions instead of a uniform cell. */
   position: relative;
   width: 100%;
+  isolation: isolate;
   transition: transform 0.2s ease, filter 0.35s ease;
 }
 
@@ -120,22 +121,25 @@
     0 0 0 3px rgba(67, 181, 129, 0.4),
     0 0 12px rgba(67, 181, 129, 0.6),
     0 0 24px rgba(67, 181, 129, 0.3);
-  animation: dvp-pulse 1.5s ease-in-out infinite;
 }
 
-@keyframes dvp-pulse {
-  0%, 100% {
-    box-shadow:
-      0 0 0 3px rgba(67, 181, 129, 0.4),
-      0 0 12px rgba(67, 181, 129, 0.6),
-      0 0 24px rgba(67, 181, 129, 0.3);
-  }
-  50% {
-    box-shadow:
-      0 0 0 5px rgba(67, 181, 129, 0.6),
-      0 0 18px rgba(67, 181, 129, 0.8),
-      0 0 32px rgba(67, 181, 129, 0.4);
-  }
+.dvp-portrait-wrapper.dvp-speaking:not(.dvp-muted):not(.dvp-deafened) .dvp-portrait-inner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: clamp(0.25rem, 0.4vw, 0.5rem);
+  pointer-events: none;
+  z-index: -1;
+  box-shadow:
+    0 0 0 5px rgba(67, 181, 129, 0.6),
+    0 0 18px rgba(67, 181, 129, 0.8),
+    0 0 32px rgba(67, 181, 129, 0.4);
+  animation: dvp-glow-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes dvp-glow-pulse {
+  0%, 100% { opacity: 0; }
+  50% { opacity: 1; }
 }
 
 .dvp-portrait-image {
@@ -683,32 +687,35 @@ body.dvp-active #players-active.flexcol {
   88% { scale: 1.2; opacity: 0.75; }
 }
 
-/* Portrait rings: soft gold breathing for normal, red pulse for urgent. */
+/* Portrait rings: soft gold breathing for normal, red pulse for urgent (GPU-composited via ::after opacity). */
 .dvp-portrait-wrapper.dvp-req-normal:not(.dvp-speaking):not(.dvp-req-spotlight) .dvp-portrait-container {
-  animation: dvp-req-normal-breathe 2.4s ease-in-out infinite;
+  box-shadow: 0 0 0 2px var(--ss-req-normal-glow), 0 2px 8px rgba(0, 0, 0, 0.6);
 }
 
-@keyframes dvp-req-normal-breathe {
-  0%, 100% {
-    box-shadow: 0 0 0 2px var(--ss-req-normal-glow), 0 2px 8px rgba(0, 0, 0, 0.6);
-  }
-  50% {
-    box-shadow: 0 0 0 3px var(--ss-req-hand), 0 0 16px var(--ss-req-normal-glow);
-  }
+.dvp-portrait-wrapper.dvp-req-normal:not(.dvp-speaking):not(.dvp-req-spotlight) .dvp-portrait-inner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: clamp(0.25rem, 0.4vw, 0.5rem);
+  pointer-events: none;
+  z-index: -1;
+  box-shadow: 0 0 0 3px var(--ss-req-hand), 0 0 16px var(--ss-req-normal-glow);
+  animation: dvp-glow-pulse 2.4s ease-in-out infinite;
 }
 
 .dvp-portrait-wrapper.dvp-req-urgent:not(.dvp-speaking):not(.dvp-req-spotlight) .dvp-portrait-container {
-  box-shadow: 0 0 0 2px var(--ss-req-urgent-glow), 0 0 12px var(--ss-req-urgent-glow);
-  animation: dvp-req-urgent-pulse 1.6s ease-in-out infinite;
+  box-shadow: 0 0 0 2px var(--ss-req-urgent-glow), 0 0 10px var(--ss-req-urgent-glow);
 }
 
-@keyframes dvp-req-urgent-pulse {
-  0%, 100% {
-    box-shadow: 0 0 0 2px var(--ss-req-urgent-glow), 0 0 10px var(--ss-req-urgent-glow);
-  }
-  50% {
-    box-shadow: 0 0 0 3px var(--ss-req-urgent), 0 0 18px var(--ss-req-urgent-glow);
-  }
+.dvp-portrait-wrapper.dvp-req-urgent:not(.dvp-speaking):not(.dvp-req-spotlight) .dvp-portrait-inner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: clamp(0.25rem, 0.4vw, 0.5rem);
+  pointer-events: none;
+  z-index: -1;
+  box-shadow: 0 0 0 3px var(--ss-req-urgent), 0 0 18px var(--ss-req-urgent-glow);
+  animation: dvp-glow-pulse 1.6s ease-in-out infinite;
 }
 
 /* ── Spotlight: the floor is granted ─────────────────────────────────────── */
@@ -724,16 +731,18 @@ body.dvp-active #players-active.flexcol {
 
 .dvp-portrait-wrapper.dvp-req-spotlight .dvp-portrait-container {
   border-color: var(--ss-accent);
-  animation: dvp-spot-glow 1.2s ease-in-out infinite;
+  box-shadow: 0 0 0 2px var(--ss-accent-border), 0 0 14px var(--ss-accent-border);
 }
 
-@keyframes dvp-spot-glow {
-  0%, 100% {
-    box-shadow: 0 0 0 2px var(--ss-accent-border), 0 0 14px var(--ss-accent-border);
-  }
-  50% {
-    box-shadow: 0 0 0 3px var(--ss-accent), 0 0 26px var(--ss-accent-border);
-  }
+.dvp-portrait-wrapper.dvp-req-spotlight .dvp-portrait-inner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: clamp(0.25rem, 0.4vw, 0.5rem);
+  pointer-events: none;
+  z-index: -1;
+  box-shadow: 0 0 0 3px var(--ss-accent), 0 0 26px var(--ss-accent-border);
+  animation: dvp-glow-pulse 1.2s ease-in-out infinite;
 }
 
 /* Two expanding rings bursting out of the portrait frame. */
@@ -853,9 +862,10 @@ body.dvp-active #players-active.flexcol {
   .dvp-spotlight-pill,
   .dvp-spotlight-wave::before,
   .dvp-spotlight-wave::after,
-  .dvp-portrait-wrapper.dvp-req-normal .dvp-portrait-container,
-  .dvp-portrait-wrapper.dvp-req-urgent .dvp-portrait-container,
-  .dvp-portrait-wrapper.dvp-req-spotlight .dvp-portrait-container {
+  .dvp-portrait-wrapper.dvp-speaking:not(.dvp-muted):not(.dvp-deafened) .dvp-portrait-inner::after,
+  .dvp-portrait-wrapper.dvp-req-normal .dvp-portrait-inner::after,
+  .dvp-portrait-wrapper.dvp-req-urgent .dvp-portrait-inner::after,
+  .dvp-portrait-wrapper.dvp-req-spotlight .dvp-portrait-inner::after {
     animation: none !important;
   }
 }

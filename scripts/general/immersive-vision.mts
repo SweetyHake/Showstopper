@@ -199,6 +199,7 @@ const _cfg = {
 
 let _postFilter: any = null;
 let _outdoorSources: any[] = [];
+let _lastOutdoorSpillSig: string | null = null;
 let _outdoorPreviewOverride: OutdoorSpillConfig | null = null;
 let _tokenEyePreviewTokenId: string | null = null;
 let _tokenEyePreviewActive = false;
@@ -678,6 +679,7 @@ function clearOutdoorSpillSources() {
     try { src.destroy(); } catch {}
   }
   _outdoorSources = [];
+  _lastOutdoorSpillSig = null;
 }
 
 function buildSpillPlacements(rect: any, direction: string): { x: number; y: number; rotation: number; angle: number }[] {
@@ -745,25 +747,48 @@ function buildSpillPlacements(rect: any, direction: string): { x: number; y: num
   return out;
 }
 
+function computeOutdoorSpillSig(scene: any, cfg: OutdoorSpillConfig, rect: any, levelId: string | undefined): string {
+  return `${scene?.id ?? ""}|${levelId ?? ""}|${cfg.preset}|${cfg.direction}|${cfg.spillRadius}|${cfg.intensity}|${cfg.softness}|${rect.x},${rect.y},${rect.width},${rect.height}`;
+}
+
+function hasMatchingOutdoorSpillSources(): boolean {
+  if (!_lastOutdoorSpillSig || !canvas?.scene || !canvas.effects?.lightSources || !canvas.dimensions?.sceneRect) return false;
+  const cfg = getSceneOutdoorSpill(canvas.scene);
+  const sig = computeOutdoorSpillSig(canvas.scene, cfg, canvas.dimensions.sceneRect, canvas.level?.id);
+  if (sig !== _lastOutdoorSpillSig) return false;
+  if (!cfg.preset || cfg.preset === "off") return _outdoorSources.length === 0;
+  if (!_outdoorSources.length) return false;
+  for (let i = 0; i < _outdoorSources.length; i++) {
+    const src = _outdoorSources[i];
+    const id = src?.sourceId ?? `${SPILL_PREFIX}${i}`;
+    if (canvas.effects.lightSources.get(id) !== src) return false;
+  }
+  return true;
+}
+
 function rebuildOutdoorSpillSources() {
   clearOutdoorSpillSources();
-  if (!canvas?.ready || !canvas.scene || !canvas.effects?.lightSources || !canvas.dimensions?.sceneRect) return;
+  if (!canvas?.environment || !canvas.scene || !canvas.effects?.lightSources || !canvas.dimensions?.sceneRect) return;
 
   const cfg = getSceneOutdoorSpill(canvas.scene);
-  if (!cfg.preset || cfg.preset === "off") return;
+  const rect = canvas.dimensions.sceneRect;
+  const level = canvas.level;
+  const sig = computeOutdoorSpillSig(canvas.scene, cfg, rect, level?.id);
+  if (!cfg.preset || cfg.preset === "off") {
+    _lastOutdoorSpillSig = sig;
+    return;
+  }
   const preset = OUTDOOR_PRESETS[cfg.preset];
   if (!preset) return;
 
   const LightCls = foundry.canvas?.sources?.PointLightSource;
   if (!LightCls) return;
 
-  const rect = canvas.dimensions.sceneRect;
   const gridSize = canvas.dimensions.size || 100;
   const dimPx = Math.max(gridSize * 2, cfg.spillRadius * gridSize);
   const brightPx = dimPx * preset.brightMul;
   const scale = cfg.intensity / 100;
   const attenuation = clamp(cfg.softness / 100, 0.2, 1.0);
-  const level = canvas.level;
   const elevation = Number.isFinite(level?.elevation?.bottom) ? level.elevation.bottom : 0;
 
   const placements = buildSpillPlacements(rect, cfg.direction);
@@ -797,6 +822,7 @@ function rebuildOutdoorSpillSources() {
       console.warn(`[${MODULE_ID}] Outdoor spill source ${sourceId} failed:`, err);
     }
   }
+  _lastOutdoorSpillSig = sig;
 }
 
 /* ─── GM Token-Eye Preview ─── */
@@ -854,6 +880,21 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
   _savedOutdoor: OutdoorSpillConfig | null = null;
   _committed = false;
   _activeTab = "lights";
+  _previewTimer: any = null;
+  _previewRaf: number | null = null;
+  _pendingPreviewOutdoor = false;
+
+  _cancelPendingPreview() {
+    if (this._previewTimer !== null) {
+      clearTimeout(this._previewTimer);
+      this._previewTimer = null;
+    }
+    if (this._previewRaf !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._previewRaf);
+    }
+    this._previewRaf = null;
+    this._pendingPreviewOutdoor = false;
+  }
 
   constructor(options: any = {}) {
     super(options);
@@ -926,6 +967,7 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
 
   static async _submit(_event: any, form: any, formData: any) {
     const d = formData.object;
+    this._cancelPendingPreview?.();
     this._committed = true;
     _outdoorPreviewOverride = null;
 
@@ -1077,7 +1119,37 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
       refreshLightingAndVision(reinitOutdoor);
     };
 
-    // Sync range <-> number inputs with live preview
+    const schedulePreview = (reinitOutdoor = false) => {
+      if (reinitOutdoor) {
+        this._pendingPreviewOutdoor = true;
+        if (this._previewTimer !== null) clearTimeout(this._previewTimer);
+        this._previewTimer = setTimeout(() => {
+          this._previewTimer = null;
+          const runOutdoor = this._pendingPreviewOutdoor;
+          this._pendingPreviewOutdoor = false;
+          applyPreview(runOutdoor);
+        }, 80);
+        return;
+      }
+      if (this._previewTimer !== null) return;
+      if (typeof requestAnimationFrame !== "function") {
+        applyPreview(false);
+        return;
+      }
+      if (this._previewRaf !== null) return;
+      this._previewRaf = requestAnimationFrame(() => {
+        this._previewRaf = null;
+        applyPreview(false);
+      });
+    };
+
+    const flushPreview = (reinitOutdoor = false) => {
+      const runOutdoor = reinitOutdoor || this._pendingPreviewOutdoor;
+      this._cancelPendingPreview();
+      applyPreview(runOutdoor);
+    };
+
+    // Sync range <-> number inputs with debounced/coalesced live preview
     el.querySelectorAll(".sst-field-pair").forEach((pair: any) => {
       const range = pair.querySelector('input[type="range"]');
       const num = pair.querySelector('input[type="number"]');
@@ -1085,18 +1157,22 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
       const isOutdoor = Boolean(range.name && range.name.startsWith("outdoor"));
       range.addEventListener("input", () => {
         num.value = range.value;
-        applyPreview(isOutdoor);
+        schedulePreview(isOutdoor);
+      });
+      range.addEventListener("change", () => {
+        num.value = range.value;
+        flushPreview(isOutdoor);
       });
       num.addEventListener("input", () => {
         const c = clamp(Number(num.value), Number(range.min), Number(range.max));
         range.value = String(c);
-        applyPreview(isOutdoor);
+        schedulePreview(isOutdoor);
       });
       num.addEventListener("change", () => {
         const c = clamp(Number(num.value), Number(range.min), Number(range.max));
         num.value = String(c);
         range.value = String(c);
-        applyPreview(isOutdoor);
+        flushPreview(isOutdoor);
       });
     });
 
@@ -1108,7 +1184,7 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
           syncDisabled();
           return;
         }
-        applyPreview(isOutdoor);
+        flushPreview(isOutdoor);
       });
     });
 
@@ -1125,6 +1201,7 @@ class ImmersiveVisionConfig extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   _onClose(options: any) {
+    this._cancelPendingPreview();
     if (super._onClose) super._onClose(options);
     if (!this._committed && this._savedCfg) {
       Object.assign(_cfg, this._savedCfg);
@@ -1247,9 +1324,11 @@ Hooks.on("initializeLightSources", () => {
 Hooks.on("canvasReady", () => {
   syncCache();
   attachPostFilter();
-  rebuildOutdoorSpillSources();
-  if (_outdoorSources.length) {
-    canvas.perception?.update({ refreshLightSources: true, refreshLighting: true, refreshVision: true });
+  if (!hasMatchingOutdoorSpillSources()) {
+    rebuildOutdoorSpillSources();
+    if (_outdoorSources.length) {
+      canvas.perception?.update({ refreshLightSources: true, refreshLighting: true, refreshVision: true });
+    }
   }
   updatePostFilterState();
 });

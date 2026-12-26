@@ -934,7 +934,8 @@ function highlightItemSheet(root: any, item: any): void {
   if (!isColorizeOn() || !root || !item) return;
   if (!isTrackableItem(item)) return;
   const rarities = readItemRarities(item);
-  const title = root.querySelector(ITEM_SHEET_TITLE_SELECTOR);
+  const title = root.querySelector(ITEM_SHEET_TITLE_SELECTOR)
+    ?? (root.matches?.(".sheet-header") ? root.querySelector("h1 input[name='name'], input[name='name']") : null);
   if (title) applyRarityStyle(title, rarities);
 }
 
@@ -956,7 +957,7 @@ class TooltipRarityObserver {
     const tipEl = game.tooltip?.element ?? document.getElementById("tooltip");
     if (!tipEl) return;
 
-    this._observer = new MutationObserver(() => this._onMutate(tipEl));
+    this._observer = new MutationObserver((mutations: any[]) => this._onMutate(tipEl, mutations));
     this._observer.observe(tipEl, { childList: true, subtree: true });
   }
 
@@ -967,13 +968,35 @@ class TooltipRarityObserver {
     this._applying = false;
   }
 
-  _onMutate(tipEl: any): void {
+  _onMutate(tipEl: any, mutations?: any[]): void {
     if (this._applying || !isTooltipColorizeOn()) return;
 
     if (!tipEl.childElementCount) {
       this._activeUuid = null;
       return;
     }
+
+    if (Array.isArray(mutations) && mutations.length) {
+      let hasAddedElement = false;
+      for (let i = 0; i < mutations.length && !hasAddedElement; i++) {
+        const added = mutations[i]?.addedNodes;
+        if (!added) continue;
+        for (let j = 0; j < added.length; j++) {
+          if (added[j]?.nodeType === 1) {
+            hasAddedElement = true;
+            break;
+          }
+        }
+      }
+      if (!hasAddedElement) return;
+    }
+
+    const isRichTooltip =
+      Boolean(this._activeUuid)
+      || tipEl.classList?.contains?.("dnd5e-tooltip")
+      || Boolean(tipEl.firstElementChild?.dataset?.uuid)
+      || Boolean(tipEl.firstElementChild?.classList?.contains?.("loading"));
+    if (!isRichTooltip) return;
 
     const loader = tipEl.querySelector("section.loading[data-uuid], .loading[data-uuid]");
     if (loader?.dataset.uuid) {
@@ -1141,7 +1164,7 @@ function registerInventorySettings(): void {
   });
 }
 
-function handleRenderedSheet(app: any, el: any): void {
+function handleRenderedSheet(app: any, el: any, _context?: any, options?: any): void {
   if (!isSupportedSystem() || !isColorizeOn()) return;
   const doc = app?.document ?? app?.actor ?? app?.item ?? app?.object;
   const docName = doc?.documentName;
@@ -1156,8 +1179,28 @@ function handleRenderedSheet(app: any, el: any): void {
   ) {
     return;
   }
-  if (docName === "Actor") highlightActorSheet(root, doc);
-  else highlightItemSheet(root, doc);
+  if (docName === "Item") {
+    highlightItemSheet(root, doc);
+    return;
+  }
+  const parts = Array.isArray(options?.parts) && options.parts.length > 0 && !options?.isFirstRender
+    ? options.parts
+    : null;
+  if (parts) {
+    const partRoots: any[] = [];
+    for (const partId of parts) {
+      if (typeof partId !== "string") continue;
+      const partEl = root.querySelector(`[data-application-part="${partId}"]`);
+      if (partEl) partRoots.push(partEl);
+    }
+    if (partRoots.length) {
+      for (const partRoot of partRoots) {
+        highlightActorSheet(partRoot, doc);
+      }
+      return;
+    }
+  }
+  highlightActorSheet(root, doc);
 }
 
 Hooks.once("init", () => {

@@ -26,6 +26,7 @@ import { bloodZoneModeAt, isBloodZoneWriter } from './zones.mjs';
 import { getTokenBlood, reduceTokenBlood, reduceTokensBloodBatch } from './bloodied.mjs';
 import { clamp, elevOf, settingGet, worldTime, sceneWeatherInfo, inspectFxMasterRegionWeather } from './util.mjs';
 const LIVE_TICK_MS = 3000;
+const RAIN_PERSIST_DEBOUNCE_MS = 18000; // coalesce continuous rain wash flag writes to ~18s (flushed immediately on rain stop / teardown)
 const CLEAR_WEATHER_RECHECK_MS = 12000; // throttle full weather polls when sky is clear (hooks still invalidate immediately)
 const LIVE_MAX_DT_SEC = 10; // cap real-time step after tab sleep / lag spike
 const LIVE_FLOOR_ALPHA_PER_SEC = 0.011; // ~70s for a standard 0.85 splat in normal rain
@@ -161,12 +162,19 @@ export class RainWashEngine {
         this._weatherCache = null;
     }
     _onWeatherChanged() {
+        const wasRaining = Boolean(this._weatherCache?.info?.rain);
         this._invalidateRegions();
         const w = sceneWeatherInfo(canvas?.scene);
         this._weatherCache = canvas?.scene ? { scene: canvas.scene, info: w, at: Date.now() } : null;
         if (!w.rain) {
             this._worldBudgetSec = 0;
             this._lastLiveAt = Date.now();
+            if (wasRaining) {
+                try {
+                    this.getStore?.()?.flush?.();
+                }
+                catch { /* noop */ }
+            }
         }
     }
     /** Cached shelter (`suppressWeather`, `fxmaster.suppressSceneParticles`, `snowZone: none`) and FXMaster local rain regions for the active scene. */
@@ -383,7 +391,7 @@ export class RainWashEngine {
                 store.applyBatch({
                     replace: toReplace.length ? toReplace : null,
                     remove: toRemove.length ? toRemove : null
-                });
+                }, !fullSweep ? { persistDelayMs: RAIN_PERSIST_DEBOUNCE_MS, persistCoalesce: true } : {});
             }
             else {
                 const remIds = [...toReplace.map(s => s.i), ...toRemove];

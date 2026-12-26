@@ -29,7 +29,7 @@ import { introQueue } from './intro-queue.mjs';
 import { effectRegistry } from './registry.mjs';
 import { getActorIntroData, getActorDisplayName, getActorDisplayPortrait, buildPortraitInlineStyle, resolveIntroTarget, getActorPreferredIntroId, getLocalizedCreatureType, stripBracketTranslation } from './utils/actor-intro-data.mjs';
 import { getEffectSettings, getEffectSetting, setEffectSettings, resetEffectSettings } from './utils/effect-settings.mjs';
-import { createIntroOverlay, escapeHtml } from './utils/overlay-utils.mjs';
+import { createIntroOverlay, ensureCutInFonts, escapeHtml } from './utils/overlay-utils.mjs';
 import * as soundSynth from './utils/sound-synth.mjs';
 
 export const introductionEffects: any[] = [];
@@ -285,6 +285,7 @@ export function buildSDKAPI() {
     normalizeExecOptions,
     resolveLocalizableText,
     createIntroOverlay,
+    ensureCutInFonts,
     escapeHtml,
     getDangerLevel,
     getActorCR,

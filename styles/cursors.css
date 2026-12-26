@@ -6,9 +6,8 @@ html.ss-cursor-theme-active label {
   cursor: var(--cursor-default);
 }
 
-html.ss-cursor-theme-active body:active {
-  cursor: var(--cursor-default-down);
-}
+/* Do NOT style `body:active` — `cursor` is inherited, so toggling it on `body`
+   triggers a full-DOM Recalculate Style on every click/drag and fights `.window-header:active`. */
 
 html.ss-cursor-theme-active :is(
   button:not(:disabled),
@@ -44,35 +43,25 @@ html.ss-cursor-theme-active :is(
   cursor: var(--cursor-pointer);
 }
 
+/* Scope `:active` pointer-down only to compact leaf controls, never container attributes like [data-action]/[data-tab]. */
 html.ss-cursor-theme-active :is(
   button:not(:disabled),
-  a,
   a[href],
   a[data-action],
   a[data-tab],
-  [data-action],
-  [data-tab],
   select:not(:disabled),
   summary,
   label[for],
   input[type="checkbox"]:not(:disabled),
   input[type="radio"]:not(:disabled),
-  input[type="range"]:not(:disabled),
   input[type="color"]:not(:disabled),
-  range-picker,
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"],
-  [role="radio"],
-  .clickable,
   .control-icon,
   .scene-control,
   .control-tool,
   .item-control,
   .gv-btn:not(:disabled),
-  .gv-merchant-mode-btn,
-  .gv-merchant-grid-tile,
-  .gv-merchant-row,
-  .gv-slot,
   .ss-cursor-card
 ):active {
   cursor: var(--cursor-pointer-down);
@@ -132,57 +121,44 @@ html.ss-cursor-theme-active :is(
   input[type="password"],
   input[type="email"],
   input[type="url"],
-  textarea,
-  [contenteditable="true"]
+  textarea
 ):active {
   cursor: var(--cursor-text-down);
 }
 
-/* Override inline `style="cursor: ..."` on html, body, DOM widgets, AND `#board` (Dynamic Items, Interactive Tiles, etc.)
-   while preserving Gridventory contextual scene cursors and active blood/snow brushes */
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: pointer" i], [style*="cursor:pointer" i]),
+/* Override inline `style="cursor: ..."` on `#board` (Dynamic Items, Interactive Tiles, etc.)
+   and static non-:active inline overrides on `body` while preserving Gridventory contextual
+   scene cursors and active blood/snow brushes. Never attach `:active` attribute matchers to `body`. */
 html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: pointer" i], [style*="cursor:pointer" i]),
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: pointer" i], [style*="cursor:pointer" i]):not(.ss-blood-brush-active) {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: pointer" i], [style*="cursor:pointer" i]) {
   cursor: var(--cursor-pointer) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):not(.ss-blood-brush-active):active {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: pointer" i], [style*="cursor:pointer" i], [style*="--cursor-pointer" i]):not([style*="--cursor-pointer-down" i]):active {
   cursor: var(--cursor-pointer-down) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]),
 html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]),
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]):not(.ss-blood-brush-active) {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: grab" i], [style*="cursor:grab" i]):not([style*="grabbing" i]) {
   cursor: var(--cursor-grab) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):not(.ss-blood-brush-active):active {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: grab" i], [style*="cursor:grab" i], [style*="--cursor-grab" i]):not([style*="grabbing" i]):not([style*="--cursor-grab-down" i]):active {
   cursor: var(--cursor-grab-down) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]),
 html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]),
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]):not(.ss-blood-brush-active) {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: grabbing" i], [style*="cursor:grabbing" i]) {
   cursor: var(--cursor-grab-down) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: text" i], [style*="cursor:text" i]),
 html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: text" i], [style*="cursor:text" i]),
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: text" i], [style*="cursor:text" i]):not(.ss-blood-brush-active) {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: text" i], [style*="cursor:text" i]) {
   cursor: var(--cursor-text) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):not(.ss-blood-brush-active):active {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: text" i], [style*="cursor:text" i], [style*="--cursor-text" i]):not([style*="--cursor-text-down" i]):active {
   cursor: var(--cursor-text-down) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: default" i], [style*="cursor:default" i]),
 html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: default" i], [style*="cursor:default" i]),
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: default" i], [style*="cursor:default" i]):not(.ss-blood-brush-active) {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: default" i], [style*="cursor:default" i]) {
   cursor: var(--cursor-default) !important;
 }
-html.ss-cursor-theme-active:not(:has(> body.gv-wow-cursor-native)):not(:has(> body.gv-wow-cursor-active)):is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active):is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):active,
-html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) :is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):not(.ss-blood-brush-active):active {
+html.ss-cursor-theme-active body:not(.gv-wow-cursor-native):not(.gv-wow-cursor-active) #board:not(.ss-blood-brush-active):is([style*="cursor: default" i], [style*="cursor:default" i], [style*="--cursor-default" i]):not([style*="--cursor-default-down" i]):active {
   cursor: var(--cursor-default-down) !important;
 }
 

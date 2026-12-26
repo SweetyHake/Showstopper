@@ -84,6 +84,9 @@ class RollStats {
   static _dataRev = 0;
   // Subscribers notified on data revision changes (auto-refreshes open StatsApp).
   static _dataRevSubs = new Set<any>();
+  // Incremental index of persisted/tracked actor UUIDs with statTracker flags
+  // so hot reads avoid scanning every scene & token in the world.
+  static _statCharIdIndex: Set<string> | null = null;
   static _repository = new StatsRepository();
 
   // Instance dedup: prevents counting the same Roll instance twice if a hook
@@ -203,25 +206,31 @@ class RollStats {
   static async _load() {
     this._store = (await this._repository.getSettings()) || {};
     this._rollLog = await this._repository.getLog();
+    let normalized = false;
     if (!this._store.currentDate) {
       this._store.currentDate = this._today();
+      normalized = true;
     }
     if (!this._store.sessionStart) {
       this._store.sessionStart = Date.now();
+      normalized = true;
     }
     if (this._store.lastActivityAt === undefined) {
       this._store.lastActivityAt = null;
+      normalized = true;
     }
     if (this._store.hottestRound === undefined) {
       this._store.hottestRound = null;
+      normalized = true;
     }
     if (this._store.lastCombat === undefined) {
       this._store.lastCombat = null;
+      normalized = true;
     }
     // Rotate on idle timeout (or persist normalized metadata) only on the aggregator GM.
     if (this._isAggregator()) {
       const rotated = await this._maybeRotateByIdle();
-      if (!rotated) await this._saveNow();
+      if (!rotated && normalized) await this._saveNow();
     }
   }
 
@@ -296,7 +305,16 @@ class RollStats {
     return () => this._dataRevSubs.delete(cb);
   }
 
-  static _bumpDataRev() {
+  static _indexCharId(uuid: string | null | undefined) {
+    if (this._statCharIdIndex && uuid) this._statCharIdIndex.add(uuid);
+  }
+
+  static _invalidateCharIdIndex() {
+    this._statCharIdIndex = null;
+  }
+
+  static _bumpDataRev(preserveIndex = false) {
+    if (!preserveIndex) this._invalidateCharIdIndex();
     this._dataRev++;
     for (const cb of this._dataRevSubs) {
       try { cb(this._dataRev); } catch (e) { console.error(`${MODULE_ID} | dataRev subscriber failed:`, e); }
@@ -656,6 +674,7 @@ class RollStats {
       entry = { actor, session: flag.session, lifetime: flag.lifetime };
       this._repository.queueActorData(actor, flag.session, flag.lifetime);
     }
+    this._indexCharId(key);
     this._scheduleFlagFlush();
     return entry;
   }
@@ -1437,8 +1456,9 @@ class RollStats {
       if (weaponItem) this._updateWeaponFlag(weaponItem, weaponPayload);
       if (data.weaponBaseItem) this._updateActorWeaponType(actor, data.weaponBaseItem, weaponPayload);
     }
-    // Data mutated — invalidate StatsApp's aggregation cache
-    this._bumpDataRev();
+    // Data mutated — invalidate StatsApp's aggregation cache without forcing a full scene scan
+    this._indexCharId(actor.uuid);
+    this._bumpDataRev(true);
     // Mutated by reference — bump the pending entry revision so an in-flight
     // network flush does not delete it before the new state is persisted.
     this._repository.touchActorData(actor.uuid);
@@ -4100,8 +4120,15 @@ class RollStats {
 
     Hooks.on('canvasTearDown', () => {
       this._preTokenPos.clear();
+      this._invalidateCharIdIndex();
       this._flushFlags();
     });
+    Hooks.on('canvasReady', () => this._invalidateCharIdIndex());
+    Hooks.on('createActor', () => this._invalidateCharIdIndex());
+    Hooks.on('createToken', () => this._invalidateCharIdIndex());
+    Hooks.on('deleteActor', () => this._invalidateCharIdIndex());
+    Hooks.on('deleteToken', () => this._invalidateCharIdIndex());
+    Hooks.on('deleteScene', () => this._invalidateCharIdIndex());
 
     // Periodic idle-timeout check in addition to startup: sessions idle for at
     // least 6 hours rotate automatically without resetting at midnight.
@@ -4241,10 +4268,10 @@ class RollStats {
     return null;
   }
 
-  static _getAllCharIds() {
-    const ids = new Set(this._repository.pendingActorIds());
+  static _rebuildCharIdIndex() {
+    const idx = new Set<string>();
     for (const actor of game.actors ?? []) {
-      if (actor.getFlag('showstopper', 'statTracker')) ids.add(actor.uuid);
+      if (actor.getFlag('showstopper', 'statTracker')) idx.add(actor.uuid);
     }
     // Unlinked tokens store their flag in token.actorData — inspect it directly
     // without instantiating a synthetic actor, using the canonical synthetic Actor UUID
@@ -4255,12 +4282,22 @@ class RollStats {
         if (token.actorData?.flags?.showstopper?.statTracker) {
           const tokenUuid = token.uuid || `Scene.${scene.id}.Token.${token.id}`;
           const synthUuid = token.actor?.uuid || (token.actorId ? `${tokenUuid}.Actor.${token.actorId}` : tokenUuid);
-          if (!ids.has(synthUuid) && !ids.has(tokenUuid)) {
-            ids.add(synthUuid);
+          if (!idx.has(synthUuid) && !idx.has(tokenUuid)) {
+            idx.add(synthUuid);
           }
         }
       }
     }
+    this._statCharIdIndex = idx;
+    return idx;
+  }
+
+  static _getAllCharIds() {
+    const persisted = this._statCharIdIndex ?? this._rebuildCharIdIndex();
+    const pending = this._repository.pendingActorIds();
+    if (!pending.length) return [...persisted];
+    const ids = new Set<string>(pending);
+    for (const id of persisted) ids.add(id);
     return [...ids];
   }
 

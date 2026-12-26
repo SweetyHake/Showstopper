@@ -84,6 +84,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     #dataTimer = null;
     #searchTimer = null;
     #unsubDataRev = null;
+    #renderedTab = null;
     constructor(charId, options) {
         super(options || {});
         if (charId) {
@@ -1088,30 +1089,40 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         }
         return rows;
     }
-    async _prepareContext(_options) {
-        const allChars = this.#buildCharList();
-        const view = this.#filterAndSortChars(allChars);
-        if (view.length && (!this.selectedCharId || !view.some(c => c.id === this.selectedCharId))) {
-            this.selectedCharId = view[0].id;
+    async _prepareContext(options) {
+        const onlyActiveTab = Boolean(this.element || options?.parts || options?.isFirstRender);
+        const needOverview = !onlyActiveTab || this.activeTab === 'overview';
+        const needCharacters = !onlyActiveTab || this.activeTab === 'characters';
+        const needLog = !onlyActiveTab || this.activeTab === 'log';
+        const logRows = needLog ? this.#buildRollLogRows() : [];
+        const needChars = needOverview || needCharacters || !RollStats._rollLog.length;
+        const allChars = needChars ? this.#buildCharList() : [];
+        const view = (needOverview || needCharacters) ? this.#filterAndSortChars(allChars) : [];
+        if (needCharacters) {
+            if (view.length && (!this.selectedCharId || !view.some(c => c.id === this.selectedCharId))) {
+                this.selectedCharId = view[0].id;
+            }
+            else if (!view.length) {
+                this.selectedCharId = null;
+            }
         }
-        else if (!view.length) {
-            this.selectedCharId = null;
-        }
-        const selectedEntry = view.find(c => c.id === this.selectedCharId) || null;
-        const characterList = view.map(c => {
-            const dealt = this.#fmtStat(c.dmgDealt).text;
-            const dmgSuffix = t('showstopper.Stats.DamageUnits', 'dmg');
-            return {
-                id: c.id,
-                name: c.name,
-                portrait: c.portrait,
-                isPC: c.isPC,
-                selected: c.id === this.selectedCharId,
-                metaLine: c.dmgDealt > 0
-                    ? `${dealt} ${dmgSuffix} · ${this.#fmtExact(c.atkTotal)} ${t('DND5E.AttackPl').toLowerCase()}`
-                    : `${this.#fmtExact(c.atkTotal)} ${t('DND5E.AttackPl').toLowerCase()}`
-            };
-        });
+        const selectedEntry = needCharacters ? (view.find(c => c.id === this.selectedCharId) || null) : null;
+        const characterList = needCharacters
+            ? view.map(c => {
+                const dealt = this.#fmtStat(c.dmgDealt).text;
+                const dmgSuffix = t('showstopper.Stats.DamageUnits', 'dmg');
+                return {
+                    id: c.id,
+                    name: c.name,
+                    portrait: c.portrait,
+                    isPC: c.isPC,
+                    selected: c.id === this.selectedCharId,
+                    metaLine: c.dmgDealt > 0
+                        ? `${dealt} ${dmgSuffix} · ${this.#fmtExact(c.atkTotal)} ${t('DND5E.AttackPl').toLowerCase()}`
+                        : `${this.#fmtExact(c.atkTotal)} ${t('DND5E.AttackPl').toLowerCase()}`
+                };
+            })
+            : [];
         const partyFilter = RollStats.getPartyFilterMode();
         const partyFilterOptions = [
             { value: 'auto', label: t('showstopper.Stats.PartyFilter.Auto'), selected: partyFilter === 'auto' },
@@ -1119,6 +1130,7 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
             { value: 'assignedOnly', label: t('showstopper.Stats.PartyFilter.AssignedOnly'), selected: partyFilter === 'assignedOnly' },
             { value: 'allOwned', label: t('showstopper.Stats.PartyFilter.AllOwned'), selected: partyFilter === 'allOwned' }
         ];
+        this.#renderedTab = onlyActiveTab ? this.activeTab : 'all';
         return {
             isGM: Boolean(game.user?.isGM),
             statsEnabled: Boolean(game.settings.get(MODULE_ID, 'statsEnabled')),
@@ -1132,12 +1144,12 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
             isTabCharacters: this.activeTab === 'characters',
             isTabLog: this.activeTab === 'log',
             hasAnyStats: allChars.length > 0 || RollStats._rollLog.length > 0,
-            summaryCards: this.#buildSummaryCards(view),
-            overviewCols: this.#buildOverviewCols(),
-            overviewRows: this.#buildOverviewRows(view),
+            summaryCards: needOverview ? this.#buildSummaryCards(view) : [],
+            overviewCols: needOverview ? this.#buildOverviewCols() : [],
+            overviewRows: needOverview ? this.#buildOverviewRows(view) : [],
             characterList,
-            detail: this.#buildDetailContext(selectedEntry),
-            logRows: this.#buildRollLogRows()
+            detail: needCharacters ? this.#buildDetailContext(selectedEntry) : null,
+            logRows
         };
     }
     _onRender(_context, options) {
@@ -1217,6 +1229,9 @@ class StatsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         root.querySelectorAll('.ss-st-panel[role="tabpanel"]').forEach(panel => {
             panel.hidden = panel.dataset.tabPanel !== tabId;
         });
+        if (this.#renderedTab !== 'all' && this.#renderedTab !== tabId) {
+            this.render({ parts: ['body'] });
+        }
     }
     clearSearch() {
         if (this.#searchTimer) {

@@ -716,19 +716,19 @@ let _corePreloadScheduled = false;
  * Non-blocking background preload of PSFX audio files into the WebAudio
  * decode cache (eliminates cold-cache 40-180ms decode latency on first trigger).
  */
-export function preloadPsfxKeys(keys: readonly PsfxKey[] = CORE_PRELOAD_KEYS): void {
+export function preloadPsfxKeys(keys: readonly PsfxKey[] = CORE_PRELOAD_KEYS, maxVariantsPerKey = 2): void {
   if (typeof (globalThis as any).fetch !== 'function') return;
   const audioCtx = getWebAudioContext();
   if (!audioCtx || typeof audioCtx.decodeAudioData !== 'function') return;
 
   const urls: string[] = [];
   const seen = new Set<string>();
-  const MAX_VARIANTS_PER_KEY = 6;
+  const variantCap = Math.max(1, Math.min(6, Math.floor(Number(maxVariantsPerKey) || 2)));
   for (const k of keys) {
     const resolved = resolvePsfxKey(k);
     if (!resolved || _preloadedKeys.has(resolved)) continue;
     _preloadedKeys.add(resolved);
-    const variants = resolveAllPsfxFileUrls(resolved).slice(0, MAX_VARIANTS_PER_KEY);
+    const variants = resolveAllPsfxFileUrls(resolved).slice(0, variantCap);
     for (const rawUrl of variants) {
       const fetchUrl = resolveFetchUrl(rawUrl);
       if (fetchUrl && !seen.has(fetchUrl) && !_bufferCache.has(fetchUrl) && !_failedUrls.has(fetchUrl)) {

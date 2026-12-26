@@ -394,8 +394,9 @@ function warmupSceneRings() {
     }
     catch { /* noop */ }
 }
-function warmupStaticAssetsAndSounds() {
-    // 1. ring-blank.png used by ringOnly aftermath finishers
+function warmupStaticAssets() {
+    // ring-blank.png used by ringOnly aftermath finishers (custom finisher sounds are
+    // preloaded on-demand in warmupForFinisherRun during playLeadIn)
     if (!_ringBlankLoaded) {
         _ringBlankLoaded = true;
         try {
@@ -408,28 +409,12 @@ function warmupStaticAssetsAndSounds() {
             _ringBlankLoaded = false;
         }
     }
-    // 2. Any custom soundPath configured on registered finishers
-    try {
-        const preloadSound = globalThis.foundry?.audio?.AudioHelper?.preloadSound;
-        if (typeof preloadSound === 'function') {
-            const finishers = effectRegistry.getByCategory('finishers');
-            for (const f of finishers) {
-                const p = f?.getSoundPath?.();
-                if (typeof p === 'string' && p && !_preloadedSounds.has(p)) {
-                    _preloadedSounds.add(p);
-                    void Promise.resolve(preloadSound.call(globalThis.foundry.audio.AudioHelper, p))
-                        .catch(() => { _preloadedSounds.delete(p); });
-                }
-            }
-        }
-    }
-    catch { /* noop */ }
 }
 function warmupAllMedia() {
-    // 1. PSFX audio decode cache (non-blocking batched WebAudio decode)
+    // 1. PSFX audio decode cache (non-blocking batched WebAudio decode, capped per key)
     if (_registeredPsfx.length) {
         try {
-            preloadPsfxKeys(_registeredPsfx);
+            preloadPsfxKeys(_registeredPsfx, 2);
         }
         catch { /* noop */ }
     }
@@ -454,12 +439,10 @@ function warmupAllMedia() {
  * (used by `showstopper-plus` and third-party finisher packs).
  */
 export function registerFinisherWarmup(opts = {}) {
-    let addedMedia = false;
     if (Array.isArray(opts.jb2a)) {
         for (const p of opts.jb2a) {
             if (typeof p === 'string' && p && !_registeredJb2a.has(p)) {
                 _registeredJb2a.add(p);
-                addedMedia = true;
             }
         }
     }
@@ -469,7 +452,6 @@ export function registerFinisherWarmup(opts = {}) {
             if (sig && !_registeredPsfxSig.has(sig)) {
                 _registeredPsfxSig.add(sig);
                 _registeredPsfx.push(k);
-                addedMedia = true;
             }
         }
     }
@@ -481,23 +463,22 @@ export function registerFinisherWarmup(opts = {}) {
             }
         }
     }
-    // If the canvas is already live when a pack registers late, schedule warm-up cleanly
-    if (isBrowserEnv() && globalThis.canvas?.ready) {
-        scheduleIdle(() => {
-            runCustomWarmups();
-            if (addedMedia)
-                warmupAllMedia();
-        }, 300, 1500);
+    // Only run lightweight procedural custom warmups on late registration; heavy JB2A/PSFX
+    // media is preloaded lazily per-finisher inside warmupForFinisherRun() during playLeadIn().
+    if (isBrowserEnv() && globalThis.canvas?.ready && _customWarmups.length) {
+        scheduleIdle(() => runCustomWarmups(), 300, 1500);
     }
 }
 /**
- * Schedules the full multi-stage finisher warm-up pipeline (safe to call repeatedly;
- * already-warmed shaders, textures, audio buffers, and media URLs are skipped).
+ * Schedules the lightweight GPU/audio finisher warm-up pipeline on `canvasReady`
+ * (safe to call repeatedly; already-warmed shaders, textures, and IRs are skipped).
+ * Heavy JB2A/PSFX media preload only runs when explicitly requested via `{ immediate: true }`;
+ * normal playback warms each finisher's own clips on-demand in `warmupForFinisherRun()`.
  */
 export function warmupFinisherPipeline({ immediate = false } = {}) {
     if (!isBrowserEnv())
         return;
-    // Stage 1: GPU shaders, procedural textures, blood particles, DOM cinema chrome, WebAudio IR
+    // Stage 1: GPU shaders, procedural textures, blood particles, WebAudio IR, ring-blank
     const stage1 = () => {
         warmupGpuShadersAndTextures();
         try {
@@ -506,7 +487,7 @@ export function warmupFinisherPipeline({ immediate = false } = {}) {
         catch { /* noop */ }
         warmupFinisherAudio();
         runCustomWarmups();
-        warmupStaticAssetsAndSounds();
+        warmupStaticAssets();
     };
     if (immediate) {
         stage1();
@@ -515,8 +496,6 @@ export function warmupFinisherPipeline({ immediate = false } = {}) {
         return;
     }
     scheduleIdle(stage1, 220, 1200);
-    scheduleIdle(() => warmupSceneRings(), 650, 1800);
-    scheduleIdle(() => warmupAllMedia(), 1050, 2200);
 }
 /**
  * Priority warm-up invoked right as a finisher begins (before `playLeadIn()` glides the
@@ -550,6 +529,13 @@ export function warmupForFinisherRun(effectClass, token = null, attacker = null)
     }
     catch { /* noop */ }
     if (hasSequencer()) {
+        const ownPsfx = Array.isArray(effectClass?.warmupPsfx) ? effectClass.warmupPsfx : null;
+        if (ownPsfx?.length) {
+            try {
+                preloadPsfxKeys(ownPsfx, 2);
+            }
+            catch { /* noop */ }
+        }
         const ownPaths = collectEffectSequencerPaths(effectClass);
         if (ownPaths.length) {
             const urls = resolveJb2aUrls(ownPaths, MAX_JB2A_FILES_PER_KEY);
@@ -585,11 +571,6 @@ export function getFinisherWarmupStatus() {
 if (isBrowserEnv() && typeof Hooks !== 'undefined') {
     Hooks.on('canvasReady', () => {
         warmupFinisherPipeline();
-    });
-    Hooks.once('sequencerReady', () => {
-        if (globalThis.canvas?.ready) {
-            scheduleIdle(() => warmupAllMedia(), 900, 2000);
-        }
     });
     Hooks.on('canvasTearDown', () => {
         cancelScheduledWarmup();

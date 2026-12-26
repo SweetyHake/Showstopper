@@ -23,7 +23,7 @@ import { hpPaths } from './vitals.mjs';
 import { WARP_FLOATS, getTextureVideoElement, sampleVideoMotionWarp } from './video-motion.mjs';
 const STAMP_POOL_COUNT = 20;
 const STAMP_DIM = 448;
-const COAT_DIM = 768;
+const COAT_DIM = 512;
 const COAT_CACHE_LIMIT = 36;
 const TRANSITION_RATE_PER_SEC = 2.5; // full 0→1 splat reveal in 400 ms
 const WASH_RATE_PER_SEC = 1.4; // smooth 1→0 water wash in ~700 ms
@@ -295,47 +295,88 @@ const BODY_ANCHORS = [
     [0.22, 0.14], // right arm / flank
     [0.00, 0.24] // lower torso / hem
 ];
-function bakeTripletMemberCanvas(placements, stamps) {
-    if (!_stageScratchCanvas)
+function bakePackedRgbaCoatTexture(placements, stamps) {
+    if (!_stageScratchCanvas || _stageScratchCanvas.width !== COAT_DIM || _stageScratchCanvas.height !== COAT_DIM) {
         _stageScratchCanvas = createCanvas2D(COAT_DIM, COAT_DIM);
-    const outCv = createCanvas2D(COAT_DIM, COAT_DIM);
-    const outCtx = outCv.getContext('2d');
-    const scrCtx = _stageScratchCanvas.getContext('2d');
-    if (!outCtx || !scrCtx)
-        return outCv;
-    outCtx.globalCompositeOperation = 'source-over';
-    outCtx.fillStyle = '#000000';
-    outCtx.fillRect(0, 0, COAT_DIM, COAT_DIM);
-    const channelHex = ['#ff0000', '#00ff00', '#0000ff'];
-    for (let ch = 0; ch < 3; ch++) {
-        const p = placements[ch];
-        if (!p)
-            continue;
-        scrCtx.globalCompositeOperation = 'source-over';
-        scrCtx.clearRect(0, 0, COAT_DIM, COAT_DIM);
-        scrCtx.save();
-        scrCtx.translate(p.px, p.py);
-        scrCtx.rotate(p.rot);
-        scrCtx.scale(p.sc * p.mirror, p.sc);
-        scrCtx.globalAlpha = 1;
-        scrCtx.drawImage(stamps[p.stampIdx], -STAMP_DIM * 0.5, -STAMP_DIM * 0.5);
-        scrCtx.restore();
-        scrCtx.globalCompositeOperation = 'source-in';
-        scrCtx.fillStyle = channelHex[ch];
-        scrCtx.fillRect(0, 0, COAT_DIM, COAT_DIM);
-        outCtx.globalCompositeOperation = 'lighter';
-        outCtx.drawImage(_stageScratchCanvas, 0, 0);
     }
-    outCtx.globalCompositeOperation = 'source-over';
-    return outCv;
+    const scrCtx = _stageScratchCanvas.getContext('2d', { willReadFrequently: true }) || _stageScratchCanvas.getContext('2d');
+    const canUseBufferTex = Boolean(scrCtx
+        && typeof scrCtx.getImageData === 'function'
+        && typeof PIXI?.Texture?.fromBuffer === 'function');
+    if (canUseBufferTex) {
+        const pixelCount = COAT_DIM * COAT_DIM;
+        const packed = new Uint8Array(pixelCount * 4);
+        for (let ch = 0; ch < 4; ch++) {
+            const p = placements[ch];
+            if (!p)
+                continue;
+            scrCtx.globalCompositeOperation = 'source-over';
+            scrCtx.clearRect(0, 0, COAT_DIM, COAT_DIM);
+            scrCtx.save();
+            scrCtx.translate(p.px, p.py);
+            scrCtx.rotate(p.rot);
+            scrCtx.scale(p.sc * p.mirror, p.sc);
+            scrCtx.globalAlpha = 1;
+            scrCtx.drawImage(stamps[p.stampIdx], -STAMP_DIM * 0.5, -STAMP_DIM * 0.5);
+            scrCtx.restore();
+            const src = scrCtx.getImageData(0, 0, COAT_DIM, COAT_DIM).data;
+            for (let i = 0; i < src.length; i += 4) {
+                const a = src[i + 3];
+                if (a)
+                    packed[i + ch] = a;
+            }
+        }
+        // NO_PREMULTIPLIED_ALPHA (0) is mandatory so channel A (4th splat) never zeroes R/G/B during WebGL upload.
+        // Explicit LINEAR scaleMode prevents PixiJS v7 `BaseTexture.fromBuffer` from defaulting to NEAREST (blocky splats).
+        const alphaMode = PIXI.ALPHA_MODES?.NO_PREMULTIPLIED_ALPHA ?? 0;
+        const scaleMode = PIXI.SCALE_MODES?.LINEAR ?? 1;
+        return PIXI.Texture.fromBuffer(packed, COAT_DIM, COAT_DIM, { alphaMode, scaleMode });
+    }
+    // Headless / FakeCanvas test fallback (e.g. `_smoke.mjs` without `PIXI.Texture.fromBuffer`)
+    const outCv = createCanvas2D(COAT_DIM, COAT_DIM);
+    return PIXI.Texture.from(outCv);
 }
-function acquireWoundCoatTriplet(seedKey, focusSpan = 1) {
+function _destroyCoatEntry(entry) {
+    if (!entry)
+        return;
+    try {
+        entry.coat0?.destroy?.(true);
+    }
+    catch { /* noop */ }
+    try {
+        entry.coat1?.destroy?.(true);
+    }
+    catch { /* noop */ }
+}
+function _evictUnusedCoats(evictAllUnused = false) {
+    if (!_coatTripletCache.size)
+        return;
+    for (const [key, entry] of [..._coatTripletCache.entries()]) {
+        if (!evictAllUnused && _coatTripletCache.size <= COAT_CACHE_LIMIT)
+            break;
+        if (entry.refs > 0)
+            continue;
+        _coatTripletCache.delete(key);
+        _destroyCoatEntry(entry);
+    }
+}
+function releaseWoundCoatTriplet(entry) {
+    if (!entry)
+        return;
+    entry.refs = Math.max(0, (entry.refs || 0) - 1);
+    if (_coatTripletCache.size > COAT_CACHE_LIMIT) {
+        _evictUnusedCoats(false);
+    }
+}
+function acquireWoundCoatTriplet(seedKey, focusSpan = 1, retain = false) {
     const quantSpan = Math.round(Math.max(0.52, Math.min(1.0, focusSpan)) * 20) / 20;
     const cacheKey = `${String(seedKey || 'default')}@${quantSpan.toFixed(2)}`;
     const hit = _coatTripletCache.get(cacheKey);
-    if (hit && hit.coat0?.valid !== false && hit.coat1?.valid !== false && hit.coat2?.valid !== false) {
+    if (hit && hit.coat0?.valid !== false && hit.coat1?.valid !== false) {
         _coatTripletCache.delete(cacheKey);
         _coatTripletCache.set(cacheKey, hit);
+        if (retain)
+            hit.refs++;
         return hit;
     }
     const stamps = ensureStampPool();
@@ -377,33 +418,15 @@ function acquireWoundCoatTriplet(seedKey, focusSpan = 1) {
             mirror: rng.sign()
         });
     }
-    const cv0 = bakeTripletMemberCanvas([list[0], list[1], list[2]], stamps);
-    const cv1 = bakeTripletMemberCanvas([list[3], list[4], list[5]], stamps);
-    const cv2 = bakeTripletMemberCanvas([list[6], list[7], null], stamps);
     const triplet = {
-        coat0: PIXI.Texture.from(cv0),
-        coat1: PIXI.Texture.from(cv1),
-        coat2: PIXI.Texture.from(cv2)
+        key: cacheKey,
+        coat0: bakePackedRgbaCoatTexture([list[0], list[1], list[2], list[3]], stamps),
+        coat1: bakePackedRgbaCoatTexture([list[4], list[5], list[6], list[7]], stamps),
+        refs: retain ? 1 : 0
     };
     _coatTripletCache.set(cacheKey, triplet);
-    while (_coatTripletCache.size > COAT_CACHE_LIMIT) {
-        const oldestKey = _coatTripletCache.keys().next().value;
-        if (oldestKey === undefined)
-            break;
-        const evicted = _coatTripletCache.get(oldestKey);
-        _coatTripletCache.delete(oldestKey);
-        try {
-            evicted?.coat0?.destroy?.(true);
-        }
-        catch { /* noop */ }
-        try {
-            evicted?.coat1?.destroy?.(true);
-        }
-        catch { /* noop */ }
-        try {
-            evicted?.coat2?.destroy?.(true);
-        }
-        catch { /* noop */ }
+    if (_coatTripletCache.size > COAT_CACHE_LIMIT) {
+        _evictUnusedCoats(false);
     }
     return triplet;
 }
@@ -429,7 +452,6 @@ uniform mat3 uMapMatrix;
 uniform vec4 uClipRect;
 uniform sampler2D uCoat0;
 uniform sampler2D uCoat1;
-uniform sampler2D uCoat2;
 uniform vec3 uPigment;
 uniform float uCoatOpacity;
 uniform float uSeverity;
@@ -462,27 +484,23 @@ void main() {
 
   vec4 portrait = texture2D(uSampler, clamp(vTextureCoord, inputClamp.xy, inputClamp.zw));
   vec2 uv = clamp(mapUv - warpShift, 0.0, 1.0);
-  vec3 c0 = texture2D(uCoat0, uv).rgb;
-  vec3 c1 = texture2D(uCoat1, uv).rgb;
-  vec2 c2 = texture2D(uCoat2, uv).rg;
+  vec4 c0 = texture2D(uCoat0, uv);
+  vec4 c1 = texture2D(uCoat1, uv);
 
   // Crisp anti-aliased cutoff along the token art silhouette (~0.73 threshold)
   float silhouette = smoothstep(0.65, 0.80, portrait.a) * inside;
 
   // Sequential reveal of all 8 independent spatters one by one (0..7)
   float scaled = uSeverity * 8.0;
-  vec3 w0 = clamp(scaled - vec3(0.0, 1.0, 2.0), 0.0, 1.0);
-  vec3 w1 = clamp(scaled - vec3(3.0, 4.0, 5.0), 0.0, 1.0);
-  vec2 w2 = clamp(scaled - vec2(6.0, 7.0), 0.0, 1.0);
+  vec4 w0 = clamp(scaled - vec4(0.0, 1.0, 2.0, 3.0), 0.0, 1.0);
+  vec4 w1 = clamp(scaled - vec4(4.0, 5.0, 6.0, 7.0), 0.0, 1.0);
 
   // Porter-Duff (source-over) compositing of 8 spatters: 100% crisp edge + overlap buildup
-  vec3 a0 = c0 * w0 * uCoatOpacity;
-  vec3 a1 = c1 * w1 * uCoatOpacity;
-  vec2 a2 = c2 * w2 * uCoatOpacity;
+  vec4 a0 = c0 * w0 * uCoatOpacity;
+  vec4 a1 = c1 * w1 * uCoatOpacity;
 
-  float rem = (1.0 - a0.r) * (1.0 - a0.g) * (1.0 - a0.b)
-            * (1.0 - a1.r) * (1.0 - a1.g) * (1.0 - a1.b)
-            * (1.0 - a2.r) * (1.0 - a2.g);
+  float rem = (1.0 - a0.r) * (1.0 - a0.g) * (1.0 - a0.b) * (1.0 - a0.a)
+            * (1.0 - a1.r) * (1.0 - a1.g) * (1.0 - a1.b) * (1.0 - a1.a);
   float coatAlpha = (1.0 - rem) * silhouette;
 
   // Arterial shading driven by portrait luminance: darker over lineart and shadows,
@@ -492,9 +510,7 @@ void main() {
   float relief = mix(0.46, 1.06, smoothstep(0.02, 0.86, luma));
 
   // Coagulated darkening where multiple spatters overlap
-  float stackHits = (c0.r * w0.r + c0.g * w0.g + c0.b * w0.b)
-                  + (c1.r * w1.r + c1.g * w1.g + c1.b * w1.b)
-                  + (c2.r * w2.r + c2.g * w2.g);
+  float stackHits = dot(c0, w0) + dot(c1, w1);
   float stackShade = mix(1.0, 0.80, clamp((stackHits - 1.0) * 0.45, 0.0, 1.0));
 
   vec3 outRgb = clamp(uPigment * (relief * stackShade), 0.0, 1.0);
@@ -517,7 +533,6 @@ function getWoundCoatFilterClass() {
                 uClipRect: new Float32Array([0, 0, 1, 1]),
                 uCoat0: triplet.coat0,
                 uCoat1: triplet.coat1,
-                uCoat2: triplet.coat2,
                 uPigment: new Float32Array([0.66, 0.06, 0.09]),
                 uCoatOpacity: DEFAULT_BLOOD_OPACITY,
                 uSeverity: 0,
@@ -592,7 +607,8 @@ class WoundCoatSprite extends PIXI.Sprite {
         const span = computeTokenFocusSpan(token);
         this.activeSeedId = seedId;
         this.activeSpanKey = Math.round(span * 20);
-        const triplet = acquireWoundCoatTriplet(seedId, span);
+        const triplet = acquireWoundCoatTriplet(seedId, span, true);
+        this._coatEntry = triplet;
         const FilterCls = getWoundCoatFilterClass();
         this.coatFilter = new FilterCls(this, triplet);
         this.filters = [this.coatFilter];
@@ -747,12 +763,17 @@ class WoundCoatSprite extends PIXI.Sprite {
         if ((spanKey !== this.activeSpanKey || targetSeed !== this.activeSeedId) && this.coatFilter?.uniforms) {
             this.activeSpanKey = spanKey;
             this.activeSeedId = targetSeed;
-            const triplet = acquireWoundCoatTriplet(targetSeed, span);
+            const prevEntry = this._coatEntry;
+            const triplet = acquireWoundCoatTriplet(targetSeed, span, true);
+            this._coatEntry = triplet;
             this.coatFilter.uniforms.uCoat0 = triplet.coat0;
             this.coatFilter.uniforms.uCoat1 = triplet.coat1;
-            this.coatFilter.uniforms.uCoat2 = triplet.coat2;
+            if (prevEntry)
+                releaseWoundCoatTriplet(prevEntry);
         }
-        const ringScaleAdj = (token.hasDynamicRing && Number(token.ring?.textureScaleAdjustment)) || 1;
+        const PBSS = foundry?.canvas?.rendering?.shaders?.PrimaryBaseSamplerShader;
+        const ringShaderActive = Boolean(token.hasDynamicRing && (!PBSS || mesh.shader?.constructor !== PBSS));
+        const ringScaleAdj = (ringShaderActive && Number(token.ring?.textureScaleAdjustment)) || 1;
         const origW = Number(artTex.orig?.width || artTex.width) || 1;
         const origH = Number(artTex.orig?.height || artTex.height) || 1;
         const ax = Number(mesh.anchor?.x ?? 0.5);
@@ -833,6 +854,10 @@ class WoundCoatSprite extends PIXI.Sprite {
             }
             catch { /* noop */ }
             this.coatFilter = null;
+        }
+        if (this._coatEntry) {
+            releaseWoundCoatTriplet(this._coatEntry);
+            this._coatEntry = null;
         }
         this.filters = null;
         this.tokenRef = null;
@@ -1691,4 +1716,6 @@ export function teardownBloodied() {
             _activeCoats.delete(token);
         }
     }
+    _evictUnusedCoats(true);
+    _stageScratchCanvas = null;
 }

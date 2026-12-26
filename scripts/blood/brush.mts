@@ -1197,29 +1197,66 @@ export class BloodBrush {
           if ((st.lv ?? 1) < snowLv) existingSnow.push(st);
         }
         if (existingSnow.length) {
+          const replacePrevMap = (this._stroke.replacePrevMap ??= new Map());
           const pendingReplace = (this._stroke.pendingReplaceMap ??= new Map());
           const pendingRemove = (this._stroke.pendingRemoveSet ??= new Set());
+          // Check highest blood ID (including bloody footprints) near this brush stamp on the same elevation/level:
+          // promote IN-PLACE (same ID) when no newer blood sits on top; only mint a fresh ID when
+          // newer blood (`blood.i > st.i`) must be buried beneath the promoted snow!
+          let maxNearBloodId = 0;
+          for (let i = 0; i < brushNear.length; i++) {
+            const nb = brushNear[i];
+            if (!nb || (Number(nb.m) || 0) !== 0) continue;
+            if (!stainMatchesLevel(nb, activeLvl) || !elevationMatches(nb.e, surf.e)) continue;
+            if (nb.i > maxNearBloodId) maxNearBloodId = nb.i;
+          }
+          const rNext = [];
           const rKill = [];
           for (const st of existingSnow) {
             promotedSet.add(st.i);
-            if (!removedMap.has(st.i)) removedMap.set(st.i, st);
-            pendingReplace.delete(st.i);
-            pendingRemove.add(st.i);
-            rKill.push(st.i);
-            const { d: _d, f: _f, g: _g, i: _oldId, ...rest } = st;
             const promotedS = st.t === STAIN.DROPLETS ? Math.min(st.s, p.size * 0.96) : st.s;
-            const nextSt = store.createStain({ ...rest, s: promotedS, t: STAIN.SPLAT, lv: snowLv });
-            promotedSet.add(nextSt.i);
-            this._stroke.defs.push(nextSt);
+            if (maxNearBloodId > st.i) {
+              if (!removedMap.has(st.i)) removedMap.set(st.i, st);
+              replacePrevMap.delete(st.i);
+              pendingReplace.delete(st.i);
+              pendingRemove.add(st.i);
+              rKill.push(st.i);
+              const { d: _d, f: _f, g: _g, i: _oldId, ...rest } = st;
+              const nextSt = store.createStain({ ...rest, s: promotedS, t: STAIN.SPLAT, lv: snowLv });
+              promotedSet.add(nextSt.i);
+              this._stroke.defs.push(nextSt);
+            } else {
+              if (!replacePrevMap.has(st.i)) replacePrevMap.set(st.i, st);
+              const { d: _d, f: _f, g: _g, ...rest } = st;
+              const nextSt = { ...rest, s: promotedS, t: STAIN.SPLAT, lv: snowLv };
+              pendingReplace.set(st.i, nextSt);
+              rNext.push(nextSt);
+            }
           }
           if (this._stroke._batching) {
-            const bRem = (this._stroke._batchRemove ??= new Set());
-            const bRep = this._stroke._batchReplace;
-            for (const id of rKill) { bRem.add(id); bRep?.delete(id); }
+            if (rNext.length) {
+              const bRep = (this._stroke._batchReplace ??= new Map());
+              for (const s of rNext) bRep.set(s.i, s);
+            }
+            if (rKill.length) {
+              const bRem = (this._stroke._batchRemove ??= new Set());
+              const bRep = this._stroke._batchReplace;
+              for (const id of rKill) { bRem.add(id); bRep?.delete(id); }
+            }
           } else if (typeof store.applyBatch === 'function') {
-            store.applyBatch({ remove: rKill }, { broadcast: false, persist: false });
+            store.applyBatch(
+              {
+                replace: rNext.length ? rNext : null,
+                remove: rKill.length ? rKill : null
+              },
+              { broadcast: false, persist: false }
+            );
           } else {
-            store.remove(rKill, { broadcast: false, persist: false });
+            if (rKill.length) store.remove(rKill, { broadcast: false, persist: false });
+            if (rNext.length) {
+              store.remove(rNext.map(s => s.i), { broadcast: false, persist: false });
+              store.add(rNext, { broadcast: false, persist: false });
+            }
           }
         }
       }

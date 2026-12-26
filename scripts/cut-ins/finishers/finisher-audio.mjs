@@ -58,11 +58,17 @@ export function stopAllFinisherSounds() {
         stopLocalPsfxByTag('finisher');
     }
     catch { /* noop */ }
+    const mutedContexts = new Set();
     for (const v of [..._voices]) {
         clearTimeout(v.timer);
         _voices.delete(v);
         try {
-            const t = v.master.context.currentTime;
+            const c = v.master.context;
+            const t = c.currentTime;
+            if (c && !mutedContexts.has(c)) {
+                mutedContexts.add(c);
+                muteSharedReverbBuses(c, t);
+            }
             v.master.gain.cancelScheduledValues(t);
             v.master.gain.setValueAtTime(v.master.gain.value, t);
             v.master.gain.linearRampToValueAtTime(0.0001, t + 0.08);
@@ -74,10 +80,24 @@ export function stopAllFinisherSounds() {
             }
             // Graph is no longer needed: disconnect master AFTER the brief fade-out
             // (otherwise the gain ramp never gets to play); ignore disconnect errors
-            setTimeout(() => { try {
-                v.master.disconnect();
-            }
-            catch { /* noop */ } }, 200);
+            setTimeout(() => {
+                try {
+                    v.master._ssTeardown?.();
+                }
+                catch { /* noop */ }
+                try {
+                    v.master.disconnect();
+                }
+                catch { /* noop */ }
+            }, 200);
+        }
+        catch { /* noop */ }
+    }
+    // Also retire any lingering reverb tail even when `_voices` is already empty
+    // (e.g. dry voices finished just before skip / canvasTearDown while the 1.8s IR tail rings)
+    if (_lastReverbCtx && !mutedContexts.has(_lastReverbCtx) && _lastReverbCtx.state !== 'closed') {
+        try {
+            muteSharedReverbBuses(_lastReverbCtx, _lastReverbCtx.currentTime);
         }
         catch { /* noop */ }
     }
@@ -91,6 +111,10 @@ function registerVoice(master, stoppables, hardEndSec) {
     v.timer = setTimeout(() => {
         _voices.delete(v);
         try {
+            master?._ssTeardown?.();
+        }
+        catch { /* noop */ }
+        try {
             master?.disconnect?.();
         }
         catch { /* noop */ }
@@ -101,7 +125,11 @@ function registerVoice(master, stoppables, hardEndSec) {
 // of ConvolverNodes; generating stereo 1.8–3.6s (~0.3–0.6 MB) + hundreds of thousands
 // of Math.random() calls on EVERY finisher sound causes unnecessary churn during chains
 const _impulseCache = new Map();
-function reverb(c, duration = 1.8, decay = 2.5) {
+// Shared send-ConvolverNode cache per (AudioContext, irKey): avoids allocating and
+// partitioning a 1.8s stereo FFT ConvolverNode on every scaffold() / playFinisherBeat() call.
+const _sharedReverbBuses = new WeakMap();
+let _lastReverbCtx = null;
+function getImpulseBuffer(c, duration = 1.8, decay = 2.5) {
     const rate = c.sampleRate;
     const key = `${duration}|${decay}|${rate}`;
     let impulse = _impulseCache.get(key);
@@ -116,6 +144,68 @@ function reverb(c, duration = 1.8, decay = 2.5) {
         }
         _impulseCache.set(key, impulse);
     }
+    return { key, impulse };
+}
+function getSharedReverbBus(c, duration = 1.8, decay = 2.5, dest = c.destination) {
+    const { key, impulse } = getImpulseBuffer(c, duration, decay);
+    let ctxMap = _sharedReverbBuses.get(c);
+    if (!ctxMap) {
+        ctxMap = new Map();
+        _sharedReverbBuses.set(c, ctxMap);
+    }
+    let entry = ctxMap.get(key);
+    if (entry && entry.dest !== dest) {
+        try {
+            entry.outGain.disconnect();
+        }
+        catch { /* noop */ }
+        try {
+            entry.conv.disconnect();
+        }
+        catch { /* noop */ }
+        entry = undefined;
+    }
+    if (!entry) {
+        const conv = c.createConvolver();
+        conv.buffer = impulse;
+        const outGain = c.createGain();
+        outGain.gain.value = 1;
+        conv.connect(outGain);
+        outGain.connect(dest);
+        entry = { conv, outGain, dest };
+        ctxMap.set(key, entry);
+    }
+    _lastReverbCtx = c;
+    return entry;
+}
+function muteSharedReverbBuses(c, t) {
+    const ctxMap = _sharedReverbBuses.get(c);
+    if (!ctxMap || ctxMap.size === 0)
+        return;
+    const retired = [...ctxMap.values()];
+    // Evict immediately so a subsequent finisher gets a clean ConvolverNode with zero old tail
+    ctxMap.clear();
+    for (const entry of retired) {
+        try {
+            entry.outGain.gain.cancelScheduledValues(t);
+            entry.outGain.gain.setValueAtTime(entry.outGain.gain.value, t);
+            entry.outGain.gain.linearRampToValueAtTime(0.0001, t + 0.08);
+        }
+        catch { /* noop */ }
+        setTimeout(() => {
+            try {
+                entry.conv.disconnect();
+            }
+            catch { /* noop */ }
+            try {
+                entry.outGain.disconnect();
+            }
+            catch { /* noop */ }
+        }, 150);
+    }
+}
+function reverb(c, duration = 1.8, decay = 2.5) {
+    const { impulse } = getImpulseBuffer(c, duration, decay);
     const conv = c.createConvolver();
     conv.buffer = impulse;
     return conv;
@@ -182,37 +272,48 @@ function tone({ wave = 'sine', f0 = 440, f1 = f0, dur = 0.5, gain = 0.4, at = 0,
 function pop({ at = 0, f = 2000, gain = 0.3, dur = 0.04, dest }) {
     return noise({ dur, type: 'bandpass', f0: f, f1: f * 0.6, q: 6, gain, at, attack: 0.004, dest });
 }
-/** Voice bus scaffold: master + dry/wet reverb, returns { out, master }. */
+/** Voice bus scaffold: master + dry + shared send-reverb bus, returns { out, master }. */
 function scaffold(volume, reverbAmt = 0.3) {
     const c = ctx();
     const master = c.createGain();
     const ifaceNode = game?.audio?.interface?.gainNode;
+    let dest = c.destination;
     if (ifaceNode) {
+        dest = ifaceNode;
         master.gain.value = Math.max(0.0001, volume);
-        try {
-            master.connect(ifaceNode);
-        }
-        catch {
-            master.gain.value = Math.max(0.0001, volume * interfaceVolume());
-            master.connect(c.destination);
-        }
     }
     else {
         master.gain.value = Math.max(0.0001, volume * interfaceVolume());
-        master.connect(c.destination);
+    }
+    const dry = c.createGain();
+    dry.gain.value = 1 - reverbAmt * 0.5;
+    master.connect(dry);
+    try {
+        dry.connect(dest);
+    }
+    catch {
+        dest = c.destination;
+        master.gain.value = Math.max(0.0001, volume * interfaceVolume());
+        dry.connect(dest);
     }
     const wet = c.createGain();
     wet.gain.value = reverbAmt;
-    const rev = reverb(c);
-    wet.connect(rev);
-    rev.connect(master);
-    const dry = c.createGain();
-    dry.gain.value = 1 - reverbAmt * 0.5;
-    dry.connect(master);
-    // Shared input bus: building blocks route into both dry and wet paths
+    master.connect(wet);
+    const revBus = getSharedReverbBus(c, 1.8, 2.5, dest);
+    wet.connect(revBus.conv);
+    master._ssTeardown = () => {
+        try {
+            dry.disconnect();
+        }
+        catch { /* noop */ }
+        try {
+            wet.disconnect();
+        }
+        catch { /* noop */ }
+    };
+    // Shared input bus: building blocks route into master -> (dry + shared wet reverb send)
     const out = c.createGain();
-    out.connect(dry);
-    out.connect(wet);
+    out.connect(master);
     return { out, master };
 }
 /* --------------------------------- flavors --------------------------------- */
@@ -1019,8 +1120,14 @@ function _tryWarmupAudioNow() {
         return false;
     try {
         noiseBuffer(c);
-        // Pre-build the shared default reverb IR (1.8s, decay 2.5) used by flavors
-        reverb(c, 1.8, 2.5);
+        // Pre-build the shared default reverb send bus (1.8s, decay 2.5) used by flavors & beats
+        const dest = game?.audio?.interface?.gainNode ?? c.destination;
+        try {
+            getSharedReverbBus(c, 1.8, 2.5, dest);
+        }
+        catch {
+            getSharedReverbBus(c, 1.8, 2.5, c.destination);
+        }
         _audioWarmed = true;
         return true;
     }
@@ -1061,7 +1168,13 @@ export function warmupFinisherAudio() {
                     const activeCtx = c && isUsableSynthCtx(c) ? c : ctx();
                     if (isUsableSynthCtx(activeCtx)) {
                         noiseBuffer(activeCtx);
-                        reverb(activeCtx, 1.8, 2.5);
+                        const dest = game?.audio?.interface?.gainNode ?? activeCtx.destination;
+                        try {
+                            getSharedReverbBus(activeCtx, 1.8, 2.5, dest);
+                        }
+                        catch {
+                            getSharedReverbBus(activeCtx, 1.8, 2.5, activeCtx.destination);
+                        }
                         _audioWarmed = true;
                     }
                 }

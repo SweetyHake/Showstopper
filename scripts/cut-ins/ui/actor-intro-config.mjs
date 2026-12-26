@@ -132,14 +132,16 @@ export class ActorIntroConfigDialog extends HandlebarsApplicationMixin(Applicati
         });
         if (!confirmed)
             return;
-        await this.#actor.unsetFlag(MODULE_ID, 'introEffectId');
-        await this.#actor.unsetFlag(MODULE_ID, 'introDisplayName');
-        await this.#actor.unsetFlag(MODULE_ID, 'introPortrait');
-        await this.#actor.unsetFlag(MODULE_ID, 'introTitle');
-        await this.#actor.unsetFlag(MODULE_ID, 'introDescription');
-        await this.#actor.unsetFlag(MODULE_ID, 'introPortraitOffsetX');
-        await this.#actor.unsetFlag(MODULE_ID, 'introPortraitOffsetY');
-        await this.#actor.unsetFlag(MODULE_ID, 'introPortraitScale');
+        await this.#actor.update({
+            [`flags.${MODULE_ID}.-=introEffectId`]: null,
+            [`flags.${MODULE_ID}.-=introDisplayName`]: null,
+            [`flags.${MODULE_ID}.-=introPortrait`]: null,
+            [`flags.${MODULE_ID}.-=introTitle`]: null,
+            [`flags.${MODULE_ID}.-=introDescription`]: null,
+            [`flags.${MODULE_ID}.-=introPortraitOffsetX`]: null,
+            [`flags.${MODULE_ID}.-=introPortraitOffsetY`]: null,
+            [`flags.${MODULE_ID}.-=introPortraitScale`]: null
+        });
         ui.notifications.info(game.i18n.localize(`${MODULE_ID}.cut-ins.ui.config.resetDone`));
         this.render();
     }
